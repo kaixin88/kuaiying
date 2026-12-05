@@ -1,0 +1,9 @@
+[Unit]
+Description=kuaiying NAS agent (crawl + own share)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=rr
+WorkingDirectory=/vol1/1000/apps/kuaiying
+ExecStart=/usr/bin/python3 nss_agent.py --once
