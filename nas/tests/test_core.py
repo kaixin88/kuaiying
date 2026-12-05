@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import json
+import gc
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+import core
+
+
+class SearchHandler(BaseHTTPRequestHandler):
+    calls = []
+    empty_ports = set()
+    def log_message(self, *_):
+        pass
+    def do_GET(self):
+        type(self).calls.append(self.path)
+        if self.server.server_port in type(self).empty_ports:
+            payload = {}
+        else:
+            payload = {"code": 0, "data": {"merged_by_type": {
+                "quark": [{"url": "https://pan.quark.cn/s/abc123", "note": "测试剧 2160p 全10集", "password": ""}],
+                "baidu": [{"url": "https://pan.baidu.com/s/1def456?pwd=abcd", "note": "测试剧 1080p 更新至8集"}],
+                "guangya": [{"url": "https://www.guangyapan.com/s/xyz789", "note": "测试剧 1080p 全集"}],
+                "other": [{"url": "https://example.com/s/no", "note": "测试剧 1080p"}]
+            }}}
+        raw = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class CoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        core.DATA_DIR = Path(self.temp.name)
+        core.DB_FILE = core.DATA_DIR / "test.db"
+        core.CONFIG_FILE = core.DATA_DIR / "config.json"
+        core.AUTH_FILE = core.DATA_DIR / "auth.json"
+
+    def tearDown(self):
+        gc.collect()
+        self.temp.cleanup()
+
+    def test_parse_three_drives_and_quality(self):
+        data = {"data": {"merged_by_type": {
+            "quark": [{"url": "https://pan.quark.cn/s/abc123", "note": "测试剧 2160p 全10集"}],
+            "baidu": [{"url": "https://pan.baidu.com/s/1def456?pwd=abcd", "note": "测试剧 1080p 更新至8集"}],
+            "guangya": [{"url": "https://www.guangyapan.com/s/xyz789", "note": "测试剧 720p 全集"}],
+        }}}
+        rows = core.candidates_from_response(data, "测试剧")
+        self.assertEqual({r["pan_type"] for r in rows}, {"quark", "baidu", "guangya"})
+        self.assertEqual(rows[0]["quality"], "2160p")
+        self.assertEqual(rows[0]["coverage"][0]["end"], 10)
+
+    def test_subscription_and_local_records(self):
+        sub_id = core.add_subscription("测试剧", ["2160p", "1080p"], "quark")
+        row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        candidates = [
+            {"signature": "quark:a", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/a",
+             "passcode": "", "raw_title": "测试剧 2160p 全10集", "quality": "2160p", "coverage": [{"end": 10}]},
+            {"signature": "baidu:b", "pan_type": "baidu", "share_url": "https://pan.baidu.com/s/1b",
+             "passcode": "", "raw_title": "测试剧 1080p 全10集", "quality": "1080p", "coverage": [{"end": 10}]},
+        ]
+        cfg = core.load_config()
+        cfg["verify_links"] = False
+        with mock.patch.object(core, "aggregate_search", return_value=candidates), \
+             mock.patch.object(core, "save_to_drive", side_effect=lambda drive, item, title, cfg: {
+                 "drive": drive, "share_url": "https://own.example/" + item["quality"],
+                 "passcode": "", "folder": "/快影自动追剧"}):
+            result = core.run_subscription(row, cfg)
+        self.assertEqual(result["saved"], 2)
+        self.assertEqual(len(core.list_shares()), 2)
+        core.remove_subscription(sub_id)
+        self.assertEqual(core.list_shares(), [])
+
+    def test_invalid_configs_are_normalized(self):
+        core.save_config({"source_drives": ["quark", "bad"], "target_drive": "bad", "qualities": ["bad"]})
+        cfg = core.load_config()
+        self.assertEqual(cfg["source_drives"], ["quark"])
+        self.assertEqual(cfg["target_drive"], "quark")
+        self.assertEqual(cfg["qualities"], ["1080p"])
+
+    def test_second_aggregator_fills_missing_result(self):
+        SearchHandler.calls = []
+        servers = [ThreadingHTTPServer(("127.0.0.1", 0), SearchHandler) for _ in range(2)]
+        threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
+        for thread in threads:
+            thread.start()
+        SearchHandler.empty_ports = {servers[0].server_port}
+        try:
+            cfg = core.load_config()
+            cfg["qualities"] = ["2160p"]
+            cfg["search_services"] = [f"http://127.0.0.1:{s.server_port}" for s in servers]
+            rows = core.aggregate_search("测试剧", cfg)
+            self.assertTrue(rows)
+            self.assertEqual(len(SearchHandler.calls), 2)
+            self.assertEqual(rows[0]["quality"], "2160p")
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

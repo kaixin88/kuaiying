@@ -1,0 +1,13 @@
+[Unit]
+Description=KuaiYing local setup and drive authorization
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/kuaiying/nas
+ExecStart=/opt/kuaiying/nas/.venv/bin/python kuaiying.py ui --host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

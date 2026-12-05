@@ -1,146 +1,193 @@
 #!/usr/bin/env python3
-"""光鸭网盘：转存分享 -> 建自有分享（通过 octop 容器内的 guangyapan CLI 执行）。
+"""光鸭网盘：仓库自带客户端，转存分享并建立自有分享，无需额外容器。"""
+from __future__ import annotations
 
-用法：
-  python3 gy_share.py --probe
-  python3 gy_share.py --url https://www.guangyapan.com/s/xxxx [--code abcd] --title "剧名 1080p"
-输出单行 JSON。
-"""
-import argparse, json, subprocess, sys, time, uuid
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
 
-CLI = "/data/.octop/workspaces/xrr/.octop/skills/guangyapan-drive/bin/guangyapan.mjs"
-SV = "1.0.3+28"
-INST = "a932f477-676b-4791-958b-dc7720a2b34a"
-ROOT_NAME = "影视好搜"
+BASE_DIR = Path(__file__).resolve().parent
+CLI = BASE_DIR / "vendor" / "guangyapan" / "bin" / "guangyapan.mjs"
+LOCAL_NODE = BASE_DIR / ".runtime" / "node" / "bin" / "node"
+
+
+def resolve_node() -> str:
+    candidates = [shutil.which("node"), str(LOCAL_NODE) if LOCAL_NODE.exists() else None]
+    for candidate in [x for x in candidates if x]:
+        try:
+            major = int(subprocess.check_output([candidate, "-p", "process.versions.node.split('.')[0]"],
+                                                text=True, timeout=5).strip())
+            if major >= 20:
+                return candidate
+        except Exception:
+            pass
+    return str(LOCAL_NODE) if LOCAL_NODE.exists() else (shutil.which("node") or "node")
+
+
+NODE = resolve_node()
+PROFILE = BASE_DIR / "data" / "auth" / "guangya-profile"
+STATE_ROOT = BASE_DIR / "data" / "auth" / "guangya-state"
 TERMINAL = ("SUCCEEDED", "PARTIAL", "FAILED", "STOPPED")
 
 
-def base(cmd):
-    return ["docker", "exec", "-i", "octop", "node", CLI, cmd,
-            "--skill-version", SV, "--agent-name", "Octop", "--agent-instance-id", INST]
+def _env(device_login: bool = False) -> dict:
+    env = os.environ.copy()
+    env["GUANGYAPAN_DRIVE_STATE_ROOT"] = str(STATE_ROOT)
+    if device_login:
+        env["GUANGYAPAN_DRIVE_LOGIN_MODE"] = "device"
+    return env
 
 
-def _json_out(r):
+def _run_raw(command: str, device_login: bool = False, timeout: int = 60) -> subprocess.CompletedProcess:
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    return subprocess.run([NODE, str(CLI), command, "--agent-name", "KuaiYing",
+                           "--agent-profile-dir", str(PROFILE)], capture_output=True,
+                          text=True, timeout=timeout, env=_env(device_login))
+
+
+def _json_out(proc: subprocess.CompletedProcess) -> dict:
     try:
-        return json.loads((r.stdout or "").strip())
-    except Exception:
-        return {"code": "BAD_OUTPUT", "stdout": (r.stdout or "")[:1500],
-                "stderr": (r.stderr or "")[:600]}
+        return json.loads((proc.stdout or "").strip())
+    except json.JSONDecodeError:
+        return {"code": "BAD_OUTPUT", "stdout": (proc.stdout or "")[-1500:],
+                "stderr": (proc.stderr or "")[-800:]}
+
+
+def prepare() -> dict:
+    data = _json_out(_run_raw("prepare"))
+    if not data.get("data", {}).get("cli_path"):
+        raise RuntimeError("光鸭客户端初始化失败：" + json.dumps(data, ensure_ascii=False)[:1000])
+    return data
+
+
+def base(command: str, prepared: dict | None = None) -> list[str]:
+    p = prepared or prepare()
+    d = p["data"]
+    return [NODE, d["cli_path"], command, "--skill-version", d["instructions_version"],
+            "--agent-name", "KuaiYing", "--agent-profile-dir", str(PROFILE)]
+
+
+def run_command(command: str, device_login: bool = False, timeout: int = 60) -> dict:
+    proc = subprocess.run(base(command), capture_output=True, text=True, timeout=timeout,
+                          env=_env(device_login))
+    return _json_out(proc)
 
 
 def run_ops(ops, scene="organize", wait=60):
+    prepared = prepare()
     payload = {"version": 1, "request_id": str(uuid.uuid4()), "scene": scene,
                "user_task_id": str(uuid.uuid4()), "operations": ops}
-    r = subprocess.run(base("run"), input=json.dumps(payload), capture_output=True,
-                       text=True, timeout=240)
-    j = _json_out(r)
-    d = j.get("data") or {}
-    bid = j.get("batch_id") or d.get("batch_id")
-    if not bid:
-        return j, (d.get("items") or [])
+    proc = subprocess.run(base("run", prepared), input=json.dumps(payload), capture_output=True,
+                          text=True, timeout=240, env=_env())
+    result = _json_out(proc)
+    data = result.get("data") or {}
+    batch_id = result.get("batch_id") or data.get("batch_id")
+    if not batch_id:
+        return result, data.get("items") or []
+    status = result
     for _ in range(max(1, int(wait))):
-        s = _json_out(subprocess.run(base("status") + ["--batch-id", bid],
-                                     capture_output=True, text=True, timeout=120))
-        if s.get("batch_state") in TERMINAL:
-            return s, ((s.get("data") or {}).get("items") or [])
+        status = _json_out(subprocess.run(base("status", prepared) + ["--batch-id", batch_id],
+                                         capture_output=True, text=True, timeout=120, env=_env()))
+        if status.get("batch_state") in TERMINAL:
+            return status, (status.get("data") or {}).get("items") or []
         time.sleep(1.5)
-    return s, ((s.get("data") or {}).get("items") or [])
+    return status, (status.get("data") or {}).get("items") or []
 
 
 def _files(items):
-    for it in items:
-        for f in ((it.get("result") or {}).get("items") or []):
-            yield f
+    for item in items:
+        for file in ((item.get("result") or {}).get("items") or []):
+            yield file
 
 
 def find_folder(name, parent=""):
-    j, items = run_ops([{"id": "ls", "type": "list", "remote_parent_id": parent,
+    _, items = run_ops([{"id": "ls", "type": "list", "remote_parent_id": parent,
                          "page_size": 100}], scene="browse", wait=8)
-    for f in _files(items):
-        if f.get("type") == "directory" and (f.get("name") or "").strip() == name:
-            return f.get("id")
+    for file in _files(items):
+        if file.get("type") == "directory" and (file.get("name") or "").strip() == name:
+            return file.get("id")
     return None
 
 
 def ensure_folder(name, parent=""):
-    fid = find_folder(name, parent)
-    if fid:
-        return fid
-    j, items = run_ops([{"id": "mk", "type": "create_folder",
-                         "remote_parent_id": parent, "name": name}], scene="organize", wait=30)
-    for it in items:
-        res = it.get("result") or {}
-        if res.get("fileId"):
-            return res["fileId"]
-    raise SystemExit(json.dumps({"ok": False, "stage": "create_folder", "resp": j}, ensure_ascii=False))
+    found = find_folder(name, parent)
+    if found:
+        return found
+    result, items = run_ops([{"id": "mk", "type": "create_folder", "remote_parent_id": parent,
+                              "name": name}], scene="organize", wait=30)
+    for item in items:
+        file_id = (item.get("result") or {}).get("fileId")
+        if file_id:
+            return file_id
+    raise RuntimeError("创建光鸭目录失败：" + json.dumps(result, ensure_ascii=False)[:600])
+
+
+def ensure_path(path: str) -> str:
+    parent = ""
+    for part in [x for x in path.replace("\\", "/").split("/") if x.strip()]:
+        parent = ensure_folder(part.strip(), parent)
+    return parent
 
 
 def list_ids(folder):
-    j, items = run_ops([{"id": "ls", "type": "list", "remote_parent_id": folder,
+    _, items = run_ops([{"id": "ls", "type": "list", "remote_parent_id": folder,
                          "page_size": 100}], scene="browse", wait=8)
-    return [f.get("id") for f in _files(items) if f.get("type") == "file"], j
+    return [f.get("id") for f in _files(items) if f.get("type") == "file"]
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--probe", action="store_true")
-    ap.add_argument("--url")
-    ap.add_argument("--title", default="")
-    ap.add_argument("--code", default=None)
-    a = ap.parse_args()
-
-    if a.probe:
-        j, items = run_ops([{"id": "r", "type": "account_rights"}], scene="account_rights", wait=5)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--url")
+    parser.add_argument("--title", default="")
+    parser.add_argument("--code", default=None)
+    parser.add_argument("--folder", default="/快影自动追剧")
+    args = parser.parse_args()
+    if args.probe:
+        _, items = run_ops([{"id": "r", "type": "account_rights"}], scene="account_rights", wait=5)
         rights = (items[0].get("result") if items else {}) or {}
         space = rights.get("space") or {}
-        print(json.dumps({"ok": bool(space), "probe": True,
-                          "remaining_bytes": space.get("remaining_bytes"),
-                          "used_bytes": space.get("used_bytes"),
-                          "total_bytes": space.get("total_bytes")}, ensure_ascii=False))
+        print(json.dumps({"ok": bool(space), "probe": True, "remaining_bytes": space.get("remaining_bytes"),
+                          "used_bytes": space.get("used_bytes"), "total_bytes": space.get("total_bytes")},
+                         ensure_ascii=False))
         return
-
-    if not a.url:
-        print(json.dumps({"ok": False, "err": "need --url"}))
+    if not args.url:
+        print(json.dumps({"ok": False, "error": "need --url"}, ensure_ascii=False))
         return
-
-    root = ensure_folder(ROOT_NAME, "")
-    folder = ensure_folder(a.title or "未命名", root)
-
-    op = {"id": "save", "type": "save_share", "share_url": a.url, "target_parent_id": folder}
-    if a.code:
-        op["code"] = a.code
-    j, items = run_ops([op], scene="restore", wait=240)
-    ok = [i for i in items if i.get("state") == "SUCCEEDED"]
-    if not ok:
-        print(json.dumps({"ok": False, "stage": "save_share", "resp": j}, ensure_ascii=False))
-        return
-
-    files = [i for i in items if i.get("state") == "SUCCEEDED"]
-    if not files:
-        files = ok
-    # collect all files in the target dir (transfer may be async)
-    deadline = time.time() + 180
-    ids = []
-    while time.time() < deadline:
-        ids, lj = list_ids(folder)
-        if ids:
-            break
-        time.sleep(5)
-    if not ids:
-        print(json.dumps({"ok": False, "stage": "list_empty"}, ensure_ascii=False))
-        return
-
-    j2, items2 = run_ops([{"id": "share", "type": "create_share", "remote_ids": ids[:100],
-                           "title": a.title or None, "validity_seconds": 0}],
-                         scene="share", wait=240)
-    share = None
-    for it in items2:
-        res = it.get("result") or {}
-        if res.get("shareUrl"):
-            share = {"url": res.get("shareUrl"), "title": res.get("title"),
-                     "code": res.get("code")}
-    print(json.dumps({"ok": bool(share), "share": share, "files": len(ids),
-                      "resp": None if share else j2}, ensure_ascii=False))
+    try:
+        folder = ensure_path(args.folder + "/" + (args.title or "未命名"))
+        op = {"id": "save", "type": "save_share", "share_url": args.url, "target_parent_id": folder}
+        if args.code:
+            op["code"] = args.code
+        result, items = run_ops([op], scene="restore", wait=240)
+        if not [i for i in items if i.get("state") == "SUCCEEDED"]:
+            print(json.dumps({"ok": False, "stage": "save_share", "resp": result}, ensure_ascii=False))
+            return
+        ids = []
+        for _ in range(36):
+            ids = list_ids(folder)
+            if ids:
+                break
+            time.sleep(5)
+        if not ids:
+            print(json.dumps({"ok": False, "stage": "list_empty"}, ensure_ascii=False))
+            return
+        result, items = run_ops([{"id": "share", "type": "create_share", "remote_ids": ids[:100],
+                                  "title": args.title or None, "validity_seconds": 0}], scene="share", wait=240)
+        share = None
+        for item in items:
+            value = item.get("result") or {}
+            if value.get("shareUrl"):
+                share = {"url": value.get("shareUrl"), "title": value.get("title"), "code": value.get("code")}
+        print(json.dumps({"ok": bool(share), "share": share, "files": len(ids), "folder": args.folder,
+                          "resp": None if share else result}, ensure_ascii=False))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,14 @@
 [Unit]
-Description=kuaiying NAS agent (crawl + own share)
+Description=KuaiYing personal NAS auto-save
 After=network-online.target
+Wants=network-online.target
 
 [Service]
-Type=oneshot
-User=rr
-WorkingDirectory=/vol1/1000/apps/kuaiying
-ExecStart=/usr/bin/python3 nss_agent.py --once
+Type=simple
+WorkingDirectory=/opt/kuaiying/nas
+ExecStart=/opt/kuaiying/nas/.venv/bin/python kuaiying.py run --daemon
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
