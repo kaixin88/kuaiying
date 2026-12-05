@@ -1,48 +1,35 @@
 # 快影自动追剧 · kuaiying
 
-跑在自己 NAS 上的自动追剧代理：定时把「最近在播/刚完结」的影视作品去公开聚合里找片源，
-校验链接是否真的能打开，按清晰度分档去重后写进云端索引库；再把其中 **1080p** 的资源转存进
-自己的网盘，生成一份**自有分享链接**替换掉第三方链接，最后用搜索热度和网盘余量做治理，
-冷掉的剧自动退出、过期的分享自动重建。
+装在自己 NAS 上的一套自动追剧服务：帮你**聚合搜索**片源、**校验**链接是否还能打开、
+按**清晰度分档**去重，并把其中 1080p 的资源**转存进你自己的网盘**，生成一份**你自己的分享链接**。
+冷掉的剧自动退出、过期的分享自动重建，不用你盯着。
 
-云端索引站是另一套（Cloudflare Worker + Supabase），本仓库只放 **NAS 端（用户端）** 的部署代码。
+云端索引站（前台搜索页）是另一套服务，本仓库只提供 **NAS 端**的部署代码。
 
-## 它做什么
+## 支持哪些网盘
 
-```
-              ┌──────────────────────── NAS（本仓库） ────────────────────────┐
-              │                                                              │
- 上游聚合 ───▶ │ nss_agent.py                                                 │
- (PanSou)     │   ├─ crawl_round()      查片源 → 过滤白名单 → 验活 → 推云端   │
-              │   ├─ verify_round()     每轮抽 40 条复核，失效标 dead          │
-              │   ├─ own_share_round()  1080p 转存进自己网盘 → 建自有分享     │
-              │   └─ own_health_round() 热度刷新 / 配额判断 / 到期重建 / 退场  │
-              │        │                        │                            │
-              │        ▼                        ▼                            │
-              │   qshare.py（夸克）        gy_share.py（光鸭）                 │
-              │   复用 Octop 已登录态 ───────────────────────────────────────┘
-              ▼
-        Supabase（titles / resources / search_logs / title_heat）
-              ▲
-              │
-        Cloudflare Worker（前台搜索站，不在本仓库）
-```
+| 网盘 | 转存到自有 | 说明 |
+| --- | --- | --- |
+| 夸克 | ✅ | 推荐，秒传快、容量大 |
+| 百度 | ✅ | 需要网页版 Cookie（BDUSS + STOKEN） |
+| 光鸭 | 可选 | 需本机装有光鸭 CLI 并已登录；不装就跳过 |
 
-## 文件
+一个账号只接一种盘也能跑，多盘会按配置顺序逐个尝试。
 
-| 文件 | 作用 |
-| --- | --- |
-| `nas/nss_agent.py` | 主程序。巡检、校验、自有转存、治理四个环节，纯标准库 |
-| `nas/qshare.py` | 夸克：转存公开分享 → 建自己的分享。复用 Octop 的 `quark-drive` Cookie |
-| `nas/gy_share.py` | 光鸭：同上，走 Octop 容器里的 `guangyapan-drive` CLI |
-| `nas/seed_recent.py` | 从上游站点首页的「最近更新」池抓片单，写进 `titles` 表 |
-| `nas/agent.example.json` | 配置模板，复制成 `agent.json` 后填自己的密钥 |
-| `nas/systemd/*` | 每小时跑一轮的 service + timer |
+## 功能
 
-## 部署
+- **聚合搜索**：把多个公开资源来源汇总去重，同一部剧只保留有效候选，标题里只有剧名、没有实际内容的裸链接会被丢掉。
+- **链接校验**：每轮抽检一批链接，打不开的立刻标失效并从索引里下线，站点上不会再出现死链。
+- **清晰度分档**：每部作品最多三档（2160p / 1080p / 720p），每档只留一条最优；同一档出现新链接时按「集数覆盖更全 → 夸克优先 → 旧链失效 → 带明确清晰度 → 自有优先」的次序决定换不换。
+- **追剧更新**：新链接覆盖的集数比旧的多，才整行替换；覆盖不全的一律丢弃，不会把「更新到 12 集」的链接盖掉「全 24 集」的。
+- **自有转存**：只接管 1080p 这一档，转进你自己的网盘后重新生成分享，索引里指向你自己的链接；原第三方链接会留作兜底，哪天自有链接废了自动切回去。
+- **自动续期**：自有分享到期或被判定失效，回退原链接、标记待重建，下一轮重新转存。
+- **退场治理**：热度低的剧退出自有（不再占你空间），刚接管的有保护期；网盘剩余低于阈值时进入清理模式，从最冷的开始退。
+- **搜索热度**：站点每次真实搜索都会被记录，谁被搜得多谁先被转存，比自己拍脑袋选片准。
 
-前提：NAS 上已跑一个 **Octop** 容器，并且里面登录了夸克网盘（可选再登录光鸭）。
-代理本身不需要 cookies，它借用 Octop 的登录态。
+## 安装
+
+前提：NAS 上有 `python3`（3.9+）和 `httpx`（`pip install httpx`）。不需要 Docker。
 
 ```bash
 # 1. 放代码
@@ -52,67 +39,71 @@ cd /vol1/1000/apps/kuaiying
 
 # 2. 配置
 cp agent.example.json agent.json
-vi agent.json      # 填 supabase_key / node_token / octop_home
+vi agent.json      # 填 supabase_key / node_token / quark_cookie
+chmod 600 agent.json
 
-# 3. 先探一下登录态
-HOME=/vol2/1000/octop-data python3 qshare.py --probe     # 夸克
-python3 gy_share.py --probe                              # 光鸭（走 docker exec）
+# 3. 探一下登录态
+QUARK_COOKIE=$(python3 -c "import json;print(json.load(open('agent.json'))['quark_cookie'])") \
+  python3 qshare.py --probe          # 输出 {"ok": true, "user": "..."} 就对了
 
-# 4. 手动跑一轮看日志
+# 4. 手动跑一轮
 python3 nss_agent.py --once
 
-# 5. 交给 systemd
+# 5. 交给 systemd，每小时一轮
 sudo cp systemd/kuaiying-agent.service systemd/kuaiying-agent.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now kuaiying-agent.timer
 ```
 
-`--once --own-only` 只跑自有转存与治理，不查片源（适合铺量时连续跑几轮）。
+只想铺量、不想重查片源时用 `python3 nss_agent.py --once --own-only`。
+
+## 拿 Cookie
+
+**夸克**：浏览器登录 [pan.quark.cn](https://pan.quark.cn)，开发者工具 → Network → 任意请求的
+`Cookie` 请求头整段复制，填进 `agent.json` 的 `quark_cookie`。
+
+**百度**：浏览器登录 [pan.baidu.com](https://pan.baidu.com)，同上复制 Cookie，填进 `baidu_cookie`。
+百度接口随网页改版会变，报错会把服务端 `errno` 原样带回来，方便判断是提取码错还是接口变了。
+
+Cookie 等同账号权限，`agent.json` 已写进 `.gitignore`，权限记得 600，别外传。
 
 ## 配置项
 
 | 键 | 说明 |
 | --- | --- |
-| `mode` | `crawl` 正常巡检；`mirror` 从本地 SQLite 整库镜像到云端 |
-| `providers` | 收哪些网盘，默认 `["quark","guangya"]`，其它一律丢弃 |
-| `upstream_base` | 聚合搜索地址（PanSou），本机一般 `http://127.0.0.1:8898` |
-| `supabase_url` / `supabase_key` | 云端库地址与 service key |
-| `node_token` | 推资源时给 Worker 的节点令牌 |
-| `max_titles` | 一轮最多巡检多少部作品 |
-| `verify` / `verify_batch` | 是否复核链接、每轮复核多少条 |
-| `own_share` | 是否开启自有转存（**默认关闭**） |
+| `supabase_url` / `supabase_key` | 索引库地址与 service key |
+| `node_token` | 推送资源时给云端节点用的令牌 |
+| `quark_cookie` / `baidu_cookie` | 各网盘网页 Cookie |
+| `providers` | 只收哪些来源，默认 `["quark","guangya"]`，可加 `"baidu"` |
+| `own_share` | 是否开启自有转存，默认 `false` |
+| `own_pans` | 允许接管自有的网盘列表，默认 `["quark","baidu"]` |
 | `own_batch` | 一轮最多转存几部，铺量时可临时调大 |
 | `own_quality` | 只接管哪一档，默认 `1080p` |
-| `own_folder` | 夸克里的转存目录 |
-| `own_script` / `own_guangya_script` | 两个转存脚本的绝对路径 |
-| `octop_home` | Octop 数据目录，脚本靠它找 Cookie |
-| `heat_floor` / `heat_min_rows` | 热度闸门；样本少于 `heat_min_rows` 时闸门不生效（冷启动保护） |
-| `own_fallback_days` | 自有分享第几天开始重建，夸克分享实测约 30 天到期 |
-| `quota_floor_bytes` | 网盘剩余低于此值（默认 1TB）进入配额压力模式 |
+| `max_titles` | 一轮最多巡检多少部作品 |
+| `verify` / `verify_batch` | 是否校验链接、每轮校验多少条 |
+| `heat_floor` / `heat_min_rows` | 热度闸门；样本不足时闸门不生效，避免冷启动误伤 |
+| `quota_floor_bytes` | 剩余空间低于此值进入清理模式，默认 1TB |
+| `own_fallback_days` | 自有分享第几天开始重建 |
 
-## 数据侧约定
+## 常见问题
 
-`resources` 表里每部作品每个清晰度最多一行（`title_id + quality_key` 唯一）：
+**会不会占满我的网盘？**
+只接管 1080p，且每部只留一条。剩余空间低于 `quota_floor_bytes` 时自动从热度最低的开始退，
+退的时候换回第三方链接，页面上不会因此少内容。
 
-- `source`：`index` 第三方链接 / `own` 自有分享
-- `own_state`：`candidate` / `owned` / `expired` / `retired`
-- `fallback_share_url`：接管前的原始链接，退场或到期时回退用
-- `own_expire_at`：自有分享的预计到期时间
-- `quality_key`：`2160p` / `1080p` / `720p` 三档
+**为什么只存 1080p？**
+1080p 覆盖最广、体积可控、几乎每部都有；2160p 保留原链接不占你的盘，需要时点原链接即可。
 
-`title_heat` 存热度：站内搜索量（`search_logs` 聚合）+ 新闻分 + 聚合命中数。
-搜索量由云端 Worker 在每次 `/v1/search` 时写入，是这里最真实的热度信号。
+**多久更新一次？**
+默认每小时一轮。一轮里先治理（续期/退场）、再转存、最后巡检新增片源，单轮几分钟到十几分钟。
 
-## 治理规则
+**链接失效了怎么办？**
+每轮抽检，失效标 `dead` 并从站点下线；自有链接失效则回退原链接、排队重建。
 
-- **接管**：只看 1080p；短剧不接管；热度样本足够后，低于 `heat_floor` 的不接管。
-- **到期**：`own_expire_at` 到期或链接验活失败 → 回退 `fallback_share_url`，标记 `expired`，下一轮重新转存。
-- **退场**：非在播且热度 < 3，或任意状态热度 < 1 → 退出自有；网盘余量 < 1TB 时阈值抬到 5 分。
-- **保护期**：刚接管 30 天内不因「冷」退场，7 天内不因配额退场，避免冷启动自杀。
+**能只跑一部分片子吗？**
+可以，`providers` 与 `own_pans` 控制来源与承接盘，`own_quality` 控制档位，`--own-only` 控制环节。
 
-## 注意
+## 说明
 
-- 转存进的是**你自己**的网盘，占的是你的容量；夸克分享名义永久、实测约 30 天到期，所以有重建机制。
-- 光鸭免费盘只有 2TB，别当主力；`gy_share.py` 走 `docker exec` 调 Octop 容器里的 CLI，需要跑代理的用户有 docker 权限。
-- 只处理公开分享的**链接**，不下载、不存储影片文件；请仅用于个人学习交流。
-- `agent.json` 含密钥，已被 `.gitignore` 排除，别提交。
+本工具只汇总与转存**公开分享的链接**，不下载、不存储影片文件，也不绕过任何平台限制。
+请仅用于个人学习交流，资源版权归原权利人所有；如有侵权请联系站点删除。

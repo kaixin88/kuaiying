@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """转存公开夸克分享到本人网盘，并生成自己的永久分享链接。
 
-复用 Octop 已登录的夸克 Cookie。可在宿主机直接运行（HOME 指向 octop-data），
-也可在 octop 容器内运行。输出单行 JSON。
+Cookie 从环境变量 QUARK_COOKIE 读取（浏览器导出即可），不需要第三方容器。输出单行 JSON。
 """
 import argparse
 import json
@@ -11,8 +10,8 @@ import re
 import sys
 import time
 
-for cand in ("/data/.octop/workspaces/xrr/.octop/skills/quark-drive/scripts",
-             "/vol2/1000/octop-data/workspaces/xrr/.octop/skills/quark-drive/scripts"):
+for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "drives"),
+             os.path.expanduser("~/.config/kuaiying/drives")):
     if os.path.isdir(cand):
         sys.path.insert(0, cand)
         break

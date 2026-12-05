@@ -293,7 +293,7 @@ def own_share_round(cfg: dict) -> int:
     """只接管 1080p：把第三方分享转存进本人网盘，用自有分享替换索引链接。
 
     顺序：热度分高的先转；短剧与热度低于 HEAT_FLOOR 的不接管。
-    夸克走 qshare.py（复用 Octop Cookie），光鸭走 gy_share.py（复用 Octop CLI 登录态）。
+    夸克走 qshare.py，百度走 baidu_share.py，光鸭走 gy_share.py；三者都只读各自的 Cookie/登录态，不依赖外部容器。
     """
     if not cfg.get("own_share") or not cfg.get("supabase_url"):
         return 0
@@ -301,11 +301,12 @@ def own_share_round(cfg: dict) -> int:
 
     base = cfg["supabase_url"].rstrip("/")
     batch = int(cfg.get("own_batch", 2))
-    qscript = cfg.get("own_script", "/vol1/1000/apps/yingshihaosou/qshare.py")
-    gscript = cfg.get("own_guangya_script", "/vol1/1000/apps/yingshihaosou/gy_share.py")
+    qscript = cfg.get("own_script", "/vol1/1000/apps/kuaiying/qshare.py")
+    gscript = cfg.get("own_guangya_script", "/vol1/1000/apps/kuaiying/gy_share.py")
+    bscript = cfg.get("own_baidu_script", "/vol1/1000/apps/kuaiying/baidu_share.py")
     query = ("/rest/v1/resources?select=id,title_id,share_url,passcode,quality_key,quality,pan_type"
              f"&quality_key=eq.{OWN_QUALITY}&availability=eq.active&source=neq.own"
-             "&own_state=neq.retired&pan_type=in.(quark,guangya)&limit=200")
+             "&own_state=neq.retired&pan_type=in.(" + ",".join(cfg.get("own_pans", ["quark","baidu"])) + ")&limit=200")
     try:
         rows = http_json(base + query, headers=supabase_headers(cfg)) or []
     except Exception as exc:  # noqa: BLE001
@@ -317,7 +318,10 @@ def own_share_round(cfg: dict) -> int:
 
     done = 0
     env = dict(os.environ)
-    env["HOME"] = cfg.get("octop_home", "/vol2/1000/octop-data")
+    if cfg.get("quark_cookie"):
+        env["QUARK_COOKIE"] = cfg["quark_cookie"]
+    if cfg.get("baidu_cookie"):
+        env["BAIDU_COOKIE"] = cfg["baidu_cookie"]
     for r in rows:
         if done >= batch:
             break
@@ -332,7 +336,11 @@ def own_share_round(cfg: dict) -> int:
             if heat_ready and score < float(cfg.get("heat_floor", HEAT_FLOOR)):
                 continue
             label = f"{title} {r.get('quality') or r.get('quality_key') or ''}".strip()
-            if r.get("pan_type") == "guangya":
+            if r.get("pan_type") == "baidu":
+                cmd = ["python3", bscript, "--url", r["share_url"], "--title", label]
+                if r.get("passcode"):
+                    cmd += ["--dir", f"/快影自动追剧/{label}"]
+            elif r.get("pan_type") == "guangya":
                 cmd = ["python3", gscript, "--url", r["share_url"], "--title", label]
                 if r.get("passcode"):
                     cmd += ["--code", r["passcode"]]
@@ -382,7 +390,10 @@ def own_health_round(cfg: dict) -> int:
 
     base = cfg["supabase_url"].rstrip("/")
     env = dict(os.environ)
-    env["HOME"] = cfg.get("octop_home", "/vol2/1000/octop-data")
+    if cfg.get("quark_cookie"):
+        env["QUARK_COOKIE"] = cfg["quark_cookie"]
+    if cfg.get("baidu_cookie"):
+        env["BAIDU_COOKIE"] = cfg["baidu_cookie"]
     try:
         http_json(f"{base}/rest/v1/rpc/refresh_heat", method="POST", body={},
                   headers=supabase_headers(cfg))
