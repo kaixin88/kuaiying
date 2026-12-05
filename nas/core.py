@@ -32,6 +32,8 @@ DEFAULT_CONFIG = {
     "request_timeout": 25,
     "verify_links": True,
     "verify_sample": 40,
+    "download_root": "downloads",
+    "cleanup_after_download": False,
 }
 PAN_HOSTS = {
     "pan.quark.cn": "quark", "drive.quark.cn": "quark",
@@ -81,6 +83,21 @@ def load_config() -> dict:
 def save_config(cfg: dict) -> None:
     clean = {k: cfg[k] for k in DEFAULT_CONFIG if k in cfg}
     atomic_json(CONFIG_FILE, clean)
+
+
+def download_root_path(cfg: dict | None = None) -> Path:
+    value = str((cfg or load_config()).get("download_root") or "downloads").strip()
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
+def safe_filename(value: str, fallback: str = "未命名") -> str:
+    value = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", str(value or "")).strip(" .")
+    value = value.replace("..", "·")
+    return (value or fallback)[:120]
 
 
 def init_config(force: bool = False) -> None:
@@ -165,6 +182,17 @@ def db_connect() -> sqlite3.Connection:
       id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS transfer_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, raw_title TEXT NOT NULL DEFAULT '',
+      quality TEXT, source_pan TEXT NOT NULL, source_url TEXT NOT NULL, source_passcode TEXT NOT NULL DEFAULT '',
+      target_drive TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+      own_url TEXT NOT NULL DEFAULT '', own_passcode TEXT NOT NULL DEFAULT '', remote_folder TEXT NOT NULL DEFAULT '',
+      download_root TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '',
+      cleanup_requested INTEGER NOT NULL DEFAULT 0, cleanup_status TEXT NOT NULL DEFAULT 'not_requested',
+      progress INTEGER NOT NULL DEFAULT 0, downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+      total_bytes INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
     """)
     return db
 
@@ -174,6 +202,23 @@ def record_activity(db: sqlite3.Connection, message: str) -> None:
     db.execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY id DESC LIMIT 300)")
     db.commit()
     log(message)
+
+
+def log_activity(message: str) -> None:
+    db = db_connect()
+    record_activity(db, message)
+
+
+def list_activity(limit: int = 100) -> list[dict]:
+    db = db_connect()
+    return [dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+
+def list_resources(limit: int = 300) -> list[dict]:
+    db = db_connect()
+    rows = db.execute("""SELECT r.*,s.title FROM resources r JOIN subscriptions s ON s.id=r.subscription_id
+      ORDER BY r.id DESC LIMIT ?""", (limit,)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def add_subscription(title: str, qualities: list[str] | None = None, target_drive: str | None = None) -> int:
@@ -208,6 +253,51 @@ def list_shares(subscription_id: int | None = None) -> list[dict]:
     rows = db.execute(f"""SELECT o.*,s.title,r.quality,r.raw_title FROM own_shares o
       JOIN resources r ON r.id=o.resource_id JOIN subscriptions s ON s.id=r.subscription_id
       {where} ORDER BY o.id DESC LIMIT 300""", params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_transfer_job(candidate: dict, title: str, action: str, target_drive: str,
+                        cleanup: bool, download_root: str = "") -> int:
+    db = db_connect()
+    cur = db.execute("""INSERT INTO transfer_jobs(title,raw_title,quality,source_pan,source_url,source_passcode,
+      target_drive,action,cleanup_requested,cleanup_status,download_root,message)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+      (title, candidate.get("raw_title") or "", candidate.get("quality") or "", candidate["pan_type"],
+       candidate["share_url"], candidate.get("passcode") or "", target_drive, action, int(cleanup),
+       "pending" if cleanup else "not_requested", download_root, "等待开始"))
+    db.commit()
+    return int(cur.lastrowid)
+
+
+def update_transfer_job(job_id: int, **fields) -> None:
+    allowed = {"status", "own_url", "own_passcode", "remote_folder", "local_path", "cleanup_status",
+               "progress", "downloaded_bytes", "total_bytes", "message", "error", "download_root"}
+    values = {k: v for k, v in fields.items() if k in allowed}
+    if not values:
+        return
+    values["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    columns = ",".join(f"{k}=?" for k in values)
+    db = db_connect()
+    db.execute(f"UPDATE transfer_jobs SET {columns} WHERE id=?", (*values.values(), job_id))
+    db.commit()
+
+
+def get_transfer_job(job_id: int) -> dict | None:
+    db = db_connect()
+    row = db.execute("SELECT * FROM transfer_jobs WHERE id=?", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_transfer_jobs(limit: int = 60) -> list[dict]:
+    db = db_connect()
+    return [dict(r) for r in db.execute("SELECT * FROM transfer_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+
+def list_manual_shares() -> list[dict]:
+    db = db_connect()
+    rows = db.execute("""SELECT id,title,quality,target_drive drive,own_url share_url,own_passcode passcode,
+      remote_folder folder,created_at,cleanup_status FROM transfer_jobs
+      WHERE own_url!='' AND cleanup_status!='done' ORDER BY id DESC LIMIT 300""").fetchall()
     return [dict(r) for r in rows]
 
 

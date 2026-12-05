@@ -29,7 +29,7 @@ def main():
     parser = argparse.ArgumentParser(prog="kuaiying", description="快影自动追剧 · NAS 用户端")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="生成本机默认配置")
-    ui = sub.add_parser("ui", help="打开本机设置与授权页")
+    ui = sub.add_parser("ui", help="打开搜索、转存、下载与追剧用户网页")
     ui.add_argument("--host", default="0.0.0.0")
     ui.add_argument("--port", type=int, default=8765)
     login = sub.add_parser("login", help="授权网盘")

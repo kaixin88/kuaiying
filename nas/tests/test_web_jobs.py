@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import json
+import gc
+import tempfile
+import sqlite3
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+import core
+import jobs
+import web
+
+
+class TempCore:
+    def __init__(self):
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.temp.name)
+        self.old = (core.CONFIG_FILE, core.DB_FILE, core.AUTH_FILE, core.DATA_DIR, web.TOKEN_FILE)
+        core.CONFIG_FILE = self.root / "config.json"
+        core.DB_FILE = self.root / "test.db"
+        core.AUTH_FILE = self.root / "auth" / "cookies.json"
+        core.DATA_DIR = self.root / "data"
+        web.TOKEN_FILE = self.root / "data" / "ui-token.txt"
+        cfg = dict(core.DEFAULT_CONFIG)
+        cfg["search_services"] = ["https://search.invalid"]
+        cfg["download_root"] = str(self.root / "downloads")
+        core.save_config(cfg)
+
+    def close(self):
+        gc.collect()
+        for obj in gc.get_objects():
+            if isinstance(obj, sqlite3.Connection):
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        core.CONFIG_FILE, core.DB_FILE, core.AUTH_FILE, core.DATA_DIR, web.TOKEN_FILE = self.old
+        self.temp.cleanup()
+
+
+class WebTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TempCore()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        self.key = web.ui_token()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        gc.collect()
+        self.temp.close()
+
+    def request(self, path, method="GET", body=None, authorized=True):
+        headers = {"Authorization": "Bearer " + self.key} if authorized else {}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=5) as response:
+            raw = response.read()
+            return response.status, json.loads(raw) if "json" in response.headers.get("Content-Type", "") else raw.decode()
+
+    def test_page_search_settings_and_directory_picker(self):
+        status, page = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn("想看什么，直接搜", page)
+        self.assertIn("下载到 NAS", page)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.request("/api/state", authorized=False)
+        self.assertEqual(denied.exception.code, 401)
+        _, state = self.request("/api/state")
+        self.assertEqual(state["config"]["source_drives"], ["quark", "guangya", "baidu"])
+        candidate = {"title": "测试剧", "raw_title": "测试剧 1080p 全集", "quality": "1080p",
+                     "pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc", "passcode": ""}
+        with mock.patch.object(core, "aggregate_search", return_value=[candidate]), \
+             mock.patch.object(web.jobs, "start_job", return_value={"id": 1, "status": "queued"}):
+            _, result = self.request("/api/search", "POST", {"title": "测试剧"})
+            self.assertEqual(result["results"][0]["quality"], "1080p")
+            _, created = self.request("/api/jobs", "POST", {"id": result["results"][0]["id"],
+                "title": "测试剧", "action": "download", "drive": "quark", "cleanup": True})
+            self.assertTrue(created["ok"])
+        _, listing = self.request("/api/fs")
+        self.assertEqual(Path(listing["path"]), Path(self.temp.root / "downloads"))
+        _, made = self.request("/api/fs/mkdir", "POST", {"parent": listing["path"], "name": "剧集"})
+        self.assertTrue(Path(made["path"]).is_dir())
+        _, saved = self.request("/api/settings", "POST", {"source_drives": ["quark", "baidu"],
+            "qualities": ["2160p", "1080p"], "target_drive": "quark", "save_root": "/我的剧集",
+            "download_root": str(self.temp.root / "video"), "cleanup_after_download": True})
+        self.assertTrue(saved["ok"])
+        self.assertTrue((self.temp.root / "video").is_dir())
+
+
+class JobTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TempCore()
+        self.candidate = {"title": "测试剧", "raw_title": "测试剧 1080p", "quality": "1080p",
+                          "pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc", "passcode": ""}
+
+    def tearDown(self):
+        self.temp.close()
+
+    def make_job(self, cleanup=True):
+        return core.create_transfer_job(self.candidate, "测试剧", "download", "quark", cleanup,
+                                        str(self.temp.root / "downloads"))
+
+    def test_download_verified_before_safe_cleanup(self):
+        job_id = self.make_job()
+        events = []
+        def save(drive, candidate, title, cfg):
+            events.append("save")
+            self.assertIn(f"临时下载 {job_id}", title)
+            return {"ok": True, "share_url": "https://own.invalid/s/1", "passcode": "",
+                    "folder": f"{jobs.TEMP_REMOTE_ROOT}/{title} 1080p"}
+        def download(drive, folder, root, title, progress):
+            events.append("download")
+            target = root / "测试剧 1080p"
+            target.mkdir(parents=True)
+            (target / "episode.mkv").write_bytes(b"complete")
+            return {"path": str(target), "files": 1, "bytes": 8}
+        def cleanup(drive, folder):
+            events.append("cleanup")
+            self.assertTrue(folder.startswith(jobs.TEMP_REMOTE_ROOT + "/"))
+        with mock.patch.object(core, "save_to_drive", side_effect=save), \
+             mock.patch.object(jobs.downloads, "download_remote", side_effect=download), \
+             mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=cleanup):
+            jobs.run_job(job_id)
+        result = core.get_transfer_job(job_id)
+        self.assertEqual(events, ["save", "download", "cleanup"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["cleanup_status"], "done")
+        self.assertTrue(Path(result["local_path"]).is_dir())
+
+    def test_failed_download_never_cleans_cloud(self):
+        job_id = self.make_job()
+        own = {"ok": True, "share_url": "https://own.invalid/s/1", "folder": jobs.TEMP_REMOTE_ROOT + "/测试 1"}
+        with mock.patch.object(core, "save_to_drive", return_value=own), \
+             mock.patch.object(jobs.downloads, "download_remote", side_effect=RuntimeError("网络中断")), \
+             mock.patch.object(jobs.downloads, "cleanup_remote") as cleanup:
+            jobs.run_job(job_id)
+        cleanup.assert_not_called()
+        self.assertEqual(core.get_transfer_job(job_id)["status"], "error")
+
+    def test_cleanup_failure_keeps_local_files_and_can_be_retried(self):
+        job_id = self.make_job()
+        own = {"ok": True, "share_url": "https://own.invalid/s/1", "folder": jobs.TEMP_REMOTE_ROOT + "/测试 1"}
+        def download(drive, folder, root, title, progress):
+            target = root / "done"
+            target.mkdir(parents=True)
+            (target / "video.mkv").write_bytes(b"ok")
+            return {"path": str(target), "files": 1, "bytes": 2}
+        with mock.patch.object(core, "save_to_drive", return_value=own), \
+             mock.patch.object(jobs.downloads, "download_remote", side_effect=download), \
+             mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=RuntimeError("网盘繁忙")):
+            jobs.run_job(job_id)
+        result = core.get_transfer_job(job_id)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["cleanup_status"], "failed")
+        self.assertTrue(Path(result["local_path"]).is_dir())
+
+    def test_guangya_cleanup_is_rejected_and_unsafe_path_is_blocked(self):
+        with self.assertRaises(ValueError):
+            jobs.start_job(self.candidate, "测试剧", "download", "guangya", True)
+        with mock.patch.object(jobs.downloads, "cleanup_remote") as cleanup:
+            ok, message = jobs._cleanup(99, "quark", "/快影自动追剧/已有目录")
+        self.assertFalse(ok)
+        cleanup.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

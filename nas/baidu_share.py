@@ -55,10 +55,13 @@ class Baidu:
                                        "app_id": 250528, "bdstoken": self.token(), "clienttype": 0},
                         {"path": path, "isdir": 1, "block_list": "[]"})
 
-    def list_own(self, path):
-        data = self.req("/api/list", {"dir": path, "order": "name", "desc": 0, "showempty": 0,
-                                     "web": 1, "page": 1, "num": 1000, "channel": "chunlei",
-                                     "app_id": 250528, "bdstoken": self.token(), "clienttype": 0})
+    def list_own(self, path, with_dlink=False):
+        params = {"dir": path, "order": "name", "desc": 0, "showempty": 0,
+                  "web": 1, "page": 1, "num": 1000, "channel": "chunlei",
+                  "app_id": 250528, "bdstoken": self.token(), "clienttype": 0}
+        if with_dlink:
+            params["dlink"] = 1
+        data = self.req("/api/list", params)
         return data.get("list") or []
 
 

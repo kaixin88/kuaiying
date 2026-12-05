@@ -38,4 +38,4 @@ if [ "$NODE_OK" -eq 0 ] && [ ! -x .runtime/node/bin/node ]; then
 fi
 
 python kuaiying.py init
-printf '\n安装完成。启动设置页：\n  .venv/bin/python kuaiying.py ui --host 0.0.0.0 --port 8765\n'
+printf '\n安装完成。启动用户网页：\n  .venv/bin/python kuaiying.py ui --host 0.0.0.0 --port 8765\n启动后，搜索、转存、下载、授权和追剧都可在网页完成。\n'

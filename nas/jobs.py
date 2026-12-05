@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""网页搜索产生的转存、下载与清理任务。"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+import core
+import downloads
+
+TEMP_REMOTE_ROOT = "/快影自动追剧/临时下载"
+_last_progress = {}
+
+
+def _candidate(job: dict) -> dict:
+    return {"title": job["title"], "raw_title": job.get("raw_title") or job["title"],
+            "quality": job.get("quality") or "", "pan_type": job["source_pan"],
+            "share_url": job["source_url"], "passcode": job.get("source_passcode") or ""}
+
+
+def _progress(job_id: int, done: int, total: int, current: str) -> None:
+    now = time.monotonic()
+    if now - _last_progress.get(job_id, 0) < 0.7 and (not total or done < total):
+        return
+    _last_progress[job_id] = now
+    percent = min(99, round(done * 100 / total)) if total else 10
+    core.update_transfer_job(job_id, status="downloading", progress=percent,
+        downloaded_bytes=int(done), total_bytes=int(total), message="正在下载 " + str(current)[-150:])
+
+
+def _cleanup(job_id: int, drive: str, folder: str) -> tuple[bool, str]:
+    expected = TEMP_REMOTE_ROOT.rstrip("/") + "/"
+    if not folder.startswith(expected) or len(folder) <= len(expected):
+        return False, "安全保护：只允许清理本次任务创建的临时转存目录"
+    core.update_transfer_job(job_id, status="cleaning", message="本地文件已核验，正在清理本次网盘转存")
+    try:
+        downloads.cleanup_remote(drive, folder)
+        return True, "本次临时网盘目录已清理"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_job(job_id: int) -> None:
+    job = core.get_transfer_job(job_id)
+    if not job:
+        return
+    cfg = core.load_config()
+    os.environ.update(core.auth_env())
+    core.update_transfer_job(job_id, status="transferring", progress=2, message="正在转存到 " + job["target_drive"])
+    remote_title = job["title"]
+    remote_root = cfg.get("save_root") or "/快影自动追剧"
+    cleanup = bool(job.get("cleanup_requested"))
+    if job["action"] == "download":
+        remote_root = TEMP_REMOTE_ROOT if cleanup else remote_root.rstrip("/") + "/NAS下载"
+        remote_title = f"{job['title']} · {'临时下载' if cleanup else '下载'} {job_id}"
+    remote_cfg = dict(cfg)
+    remote_cfg["save_root"] = remote_root
+    try:
+        own = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
+        if not own.get("ok"):
+            raise RuntimeError(own.get("error") or "转存失败")
+        core.update_transfer_job(job_id, own_url=own.get("share_url") or "", own_passcode=own.get("passcode") or "",
+            remote_folder=own.get("folder") or "", progress=8, message="网盘转存完成")
+        if job["action"] == "transfer":
+            core.update_transfer_job(job_id, status="completed", progress=100, message="已转存，可在下方打开自有分享")
+            core.log_activity(f"网页转存成功：{job['title']}")
+            return
+        root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        core.update_transfer_job(job_id, download_root=str(root), status="downloading", progress=5,
+            message="转存完成，开始下载到 NAS")
+        local = downloads.download_remote(job["target_drive"], own["folder"], root,
+                                          f"{job['title']} {job.get('quality') or ''}".strip(),
+                                          lambda d, t, c: _progress(job_id, d, t, c))
+        if not local.get("files") or not Path(local["path"]).is_dir():
+            raise RuntimeError("下载结果为空，已保留网盘文件")
+        core.update_transfer_job(job_id, local_path=local["path"], progress=100,
+            downloaded_bytes=local.get("bytes") or 0, message="本地文件下载并核验完成")
+        cleanup_ok = None
+        cleanup_message = "网盘转存已保留"
+        if cleanup:
+            cleanup_ok, cleanup_message = _cleanup(job_id, job["target_drive"], own["folder"])
+            core.update_transfer_job(job_id, cleanup_status="done" if cleanup_ok else "failed")
+        message = f"下载完成：{local['files']} 个文件。{cleanup_message}"
+        core.update_transfer_job(job_id, status="completed", progress=100, error="" if cleanup_ok is not False else cleanup_message,
+            message=message)
+        core.log_activity(f"网页下载成功：{job['title']}，{local['files']} 个文件；{cleanup_message}")
+    except Exception as exc:
+        core.update_transfer_job(job_id, status="error", error=str(exc), message=str(exc))
+        core.log_activity(f"网页任务失败：{job['title']}，{exc}")
+
+
+def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: bool,
+              download_root: str = "") -> dict:
+    if action not in ("transfer", "download"):
+        raise ValueError("未知任务类型")
+    if drive not in core.DRIVES:
+        raise ValueError("未知网盘")
+    if cleanup and (action != "download" or drive == "guangya"):
+        raise ValueError("光鸭暂不支持下载后自动清理，请关闭清理选项")
+    if action == "download":
+        root = Path(download_root).expanduser() if download_root else core.download_root_path()
+        if not root.is_absolute():
+            root = core.BASE_DIR / root
+        root.mkdir(parents=True, exist_ok=True)
+        download_root = str(root.resolve())
+    else:
+        cleanup = False
+        download_root = ""
+    job_id = core.create_transfer_job(candidate, title, action, drive, cleanup, download_root)
+    threading.Thread(target=run_job, args=(job_id,), daemon=True).start()
+    return core.get_transfer_job(job_id)
+
+
+def retry_cleanup(job_id: int) -> dict:
+    job = core.get_transfer_job(job_id)
+    if not job or job.get("status") != "completed" or not job.get("local_path"):
+        raise ValueError("只有已完成下载的任务可以重试清理")
+    if not job.get("cleanup_requested") or job.get("cleanup_status") == "done":
+        raise ValueError("该任务无需清理")
+    if not Path(job["local_path"]).is_dir():
+        raise ValueError("本地下载目录已不存在，不能清理网盘")
+    def worker():
+        ok, message = _cleanup(job_id, job["target_drive"], job["remote_folder"])
+        core.update_transfer_job(job_id, status="completed", cleanup_status="done" if ok else "failed",
+            error="" if ok else message, message=("清理完成" if ok else "本地文件仍在，但网盘清理失败：" + message))
+    threading.Thread(target=worker, daemon=True).start()
+    return core.get_transfer_job(job_id)

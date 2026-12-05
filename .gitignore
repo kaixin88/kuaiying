@@ -7,4 +7,5 @@ __pycache__/
 *.pyc
 .venv/
 .runtime/
+downloads/
 .DS_Store

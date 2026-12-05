@@ -467,17 +467,23 @@ class QuarkClient:
         
         return result["data"][0]["download_url"]
     
-    def download_file(self, file_id: str, save_path: str) -> str:
-        """下载文件（流式写盘，避免大文件占满内存）"""
+    def download_file(self, file_id: str, save_path: str, progress=None) -> str:
+        """流式下载；requests 保留夸克签名 URL 的服务端兼容行为。"""
+        import requests
         url = self.get_download_url(file_id)
-        
-        with self.client.stream("GET", url, follow_redirects=True,
-                                headers=self.DOWNLOAD_HEADERS, timeout=300) as response:
+        written = 0
+        with requests.get(url, headers=self.DOWNLOAD_HEADERS, cookies=self.client.cookies,
+                          stream=True, allow_redirects=True, timeout=(30, 300)) as response:
             response.raise_for_status()
             with open(save_path, "wb") as f:
-                for chunk in response.iter_bytes(1 << 20):
+                for chunk in response.iter_content(1 << 20):
+                    if not chunk:
+                        continue
                     f.write(chunk)
-        
+                    written += len(chunk)
+                    if progress:
+                        progress(written)
+
         return save_path
 
 # ============================================================

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>快影自动追剧 · NAS 用户端</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="login" class="login-screen hidden">
+  <form id="loginForm" class="login-card">
+    <div class="brand-mark">快</div><h1>打开你的快影</h1>
+    <p>输入这台 NAS 的网页访问密钥。密钥只在当前浏览器保存。</p>
+    <input id="loginKey" type="password" autocomplete="current-password" placeholder="网页访问密钥" required>
+    <button class="primary full" type="submit">进入快影</button><p id="loginError" class="error-text"></p>
+  </form>
+</div>
+<div id="app" class="app-shell">
+<header class="topbar">
+  <a class="brand" href="#search"><span class="brand-mark">快</span><span><b>快影自动追剧</b><small>NAS 用户端</small></span></a>
+  <nav class="main-nav">
+    <button class="nav-item active" data-tab="search">搜索</button>
+    <button class="nav-item" data-tab="tasks">任务 <span id="activeBadge" class="badge hidden">0</span></button>
+    <button class="nav-item" data-tab="subscriptions">追剧</button>
+    <button class="nav-item" data-tab="settings">设置</button>
+  </nav>
+  <div class="local-status"><i></i><span>NAS 本机运行</span></div>
+</header>
+<main>
+<section id="page-search" class="page active">
+  <div class="hero">
+    <div class="eyebrow">你的私人影视资源入口</div><h1>想看什么，直接搜</h1>
+    <p>找到资源后，转存到自己的网盘，或直接下载到 NAS。</p>
+    <form id="searchForm" class="search-box">
+      <span class="search-icon">⌕</span><input id="q" autocomplete="off" placeholder="输入剧名、电影名，例如：抓娃娃" required>
+      <button id="searchBtn" class="primary" type="submit">搜索</button>
+    </form>
+    <div class="hero-notes"><span>多来源一起找</span><span>清晰度自己选</span><span>下载进度可见</span></div>
+  </div>
+  <div id="setupHint" class="setup-hint hidden"></div>
+  <div id="searchLoading" class="loading-panel hidden"><span class="spinner"></span><b id="loadingText">正在搜索</b><p>会依次查询你配置的搜索服务，可能需要一点时间。</p></div>
+  <div id="resultArea" class="hidden">
+    <div class="section-head"><div><h2 id="resultTitle">搜索结果</h2><p id="resultCount"></p></div><button id="subscribeSearch" class="soft">＋ 追剧</button></div>
+    <div class="filter-bar"><div id="panFilters" class="segmented"><button class="active" data-pan="all">全部来源</button></div>
+      <select id="filterQuality"><option value="all">全部清晰度</option></select>
+    </div>
+    <div id="results" class="result-list"></div>
+    <div id="noFiltered" class="empty hidden"><b>没有符合筛选条件的结果</b><p>换个来源或清晰度看看。</p></div>
+  </div>
+  <div id="welcome" class="welcome-grid">
+    <article><span>01</span><h3>搜索资源</h3><p>输入片名，搜索结果直接展示在网页里。</p></article>
+    <article><span>02</span><h3>选择保存方式</h3><p>只转存到网盘，或转存后下载到 NAS 本地。</p></article>
+    <article><span>03</span><h3>交给后台处理</h3><p>任务页查看进度；需要时自动清理本次临时转存。</p></article>
+  </div>
+</section>
+<section id="page-tasks" class="page">
+  <div class="page-title"><div><h1>任务中心</h1><p>转存、下载和清理状态都在这里。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
+  <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
+  <div id="jobs" class="job-list"></div>
+  <div class="section-head share-head"><div><h2>我的网盘分享</h2><p>搜索转存和追剧生成的自有分享。</p></div></div>
+  <div id="shares" class="share-list"></div>
+</section>
+<section id="page-subscriptions" class="page">
+  <div class="page-title"><div><h1>我的追剧</h1><p>添加想持续关注的剧，后台会按设置自动查找并转存。</p></div></div>
+  <form id="subForm" class="inline-add"><input id="subTitle" placeholder="输入完整剧名，例如：庆余年" required><button class="primary" type="submit">＋ 添加追剧</button></form>
+  <div class="notice">自动追剧会保留网盘分享，不会因为热度或是否完结而自动删除。</div>
+  <div id="subs" class="subscription-grid"></div>
+</section>
+<section id="page-settings" class="page">
+  <div class="page-title"><div><h1>设置</h1><p>只配置你自己的搜索、网盘和下载方式。</p></div></div>
+  <form id="settingsForm">
+    <div class="settings-grid">
+      <section class="settings-card wide"><div class="card-title"><span>⌕</span><div><h2>搜索服务</h2><p>可添加多个服务；前面没有合适结果时，会继续尝试后面的。</p></div></div>
+        <label>聚合搜索服务地址 <span class="label-note">每行一个</span></label>
+        <textarea id="settingSearchServices" rows="3" placeholder="https://你的搜索服务地址"></textarea>
+        <label>参与搜索的来源</label><div id="settingSources" class="check-row">
+          <label><input type="checkbox" name="source" value="quark">夸克</label><label><input type="checkbox" name="source" value="guangya">光鸭</label><label><input type="checkbox" name="source" value="baidu">百度</label>
+        </div><label>需要的清晰度</label><div class="check-row">
+          <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
+        </div>
+      </section>
+      <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>设置默认行为，搜索时仍可临时调整。</p></div></div>
+        <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
+        <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
+        <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
+        <small id="resolvedDownloadRoot" class="field-help"></small>
+        <label class="switch-line"><span><b>下载后清理本次转存</b><small>仅作为新任务的默认值，可逐次更改</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
+        <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
+      </section>
+      <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与分享有效性抽查。</p></div></div>
+        <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
+        <label>每轮复核分享数量</label><input id="settingVerify" type="number" min="1" value="40">
+        <div class="notice compact">清晰度、来源和保存位置均使用上面的个人设置。</div>
+      </section>
+    </div>
+    <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
+  </form>
+  <div class="section-head"><div><h2>网盘授权</h2><p>凭据仅保存在这台 NAS，不会提交到代码仓库。</p></div></div>
+  <div id="authList" class="auth-grid"></div>
+  <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
+</section>
+</main>
+<footer>快影自动追剧 · 数据与下载均在你的 NAS 本机</footer>
+</div>
+
+<dialog id="actionDialog" class="modal">
+ <form id="actionForm">
+  <button type="button" class="modal-close" data-close="actionDialog">×</button><div class="eyebrow" id="actionKindLabel">保存资源</div><h2 id="actionTitle"></h2><p id="actionMeta" class="muted"></p>
+  <input type="hidden" id="actionId"><input type="hidden" id="actionKind">
+  <label>转存到</label><select id="actionDrive"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
+  <div id="downloadFields"><label>下载到 NAS 目录</label><div class="path-input"><input id="actionDownloadRoot"><button id="actionBrowse" type="button" class="soft">选择</button></div>
+    <label class="switch-line cleanup-option"><span><b>下载完成后清理本次转存</b><small>只清理任务新建的临时目录，不动已有网盘文件</small></span><input id="actionCleanup" type="checkbox" role="switch"></label>
+    <p id="cleanupHint" class="field-help"></p></div>
+  <div class="modal-actions"><button type="button" class="soft" data-close="actionDialog">取消</button><button id="actionSubmit" class="primary" type="submit">开始</button></div>
+ </form>
+</dialog>
+<dialog id="authDialog" class="modal auth-modal">
+ <button type="button" class="modal-close" data-close="authDialog">×</button><h2 id="authTitle">网盘授权</h2><p class="muted">选择你方便的登录方式。</p>
+ <div id="authMethods" class="segmented auth-methods"></div>
+ <div id="qrArea" class="auth-pane"><img id="qrImage" alt="网盘登录二维码"><p id="qrMessage">请使用对应网盘 App 扫码并确认登录。</p><button id="refreshQr" type="button" class="soft full">刷新二维码</button></div>
+ <div id="cookieArea" class="auth-pane hidden"><label>网盘 Cookie</label><textarea id="cookieInput" rows="5" placeholder="粘贴你自己账号的 Cookie"></textarea><p class="field-help">夸克建议使用 __pus，百度建议使用 BDUSS。仅保存在本机 data/auth。</p><button id="saveCookie" type="button" class="primary full">保存 Cookie</button></div>
+ <div id="passwordArea" class="auth-pane hidden"><label>百度账号</label><input id="baiduUser" autocomplete="username"><label>密码</label><input id="baiduPassword" type="password" autocomplete="current-password"><button id="passwordLogin" type="button" class="primary full">登录百度网盘</button><p class="field-help">密码只用于本次官方登录，不会保存。如果百度要求图形验证码、手机或设备二次验证，请改用扫码。</p></div>
+</dialog>
+<dialog id="fsDialog" class="modal fs-modal">
+ <button type="button" class="modal-close" data-close="fsDialog">×</button><h2>选择 NAS 目录</h2><p id="fsCurrent" class="path-display"></p>
+ <div class="fs-toolbar"><button id="fsUp" class="soft" type="button">↑ 上一级</button><input id="fsNewName" placeholder="新文件夹名称"><button id="fsMkdir" class="soft" type="button">新建</button></div>
+ <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
+</dialog>
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body></html>

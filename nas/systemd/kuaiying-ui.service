@@ -1,5 +1,5 @@
 [Unit]
-Description=KuaiYing local setup and drive authorization
+Description=KuaiYing NAS user web
 After=network-online.target
 
 [Service]
