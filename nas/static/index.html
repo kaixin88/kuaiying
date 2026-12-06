@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=3">
+<link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -20,7 +20,6 @@
   <nav class="main-nav">
     <button class="nav-item active" data-tab="search">搜索</button>
     <button class="nav-item" data-tab="tasks">任务 <span id="activeBadge" class="badge hidden">0</span></button>
-    <button class="nav-item" data-tab="duanju">短剧</button>
     <button class="nav-item" data-tab="subscriptions">追剧</button>
     <button class="nav-item" data-tab="settings">设置</button>
   </nav>
@@ -60,11 +59,6 @@
   <div class="section-head share-head"><div><h2>我的网盘分享</h2><p>搜索转存和追剧生成的自有分享。</p></div></div>
   <div id="shares" class="share-list"></div>
 </section>
-<section id="page-duanju" class="page">
-  <div class="page-title"><div><h1>短剧热播</h1><p id="duanjuMeta">每天凌晨自动采集热播榜、热搜榜与最近更新。</p></div><button id="refreshDuanju" class="soft">立即采集</button></div>
-  <div id="duanjuFilters" class="segmented filter-tabs"><button class="active" data-board="all">全部</button><button data-board="hot">热播榜</button><button data-board="hotsearch">热搜</button><button data-board="new">最近更新</button></div>
-  <div id="duanjuList" class="duanju-list"></div>
-</section>
 <section id="page-subscriptions" class="page">
   <div class="page-title"><div><h1>我的追剧</h1><p>添加想持续关注的剧，后台会按设置自动查找并转存。</p></div></div>
   <form id="subForm" class="inline-add"><input id="subTitle" placeholder="输入完整剧名，例如：庆余年" required><button class="primary" type="submit">＋ 添加追剧</button></form>
@@ -96,13 +90,6 @@
         <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
         <label>每轮复核分享数量</label><input id="settingVerify" type="number" min="1" value="40">
         <div class="notice compact">清晰度、来源和保存位置均使用上面的个人设置。</div>
-      </section>
-      <section class="settings-card"><div class="card-title"><span>◎</span><div><h2>成品源与短剧</h2><p>爱盼优先取现成资源；短剧榜单凌晨自动留档。</p></div></div>
-        <label class="switch-line"><span><b>优先用爱盼成品源</b><small>清晰度达标就直接转存，不再自己清洗链接</small></span><input id="settingAipan" type="checkbox" role="switch"></label>
-        <div class="path-input"><input id="settingAipanPages" type="number" min="1" value="40"><button id="refreshAipan" type="button" class="soft">刷新索引</button></div>
-        <small id="aipanStatus" class="field-help"></small>
-        <label class="switch-line"><span><b>每天凌晨采集短剧榜单</b><small>热播榜 / 热搜 / 最近更新，落到本机</small></span><input id="settingDuanju" type="checkbox" role="switch"></label>
-        <div class="time-row"><input id="settingDuanjuHour" type="number" min="0" max="23" value="3"><span>时</span><input id="settingDuanjuMinute" type="number" min="0" max="59" value="10"><span>分之后跑</span></div>
       </section>
     </div>
     <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
@@ -139,5 +126,5 @@
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=4"></script>
+<script src="/static/app.js"></script>
 </body></html>

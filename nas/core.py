@@ -12,7 +12,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -22,31 +21,12 @@ DB_FILE = DATA_DIR / "kuaiying.db"
 AUTH_FILE = DATA_DIR / "auth" / "cookies.json"
 DRIVES = ("quark", "guangya", "baidu")
 DRIVE_NAMES = {"quark": "夸克", "guangya": "光鸭", "baidu": "百度"}
-QUALITY_RANK = {"remux": 0, "2160p": 1, "1080p": 2, "720p": 3, "480p": 4}
-QUALITY_LABEL = {"remux": "原盘", "2160p": "4K", "1080p": "1080P", "720p": "720P", "480p": "标清"}
-# 清晰度判定顺序很重要：原盘先认，再认 4K，最后才看 1080
-QUALITY_RULES = (
-    ("remux", r"remux|untouched|bdmv|原盘|蓝光原盘|iso镜像|iso\b"),
-    ("2160p", r"2160p|4k|uhd|3840\s*[x×*]\s*2160"),
-    ("1080p", r"1080p|1080i|1920\s*[x×*]\s*1080|fhd|全高清"),
-    ("720p", r"720p|1280\s*[x×*]\s*720"),
-    ("480p", r"480p|854\s*[x×*]\s*480|640\s*[x×*]\s*480"),
-)
-# 画质加分项与扣分项（参考巡影的选源口径：覆盖优先，体积=质量，避开枪版/样片）
-QUALITY_BONUS = {"hdr": 4, "dv": 3, "60fps": 2, "10bit": 2, "高码": 3, "中字": 2, "国语": 1, "内封": 1}
-QUALITY_PENALTY = {"枪版": -45, "ts版": -45, "cam": -45, "样片": -30, "预告": -30, "花絮": -30, "试看": -20}
+QUALITY_RANK = {"remux": 0, "2160p": 1, "1080p": 2, "720p": 3}
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
     "target_drive": "quark",
     "qualities": ["2160p", "1080p"],
     "search_services": [],
-    "aipan_enabled": True,
-    "aipan_pages": 40,
-    "aipan_night_pages": 8,
-    "aipan_detail_limit": 6,
-    "duanju_enabled": True,
-    "duanju_hour": 3,
-    "duanju_minute": 10,
     "save_root": "/快影自动追剧",
     "interval_minutes": 60,
     "request_timeout": 25,
@@ -213,23 +193,7 @@ def db_connect() -> sqlite3.Connection:
       total_bytes INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
-    CREATE TABLE IF NOT EXISTS aipan_index (
-      movie_id TEXT PRIMARY KEY, title TEXT NOT NULL, year INTEGER, score REAL,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE IF NOT EXISTS short_dramas (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, board TEXT NOT NULL,
-      board_label TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL, title TEXT NOT NULL,
-      drama_url TEXT NOT NULL, extra TEXT NOT NULL DEFAULT '', episodes INTEGER,
-      quark_url TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '',
-      snapshot_date TEXT NOT NULL, captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(source,board,snapshot_date,drama_url)
-    );
     """)
-    try:
-        db.execute("ALTER TABLE resources ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass  # 老库已有该列
     return db
 
 
@@ -254,17 +218,7 @@ def list_resources(limit: int = 300) -> list[dict]:
     db = db_connect()
     rows = db.execute("""SELECT r.*,s.title FROM resources r JOIN subscriptions s ON s.id=r.subscription_id
       ORDER BY r.id DESC LIMIT ?""", (limit,)).fetchall()
-    out = []
-    for row in rows:
-        item = dict(row)
-        try:
-            coverage = json.loads(item.get("coverage_json") or "[]")
-        except json.JSONDecodeError:
-            coverage = []
-        item["coverage"] = coverage_text({"coverage": coverage})
-        item["quality_label"] = QUALITY_LABEL.get(item.get("quality") or "", item.get("quality") or "")
-        out.append(item)
-    return out
+    return [dict(r) for r in rows]
 
 
 def add_subscription(title: str, qualities: list[str] | None = None, target_drive: str | None = None) -> int:
@@ -373,107 +327,42 @@ def signature(pan: str, url: str) -> str:
 
 def quality_of(text: str) -> str | None:
     value = (text or "").lower()
-    for quality, pattern in QUALITY_RULES:
-        if re.search(pattern, value):
-            return quality
+    if "remux" in value:
+        return "remux"
+    if "2160p" in value or re.search(r"\b4k\b", value):
+        return "2160p"
+    if "1080p" in value:
+        return "1080p"
+    if "720p" in value:
+        return "720p"
     return None
 
 
-def quality_flags(text: str) -> set[str]:
-    value = (text or "").lower()
-    flags = set()
-    patterns = {
-        "hdr": r"\bhdr(?:10|10\+)?\b",
-        "dv": r"\bdv\b|dolby\s*vision|杜比视界",
-        "60fps": r"60\s*fps",
-        "10bit": r"10\s*bit",
-        "高码": r"高码|高码率|hevc|h\.?265|x265",
-        "中字": r"中字|中文字幕|简中|繁中|双语字幕",
-        "国语": r"国语|国配",
-        "内封": r"内封|内嵌字幕",
-    }
-    for key, pattern in patterns.items():
-        if re.search(pattern, value):
-            flags.add(key)
-    for word in ("枪版", "ts版", "cam", "样片", "预告", "花絮", "试看", "hdrip", "dvdscr"):
-        if word in value:
-            flags.add(word)
-    return flags
-
-
-
-def quality_score(text: str, quality: str | None) -> int:
-    """同一覆盖范围下的择优分：清晰度为主，画质标签加减分。"""
-    score = (100 - QUALITY_RANK.get(quality or "", 5) * 10)
-    flags = quality_flags(text)
-    for key, bonus in QUALITY_BONUS.items():
-        if key in flags:
-            score += bonus
-    for key, penalty in QUALITY_PENALTY.items():
-        if key in flags:
-            score += penalty
-    return score
-
-
 def coverage_of(text: str) -> list[dict]:
-    """解析资源标题能覆盖到第几集；识别不出来就当作不覆盖（宁缺勿滥）。"""
     text = text or ""
-    season_match = re.search(r"第\s*(\d+)\s*季|\bs(\d{1,2})\b", text, re.I)
+    season_match = re.search(r"(?:第\s*(\d+)\s*季|s(\d{1,2})\b)", text, re.I)
     season = int(season_match.group(1) or season_match.group(2)) if season_match else 1
-    strict = bool(season_match) and season > 1  # 第 2 季起必须标题明写季号
-    full = re.search(r"全\s*(\d{1,4})\s*集|全集|完结|打包", text)
+    full = re.search(r"全\s*(\d{1,3})\s*集|全集", text)
     if full:
         end = int(full.group(1)) if full.group(1) else 999
-        return [{"season": season, "start": 1, "end": end, "complete": True,
-                 "strict_season": strict, "kind": "full"}]
-    upto = re.search(r"(?:更新|更|已更)(?:新)?(?:至|到)\s*(?:第\s*)?(?:ep|e|p)?\s*(\d{1,4})\s*(?:集|话|期)?", text, re.I)
+        return [{"season": season, "start": 1, "end": end}]
+    upto = re.search(r"更新(?:至|到)\s*(?:第\s*)?(\d{1,3})\s*(?:集|话)", text)
     if upto:
-        return [{"season": season, "start": 1, "end": int(upto.group(1)), "complete": False,
-                 "strict_season": strict, "kind": "upto"}]
+        return [{"season": season, "start": 1, "end": int(upto.group(1))}]
     ranges = []
     for m in re.finditer(r"(?:s(\d{1,2})\s*)?(?:e|p)?\s*(\d{1,3})\s*[-~至到]\s*(?:s\d{1,2}\s*)?(?:e|p)?\s*(\d{1,3})", text, re.I):
         a, b = int(m.group(2)), int(m.group(3))
         if 0 < a < b <= 500:
-            ranges.append({"season": int(m.group(1) or season), "start": a, "end": b,
-                           "complete": False, "strict_season": strict, "kind": "range"})
+            ranges.append({"season": int(m.group(1) or season), "start": a, "end": b})
     if ranges:
         return ranges
     single = re.search(r"(?:s(\d{1,2})\s*)?(?:e|第)\s*(\d{1,3})\s*(?:集)?", text, re.I)
-    if single:
-        return [{"season": int(single.group(1) or season), "start": int(single.group(2)),
-                 "end": int(single.group(2)), "complete": False, "strict_season": strict, "kind": "single"}]
-    loose = re.search(r"(\d{1,4})\s*集", text)
-    if loose:
-        return [{"season": season, "start": 1, "end": int(loose.group(1)), "complete": True,
-                 "strict_season": strict, "kind": "full"}]
-    return []
+    return [{"season": int(single.group(1) or season), "start": int(single.group(2)),
+             "end": int(single.group(2))}] if single else []
 
 
 def coverage_end(item: dict) -> int:
     return max([int(x.get("end") or 0) for x in item.get("coverage") or []] or [0])
-
-
-def coverage_text(item: dict) -> str:
-    parts = []
-    for span in item.get("coverage") or []:
-        start, end = int(span.get("start") or 0), int(span.get("end") or 0)
-        kind = span.get("kind") or ("full" if span.get("complete") else "")
-        if not end:
-            continue
-        if kind == "full":
-            parts.append("全集待定" if end >= 999 else f"全{end}集")
-        elif kind == "upto":
-            parts.append(f"更新至{end}集")
-        elif kind == "range":
-            parts.append(f"{start}-{end}集")
-        elif kind == "single":
-            parts.append(f"第{end}集")
-        elif start <= 1:
-            parts.append(f"更新至{end}集")
-        else:
-            parts.append(f"{start}-{end}集" if start != end else f"第{end}集")
-    return " / ".join(parts)
-
 
 
 def _iter_provider_items(data: dict):
@@ -493,7 +382,7 @@ def _iter_provider_items(data: dict):
                 yield item.get("pan_type") or item.get("type") or "", item
 
 
-def candidates_from_response(data: dict, title: str, provider: str = "") -> list[dict]:
+def candidates_from_response(data: dict, title: str) -> list[dict]:
     out = []
     wanted = re.sub(r"[\s·・_-]+", "", title).lower()
     for pan_key, item in _iter_provider_items(data):
@@ -510,27 +399,13 @@ def candidates_from_response(data: dict, title: str, provider: str = "") -> list
         if wanted and wanted not in normalized:
             continue
         size = item.get("size") or item.get("size_bytes") or 0
-        size_bytes = int(size) if str(size).isdigit() else 0
-        if isinstance(size, str) and not size.isdigit():
-            size_bytes = aipan_size(size)
         out.append({
             "signature": signature(pan, str(link)), "pan_type": pan, "share_url": str(link),
             "passcode": str(item.get("password") or item.get("passcode") or ""),
             "raw_title": note, "quality": quality_of(note), "coverage": coverage_of(note),
-            "size_bytes": size_bytes, "provider": provider or str(item.get("provider") or ""),
-            "flags": sorted(quality_flags(note)), "title": note,
+            "size_bytes": int(size) if str(size).isdigit() else 0,
         })
     return out
-
-
-def aipan_size(text: str) -> int:
-    """把「8.7 GB」这类体积文本折算成字节，用于同清晰度内比大小。"""
-    units = {"tb": 1024 ** 4, "gb": 1024 ** 3, "mb": 1024 ** 2, "kb": 1024, "b": 1}
-    match = re.match(r"\s*([\d.]+)\s*(TB|GB|MB|KB|B)\b", text or "", re.I)
-    if not match:
-        return 0
-    return int(float(match.group(1)) * units[match.group(2).lower()])
-
 
 
 def http_json(url: str, method: str = "GET", body: dict | None = None,
@@ -562,134 +437,54 @@ def search_one(service, title: str, drives: list[str], timeout: int) -> list[dic
     if service.get("token"):
         headers["Authorization"] = "Bearer " + str(service["token"])
     data = http_json(url, headers=headers, timeout=timeout)
-    provider = str(service.get("name") or urllib.parse.urlparse(base).hostname or base)
-    return candidates_from_response(data, title, provider)
+    return candidates_from_response(data, title)
 
 
-def merge_candidates(target: dict[str, dict], rows: list[dict]) -> None:
-    """同一分享链接可能被多个来源重复给出：保留信息最全的那份，不重复占位。"""
-    for row in rows:
-        key = row["signature"]
-        old = target.get(key)
-        if old is None:
-            target[key] = row
-            continue
-        if QUALITY_RANK.get(row.get("quality") or "", 9) < QUALITY_RANK.get(old.get("quality") or "", 9):
-            old["quality"] = row["quality"]
-        if coverage_end(row) > coverage_end(old):
-            old["coverage"] = row["coverage"]
-        if (row.get("size_bytes") or 0) > (old.get("size_bytes") or 0):
-            old["size_bytes"] = row["size_bytes"]
-        if len(row.get("raw_title") or "") > len(old.get("raw_title") or ""):
-            old["raw_title"] = row["raw_title"]
-        if row.get("passcode") and not old.get("passcode"):
-            old["passcode"] = row["passcode"]
-        providers = {p for p in (old.get("provider") or "").split("/") if p}
-        if row.get("provider"):
-            providers.add(row["provider"])
-        old["provider"] = "/".join(sorted(providers))
-
-
-def rank_candidates(rows: list[dict], cfg: dict | None = None) -> list[dict]:
-    """排序口径（与巡影一致）：覆盖优先 → 清晰度与画质分 → 体积。"""
-    def key(item: dict):
-        return (coverage_end(item),
-                quality_score(item.get("raw_title") or "", item.get("quality")),
-                item.get("size_bytes") or 0)
-    ordered = sorted(rows, key=key, reverse=True)
-    wanted = (cfg or {}).get("qualities") or []
-    if not wanted:
-        return ordered
-    preferred = [r for r in ordered if r.get("quality") in wanted]
-    rest = [r for r in ordered if r.get("quality") not in wanted]
-    return preferred + rest
-
-
-def pick_best(rows: list[dict], qualities: list[str]) -> list[dict]:
-    """按目标清晰度逐档挑一条：同档里覆盖最全、画质分最高、体积最大者优先。"""
-    picks = []
-    for quality in qualities:
-        group = [r for r in rows if r.get("quality") == quality]
-        if not group:
-            continue
-        group = rank_candidates(group)
-        picks.append(group[0])
-    return picks
-
-
-def aggregate_search(title: str, cfg: dict, db=None, log_fn=None) -> list[dict]:
-    """先爱盼成品源，清晰度达标就只取它；不够再按配置的聚合服务补，最后合并择优。"""
-    logger = log_fn or log
-    db = db or db_connect()
+def aggregate_search(title: str, cfg: dict) -> list[dict]:
+    """按顺序查询；有结果仍继续补全缺少的清晰度，服务失败自动切换。"""
     found: dict[str, dict] = {}
-    errors: list[str] = []
-    if cfg.get("aipan_enabled", True):
-        try:
-            import aipan
-
-            if not aipan.index_count(db)["count"]:
-                # 首次别等太久：先铺最近 12 页，全量留给夜间或手动「刷新索引」
-                aipan.refresh_index(db, pages=min(12, int(cfg.get("aipan_pages") or 40)), log=logger)
-            merge_candidates(found, [r for r in aipan.candidates(db, title, cfg, log=logger)
-                                     if r["pan_type"] in cfg["source_drives"]])
-            if not found:  # 索引没收录，多半是新片：补刷最近几页再来一次
-                aipan.refresh_index(db, pages=3, log=logger)
-                merge_candidates(found, [r for r in aipan.candidates(db, title, cfg, log=logger)
-                                         if r["pan_type"] in cfg["source_drives"]])
-        except Exception as exc:
-            errors.append(f"爱盼：{exc}")
-        available = {r.get("quality") for r in found.values()}
-        if found and set(cfg["qualities"]).issubset(available):
-            logger(f"{title}：爱盼已给出 {'/'.join(sorted(x or '未知' for x in available))}，直接取用")
-            return rank_candidates(list(found.values()), cfg)
+    errors = []
     services = cfg.get("search_services") or []
-    if not services and not found:
-        raise RuntimeError("爱盼没有收录这条，且还没有配置聚合搜索服务：请到「设置」添加服务地址，或先刷新爱盼索引")
     for service in services:
         try:
             rows = search_one(service, title, cfg["source_drives"], int(cfg.get("request_timeout", 25)))
-            merge_candidates(found, [r for r in rows if r["pan_type"] in cfg["source_drives"]])
+            for row in rows:
+                if row["pan_type"] in cfg["source_drives"]:
+                    found.setdefault(row["signature"], row)
             available = {r.get("quality") for r in found.values() if r["pan_type"] in cfg["source_drives"]}
             if found and set(cfg["qualities"]).issubset(available):
                 break
         except Exception as exc:  # 单服务失败不阻断后续服务
             errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
             continue
+    if not services:
+        raise RuntimeError("请先在设置中添加至少一个聚合搜索服务")
     if not found and errors:
-        logger("部分来源不可用：" + "；".join(errors))
-    return rank_candidates(list(found.values()), cfg)
-
+        log("部分聚合服务不可用：" + "；".join(errors))
+    return list(found.values())
 
 
 def verify_link(pan: str, url: str, passcode: str = "") -> bool:
-    """分享是否还能打开：夸克走官方 token 接口，其他盘看页面关键字；网络抖动重试一次。"""
-    for attempt in range(2):
-        if pan == "quark":
-            match = re.search(r"/s/([A-Za-z0-9]+)", url or "")
-            if not match:
-                return False
-            try:
-                data = http_json("https://drive.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc",
-                                 "POST", {"pwd_id": match.group(1), "passcode": passcode or ""},
-                                 {"User-Agent": "Mozilla/5.0"}, 12)
-                expired = (data.get("data") or {}).get("expired_at")
-                if data.get("code") == 0 and data.get("data"):
-                    return not (isinstance(expired, (int, float)) and expired < time.time() * 1000)
-                return False
-            except Exception:
-                time.sleep(0.5 + attempt)
-                continue
+    if pan == "quark":
+        match = re.search(r"/s/([A-Za-z0-9]+)", url or "")
+        if not match:
+            return False
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                html = resp.read(60000).decode("utf-8", "replace")
-            dead_words = ("分享已失效", "分享不存在", "取消分享", "页面不存在", "已过期",
-                          "链接已失效", "分享已取消", "违规", "被封禁", "无法访问")
-            return not any(x in html for x in dead_words)
+            data = http_json("https://drive.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc",
+                             "POST", {"pwd_id": match.group(1), "passcode": passcode or ""},
+                             {"User-Agent": "Mozilla/5.0"}, 12)
+            expired = (data.get("data") or {}).get("expired_at")
+            return data.get("code") == 0 and bool(data.get("data")) and not (
+                isinstance(expired, (int, float)) and expired < time.time() * 1000)
         except Exception:
-            time.sleep(0.5 + attempt)
-    return False
-
+            return False
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read(30000).decode("utf-8", "replace")
+        return not any(x in html for x in ("分享已失效", "分享不存在", "取消分享", "页面不存在", "已过期"))
+    except Exception:
+        return False
 
 
 def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
@@ -724,13 +519,13 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
             continue
         active = verify_link(item["pan_type"], item["share_url"], item.get("passcode") or "") if verify else True
         db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,raw_title,
-          quality,coverage_json,availability,last_checked_at,provider) VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?)
+          quality,coverage_json,availability,last_checked_at) VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
           ON CONFLICT(subscription_id,signature) DO UPDATE SET share_url=excluded.share_url,passcode=excluded.passcode,
           raw_title=excluded.raw_title,quality=excluded.quality,coverage_json=excluded.coverage_json,
-          availability=excluded.availability,last_checked_at=CURRENT_TIMESTAMP,provider=excluded.provider""",
+          availability=excluded.availability,last_checked_at=CURRENT_TIMESTAMP""",
           (sub_id, item["signature"], item["pan_type"], item["share_url"], item.get("passcode") or "",
            item.get("raw_title") or "", item.get("quality"), json.dumps(item.get("coverage") or []),
-           "active" if active else "dead", item.get("provider") or ""))
+           "active" if active else "dead"))
         db.commit()
         if active:
             kept.append(item)
@@ -746,32 +541,33 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         sub_cfg["qualities"] = json.loads(raw)
     target = row["target_drive"] if isinstance(row, sqlite3.Row) else row.get("target_drive")
     sub_cfg["target_drive"] = target or cfg["target_drive"]
-    candidates = aggregate_search(title, sub_cfg, db=db)
+    candidates = aggregate_search(title, sub_cfg)
     active = store_resources(db, int(row["id"]), candidates, bool(cfg.get("verify_links", True)))
     saved, failed = 0, 0
-    # 逐档挑最优的一条：不是把整档全转一遍，覆盖最全的先进网盘
-    for item in pick_best(active, sub_cfg["qualities"]):
-        resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
-                              (int(row["id"]), item["signature"])).fetchone()
-        if not resource or db.execute("SELECT 1 FROM own_shares WHERE resource_id=?", (resource["id"],)).fetchone():
-            continue
-        try:
-            share = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
-            db.execute("""INSERT INTO own_shares(resource_id,drive,share_url,passcode,folder) VALUES (?,?,?,?,?)
-              ON CONFLICT(resource_id) DO UPDATE SET share_url=excluded.share_url,passcode=excluded.passcode,
-              folder=excluded.folder,created_at=CURRENT_TIMESTAMP""",
-              (resource["id"], share["drive"], share["share_url"], share["passcode"], share["folder"]))
-            db.commit()
-            saved += 1
-            record_activity(db, f"{title} {item.get('quality') or ''}：已转存到{DRIVE_NAMES[share['drive']]}并建立分享"
-                                 f"（{coverage_text(item) or '覆盖未知'} · 来源 {item.get('provider') or '聚合'}）")
-        except Exception as exc:
-            failed += 1
-            record_activity(db, f"{title} {item.get('quality') or ''}：转存失败：{exc}")
+    for quality in sub_cfg["qualities"]:
+        choices = [r for r in active if r.get("quality") == quality]
+        choices.sort(key=lambda r: (coverage_end(r), r.get("size_bytes") or 0), reverse=True)
+        for item in choices:
+            resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
+                                  (int(row["id"]), item["signature"])).fetchone()
+            if not resource or db.execute("SELECT 1 FROM own_shares WHERE resource_id=?", (resource["id"],)).fetchone():
+                continue
+            try:
+                share = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
+                db.execute("""INSERT INTO own_shares(resource_id,drive,share_url,passcode,folder) VALUES (?,?,?,?,?)
+                  ON CONFLICT(resource_id) DO UPDATE SET share_url=excluded.share_url,passcode=excluded.passcode,
+                  folder=excluded.folder,created_at=CURRENT_TIMESTAMP""",
+                  (resource["id"], share["drive"], share["share_url"], share["passcode"], share["folder"]))
+                db.commit()
+                saved += 1
+                record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[share['drive']]}并建立分享")
+                break
+            except Exception as exc:
+                failed += 1
+                record_activity(db, f"{title} {quality}：转存失败：{exc}")
     db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
     db.commit()
     return {"title": title, "found": len(candidates), "active": len(active), "saved": saved, "failed": failed}
-
 
 
 def verify_round(cfg: dict) -> int:
@@ -780,67 +576,18 @@ def verify_round(cfg: dict) -> int:
     rows = db.execute("""SELECT * FROM resources WHERE availability='active' AND
       (last_checked_at IS NULL OR last_checked_at < datetime('now','-6 hours'))
       ORDER BY last_checked_at LIMIT ?""", (sample,)).fetchall()
-    if not rows:
-        return 0
     changed = 0
-    with ThreadPoolExecutor(max_workers=min(6, len(rows))) as pool:
-        checks = list(pool.map(lambda r: (r["id"], verify_link(r["pan_type"], r["share_url"], r["passcode"])), rows))
-    for resource_id, active in checks:
+    for row in rows:
+        active = verify_link(row["pan_type"], row["share_url"], row["passcode"])
         db.execute("UPDATE resources SET availability=?,last_checked_at=CURRENT_TIMESTAMP WHERE id=?",
-                   ("active" if active else "dead", resource_id))
+                   ("active" if active else "dead", row["id"]))
         changed += int(not active)
     db.commit()
     return changed
 
 
-NIGHT_FLAG = DATA_DIR / "night-run.txt"
-
-
-def maybe_night_jobs(cfg: dict | None = None, force: bool = False) -> bool:
-    """每天凌晨跑一次：短剧热搜/热播入库 + 爱盼索引增量。跑过就记账，不重复。"""
-    cfg = cfg or load_config()
-    if not cfg.get("duanju_enabled", True):
-        return False
-    now = time.localtime()
-    target = (int(cfg.get("duanju_hour") or 3), int(cfg.get("duanju_minute") or 10))
-    stamp = time.strftime("%Y-%m-%d", now)
-    try:
-        done = NIGHT_FLAG.read_text(encoding="utf-8").strip()
-    except OSError:
-        done = ""
-    if done == stamp and not force:
-        return False
-    if not force:
-        hour_now, minute_now = now.tm_hour, now.tm_min
-        if (hour_now, minute_now) < target:
-            return False  # 还没到点
-        if hour_now >= target[0] + 4:
-            NIGHT_FLAG.parent.mkdir(parents=True, exist_ok=True)
-            NIGHT_FLAG.write_text(stamp, encoding="utf-8")
-            log(f"凌晨窗口（{target[0]:02d}:{target[1]:02d} 起 4 小时内）已过，今天跳过；需要时点「立即采集」")
-            return False
-    NIGHT_FLAG.parent.mkdir(parents=True, exist_ok=True)
-    NIGHT_FLAG.write_text(stamp, encoding="utf-8")
-    log_activity(f"凌晨例行任务：抓短剧榜单（{target[0]:02d}:{target[1]:02d} 之后第一次运行）")
-    import duanju
-
-    duanju.collect_round(log=log)
-    return True
-
-
-def list_short_dramas(board: str | None = None, limit: int = 40) -> list[dict]:
-    import duanju
-
-    db = db_connect()
-    return duanju.latest(db, board, limit)
-
-
 def run_once() -> list[dict]:
     cfg = load_config()
-    try:
-        maybe_night_jobs(cfg)
-    except Exception as exc:
-        log(f"凌晨例行任务失败，不影响本轮追剧：{exc}")
     db = db_connect()
     rows = db.execute("SELECT * FROM subscriptions WHERE enabled=1 ORDER BY last_run_at IS NOT NULL,last_run_at,id").fetchall()
     if not rows:
