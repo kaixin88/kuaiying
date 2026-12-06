@@ -62,6 +62,12 @@ def main():
     run = sub.add_parser("run", help="执行自动追剧")
     run.add_argument("--once", action="store_true", help="只运行一轮（默认）")
     run.add_argument("--daemon", action="store_true", help="按设置间隔持续运行")
+    duanju = sub.add_parser("duanju", help="采集短剧热搜 / 热播榜单")
+    duanju.add_argument("--boards", default="hot,hotsearch,new", help="hot,hotsearch,new")
+    duanju.add_argument("--no-links", action="store_true", help="不抓详情页的夸克直链")
+    aipan = sub.add_parser("aipan", help="刷新爱盼站内索引")
+    aipan.add_argument("--pages", type=int, default=0)
+    sub.add_parser("night", help="手工执行一次凌晨任务（短剧 + 爱盼索引）")
     args = parser.parse_args()
 
     if args.command == "init":
@@ -113,6 +119,27 @@ def main():
     elif args.command == "run":
         init_config()
         cmd_run(args)
+    elif args.command == "duanju":
+        import duanju as duanju_mod
+        from core import db_connect, list_short_dramas
+
+        stats = duanju_mod.collect(db_connect(), [b.strip() for b in args.boards.split(",") if b.strip()],
+                                   with_links=not args.no_links, log=print)
+        print(json.dumps(stats, ensure_ascii=False))
+        for row in list_short_dramas(limit=12):
+            print(f"{row['board_label']} #{row['rank']:>2} {row['title']}  {row['quark_url']}")
+    elif args.command == "aipan":
+        import aipan as aipan_mod
+        from core import db_connect
+
+        cfg = load_config()
+        pages = args.pages or int(cfg.get("aipan_pages") or 40)
+        print(json.dumps({"indexed": aipan_mod.refresh_index(db_connect(), pages=pages, log=print),
+                          **aipan_mod.index_count(db_connect())}, ensure_ascii=False))
+    elif args.command == "night":
+        from core import maybe_night_jobs
+
+        print("已执行" if maybe_night_jobs(load_config(), force=True) else "配置里关掉了凌晨任务")
 
 
 if __name__ == "__main__":

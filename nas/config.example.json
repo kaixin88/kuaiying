@@ -5,6 +5,13 @@
   "search_services": [
     "http://192.168.1.10:8888"
   ],
+  "aipan_enabled": true,
+  "aipan_pages": 40,
+  "aipan_night_pages": 8,
+  "aipan_detail_limit": 6,
+  "duanju_enabled": true,
+  "duanju_hour": 3,
+  "duanju_minute": 10,
   "save_root": "/快影自动追剧",
   "interval_minutes": 60,
   "request_timeout": 25,

@@ -91,6 +91,12 @@ nas/
 | `target_drive` | `quark` | 接收转存的网盘；非法值回退 `quark` |
 | `qualities` | `["2160p","1080p"]` | 目标清晰度；非法值被过滤，全空回退 `1080p` |
 | `search_services` | `[]` | 聚合搜索服务，字符串或 `{url, headers, token, name}` |
+| `aipan_enabled` | `true` | 是否优先用爱盼成品源；关掉后只剩聚合服务 |
+| `aipan_pages` | `40` | 手动「刷新索引」抓取的列表页数，每页约 30 条 |
+| `aipan_night_pages` | `8` | 凌晨增量刷新页数 |
+| `aipan_detail_limit` | `6` | 单次搜索最多打开几个爱盼详情页 |
+| `duanju_enabled` | `true` | 是否每天凌晨采集短剧榜单 |
+| `duanju_hour` / `duanju_minute` | `3` / `10` | 凌晨任务最早从几点几分开始（窗口 4 小时） |
 | `save_root` | `/快影自动追剧` | 网盘保存根目录，必须 `/` 开头且不含 `..` 段 |
 | `interval_minutes` | `60` | 自动追剧间隔，读取时下限 5 |
 | `request_timeout` | `25` | 单次搜索请求超时，仅配置文件可改 |
@@ -108,10 +114,12 @@ nas/
 | 表 | 用途 | 关键字段 |
 | --- | --- | --- |
 | `subscriptions` | 追剧清单 | `title` 唯一、`qualities_json`、`target_drive`、`last_run_at` |
-| `resources` | 追剧搜到的片源 | `subscription_id` + `signature` 唯一、`pan_type`、`share_url`、`passcode`、`quality`、`coverage_json`、`availability`(active/dead)、`last_checked_at` |
+| `resources` | 追剧搜到的片源 | `subscription_id` + `signature` 唯一、`pan_type`、`share_url`、`passcode`、`quality`、`coverage_json`、`availability`(active/dead)、`last_checked_at`、`provider`（爱盼 / 聚合服务名） |
 | `own_shares` | 追剧产生的自有分享 | `resource_id` 唯一、`drive`、`share_url`、`passcode`、`folder` |
 | `activity` | 运行记录 | 保留最近 300 条 |
 | `transfer_jobs` | 网页一次性任务 | 见下 |
+| `aipan_index` | 爱盼站内索引缓存 | `movie_id` 主键、`title`、`year`、`score`、`updated_at` |
+| `short_dramas` | 短剧榜单快照 | `source+board+snapshot_date+drama_url` 唯一、`rank`、`title`、`episodes`、`quark_url`、`cover`；保留 45 天 |
 
 `transfer_jobs` 状态机：
 
@@ -145,11 +153,14 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 `POST /api/search {title}` → `core.aggregate_search()`：
 
-1. 按 `search_services` 顺序请求，单服务异常不阻断后续。
-2. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
-3. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词。
-4. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
-5. 网页只缓存候选，不做验活。最多 160 条，进程内存保存 1 小时；重启即失效，前端会提示"搜索结果已过期"。
+1. **爱盼优先**：`aipan.candidates()` 用本地 `aipan_index` 匹配片名，命中后抓 `/movie/<id>` 详情页，直接拿到「网盘 + 标题 + 体积 + 直链」。已经覆盖用户所选清晰度就立即返回，不再请求其他服务。
+2. 索引为空时先铺最近 12 页（约 30 秒）；没命中则补刷 3 页再试（新片都在前面）。
+3. 仍不够时按 `search_services` 顺序请求，单服务异常不阻断后续。
+4. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
+5. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词。
+6. `merge_candidates()` 按 `signature`（`pan + 链接最后一段`）合并：清晰度取更高、覆盖取更全、体积取更大、来源名合并。
+7. `rank_candidates()` 排序口径：**覆盖集数优先 → 清晰度与画质分 → 体积**；目标清晰度排前面，其余留作兜底。
+8. 网页只缓存候选，不做验活。最多 160 条，进程内存保存 1 小时；重启即失效，前端会提示"搜索结果已过期"。
 
 搜索服务不返回任何结果且没有异常时也返回空列表，前端显示空态；未配置服务则直接报错提示去设置。
 
@@ -269,7 +280,10 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 | GET | `/api/state` | — | 配置、授权状态、追剧、资源、分享、任务、活动 |
 | GET | `/api/jobs` | — | `{jobs:[...]}` |
 | GET | `/api/fs?path=` | — | 目录列表；缺省为下载根；只列子目录，最多 300 |
-| POST | `/api/search` | `{title}` | `{title, results:[{id,raw_title,quality,pan,share_url,passcode}]}` |
+| GET | `/api/duanju?board=&limit=` | — | 短剧榜单快照；`board` 取 `hot` / `hotsearch` / `new`，缺省全部 |
+| POST | `/api/search` | `{title}` | `{title, results:[{id,raw_title,quality,pan,share_url,passcode,provider,coverage,size_text,flags}]}` |
+| POST | `/api/aipan/refresh` | `{pages}` | 重抓爱盼索引，返回 `{ok,count,index}`；40 页约 90 秒 |
+| POST | `/api/duanju/collect` | `{links:bool}` | 立即采集三榜，返回 `{ok,stats,items}` |
 | POST | `/api/jobs` | `{id,title,action,drive,cleanup,download_root}` | `{ok, job}`；`id` 来自搜索缓存 |
 | POST | `/api/jobs/<id>/cleanup` | `{}` | 重试清理 |
 | POST | `/api/settings` | 配置子集 | 保存并返回实际下载根 |
@@ -283,7 +297,7 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 实现细节：
 
 - `Handler.body()` 只读一次请求体，`allowed()` 只看 query 和头部。**不要把鉴权改成读 body**，否则 POST 会挂起等待。
-- `state_payload()` 的 `shares` 是"手动任务分享 + 追剧分享"合并，前端用 `kind` 区分。
+- `state_payload()` 的 `shares` 是"手动任务分享 + 追剧分享"合并，前端用 `kind` 区分；同一个响应还带 `aipan`（索引条数与更新时间）和 `duanju`（最近 30 条榜单）。
 - 设置接口只接受白名单键；`save_root` 必须绝对路径且不含 `..`；`download_root` 会立即建目录；来源、目标、清晰度都做非空校验。
 - 错误统一 `{error: "..."}`，HTTP 400；鉴权失败 401；未匹配路由 404。
 - 静态页面没有外网依赖；`app.js` 把 key 写 localStorage，并每 2 秒轮询进行中任务、每 20 秒整体刷新状态。
@@ -323,7 +337,17 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 
 ### 8.2 新增清晰度
 
-`core.QUALITY_RANK` → `quality_of()` 识别规则 → `DEFAULT_CONFIG` 默认值（如需要）→ `static/index.html` 勾选项 → 测试。注意 `quality` 在任务、资源、分享里都是字符串，历史数据不需要迁移。
+`core.QUALITY_RANK` / `QUALITY_LABEL` → `QUALITY_RULES` 正则表 → `QUALITY_BONUS` / `QUALITY_PENALTY`（画质加分与枪版降权）→ `DEFAULT_CONFIG` 默认值（如需要）→ `static/index.html` 勾选项与 `app.js` 的 `QL` 中文标签 → 测试。
+
+判定顺序固定为 remux（原盘/BDMV/ISO）→ 2160p（4K/UHD）→ 1080p → 720p → 480p，先命中先返回。`quality` 在任务、资源、分享里都是字符串，历史数据不需要迁移。
+
+**择优口径**（对齐巡影 Mediary Scout 的做法，改之前先读懂这几条，否则会退回到"看到就转"）：
+
+- 覆盖优先：`coverage_end()` 是排序第一关键字，覆盖集数少的一律排后面，不能因为画质高就插队。
+- 体积=质量：同一覆盖范围里 `size_bytes` 大的优先，这是"新 ≠ 好"的直接落点。
+- 格式词不进搜索词：`4K/2160p/HDR/中字` 只用于排序和展示，不能拼进 `search_one()` 的关键词，否则召回直接归零。
+- 季号严格匹配：`coverage_of()` 给第 2 季起的资源打 `strict_season`，标题没写季号的按不同季处理。
+- 每档只转一条：`pick_best()` 按目标清晰度逐档取最优，不再把整档全部转一遍。
 
 ### 8.3 修改 `transfer_jobs` 表结构
 
@@ -346,6 +370,28 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 ### 8.5 调整搜索服务兼容
 
 协议入口集中在 `core.search_one()` 和 `core.candidates_from_response()`。新增返回结构时只改这两处，并在 `tests/test_core.py` 加一个最小响应样例；不要在各网盘适配层里解析搜索响应。
+
+### 8.6 维护成品源（爱盼）
+
+`aipan.py` 只有三个函数对外：`refresh_index()`、`lookup()`、`candidates()`。
+
+- 站点 `aipan.win` / `aipan.me` 是同一套站，`HOSTS` 按顺序轮换，随便哪个挂了都能继续。
+- **站内搜索页是客户端渲染，抓不到结果**；`/search?q=` 返回的只是空壳，别再往那边调。索引靠 `/browse/latest?page=N` 建立，每页约 30 条。
+- 详情页 `/movie/<id>` 是服务端渲染，稳定包含 `<div class="v2d-rrow">` 区块：盘名图标 `alt`、标题 `.t`、体积 `.sz`、直链 `a.v2-mini.pri`。改版时先 `Invoke-WebRequest` 抓一页核对这三处。
+- 站点结构变了只改 `parse_list()` / `parse_rows()`，别在 `core.py` 里塞 HTML 解析。
+- 索引表 `aipan_index` 只存 id/标题/年份/评分；详情每次实时抓，避免缓存旧的失效链接。
+- 抓取保持 1 req/s 量级的礼貌节奏（`candidates()` 里每页 `sleep(0.15)`），不要并发轰站。
+
+### 8.7 维护短剧榜单（hddj.cc）
+
+`duanju.py` 三个入口：`collect()`（写库）、`latest()`（读库）、`collect_round()`（凌晨任务总入口）。
+
+- 三个榜：`hot.html`（热播榜，带发布日期）、`hotsearch.html`（热搜，`<span>` 是热度值）、`new.html`（最近更新，**没有序号**）。
+- 解析正则 `ITEM_RE` 里序号是可选分组，缺省时按出现顺序补位；改版后先抓一页核对 `<li>` 结构。
+- 详情页 `/duanju/<id>.html` 只补 `quark_url` 和封面，失败不影响榜单入库。
+- 触发链路：`web.py` 的 `night_loop` 线程每 30 分钟查一次 → `core.maybe_night_jobs()`；`run --daemon` 每轮也会顺带查。当天跑过会写 `data/night-run.txt`，不会重复。
+- 窗口是「`duanju_hour:minute` 起 4 小时内」。错过就当天跳过，需要补跑用 `python3 kuaiying.py duanju` 或网页「立即采集」。
+- 表保留 45 天快照，同一天重复采集按 rank 更新而不新增。
 
 ---
 

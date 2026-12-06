@@ -47,11 +47,26 @@ def state_payload() -> dict:
     subscriptions = core.list_shares()
     for item in subscriptions:
         item["kind"] = "subscription"
+    try:
+        aipan_info = __import__("aipan").index_count(core.db_connect())
+    except Exception:
+        aipan_info = {"count": 0, "updated_at": None}
     return {"config": cfg, "resolved_download_root": download_root,
             "auth": {drive: {"ok": auth.configured(drive)} for drive in core.DRIVES},
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "shares": manual + subscriptions, "jobs": core.list_transfer_jobs(),
+            "aipan": aipan_info, "duanju": core.list_short_dramas(limit=30),
             "activity": core.list_activity()}
+
+
+def night_loop(interval: int = 1800) -> None:
+    """后台线程：到点就跑凌晨任务；白天只做一次轻量检查，不打扰正常使用。"""
+    while True:
+        try:
+            core.maybe_night_jobs()
+        except Exception as exc:
+            core.log(f"凌晨例行检查失败：{exc}")
+        time.sleep(interval)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -112,6 +127,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route == "/api/state":
                 self.json(state_payload())
+            elif route == "/api/duanju":
+                board = parse_qs(parsed.query).get("board", [""])[0] or None
+                limit = min(120, int(parse_qs(parsed.query).get("limit", ["40"])[0] or 40))
+                self.json({"board": board or "all", "items": core.list_short_dramas(board, limit)})
             elif route == "/api/jobs":
                 self.json({"jobs": core.list_transfer_jobs()})
             elif route == "/api/fs":
@@ -140,8 +159,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not title:
                     raise ValueError("请输入剧名或影片名")
                 cfg = core.load_config()
-                if not cfg.get("search_services"):
-                    raise ValueError("还没有配置聚合搜索服务，请到「设置」添加")
+                if not cfg.get("search_services") and cfg.get("aipan_enabled") is False:
+                    raise ValueError("还没有可用的来源，请到「设置」开启爱盼成品源或添加聚合搜索服务")
                 items = core.aggregate_search(title, cfg)
                 result = []
                 now = time.time()
@@ -152,10 +171,15 @@ class Handler(BaseHTTPRequestHandler):
                     for index, candidate in enumerate(items[:160]):
                         search_id = secrets.token_urlsafe(12)
                         SEARCH_CACHE[search_id] = (now, candidate)
+                        size_text = candidate.get("size_text") or ""
+                        if not size_text and candidate.get("size_bytes"):
+                            size_text = f"{candidate['size_bytes'] / 1024 ** 3:.1f} GB"
                         result.append({"id": search_id, "title": candidate.get("title"),
                             "raw_title": candidate.get("raw_title"), "quality": candidate.get("quality"),
                             "pan": candidate.get("pan_type"), "share_url": candidate.get("share_url"),
-                            "passcode": candidate.get("passcode") or "", "provider": candidate.get("provider")})
+                            "passcode": candidate.get("passcode") or "", "provider": candidate.get("provider"),
+                            "coverage": core.coverage_text(candidate), "size_text": size_text,
+                            "flags": candidate.get("flags") or []})
                 core.log_activity(f"网页搜索：{title}，返回 {len(result)} 条结果")
                 self.json({"title": title, "results": result})
             elif route == "/api/jobs":
@@ -175,7 +199,9 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/settings":
                 cfg = core.load_config()
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
-                           "download_root", "cleanup_after_download", "interval_minutes", "verify_sample"}
+                           "download_root", "cleanup_after_download", "interval_minutes", "verify_sample",
+                           "aipan_enabled", "aipan_pages", "aipan_detail_limit",
+                           "duanju_enabled", "duanju_hour", "duanju_minute"}
                 for key in allowed:
                     if key not in data:
                         continue
@@ -184,10 +210,12 @@ class Handler(BaseHTTPRequestHandler):
                         value = value if isinstance(value, list) else []
                     elif key == "search_services":
                         value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
-                    elif key == "cleanup_after_download":
+                    elif key in ("cleanup_after_download", "aipan_enabled", "duanju_enabled"):
                         value = bool(value)
-                    elif key in ("interval_minutes", "verify_sample"):
-                        value = max(5 if key == "interval_minutes" else 1, int(value))
+                    elif key in ("interval_minutes", "verify_sample", "aipan_pages", "aipan_detail_limit",
+                                 "duanju_hour", "duanju_minute"):
+                        minimum = 1 if key in ("verify_sample", "aipan_detail_limit") else (5 if key == "interval_minutes" else 0)
+                        value = max(minimum, int(value))
                     else:
                         value = str(value).strip()
                     cfg[key] = value
@@ -216,6 +244,21 @@ class Handler(BaseHTTPRequestHandler):
                 target = parent / name
                 target.mkdir(exist_ok=False)
                 self.json({"ok": True, "path": str(target)})
+            elif route == "/api/aipan/refresh":
+                import aipan
+
+                cfg = core.load_config()
+                pages = int(data.get("pages") or cfg.get("aipan_pages") or 40)
+                count = aipan.refresh_index(core.db_connect(), pages=pages, log=core.log)
+                core.log_activity(f"爱盼索引刷新：{count} 条")
+                self.json({"ok": True, "count": count, "index": aipan.index_count(core.db_connect())})
+            elif route == "/api/duanju/collect":
+                import duanju
+
+                stats = duanju.collect(core.db_connect(), with_links=bool(data.get("links", True)),
+                                       log=core.log)
+                core.log_activity("短剧榜单采集：" + "，".join(f"{k} {v}" for k, v in stats.items()))
+                self.json({"ok": True, "stats": stats, "items": core.list_short_dramas(limit=30)})
             elif route == "/api/subscriptions":
                 if data.get("action") == "remove":
                     core.remove_subscription(int(data["id"]))
@@ -252,6 +295,7 @@ class Handler(BaseHTTPRequestHandler):
 def serve(host: str = "0.0.0.0", port: int = 8765):
     token = ui_token()
     core.log_activity("NAS 用户网页已启动")
+    threading.Thread(target=night_loop, name="night-jobs", daemon=True).start()
     print(f"快影用户网页：http://127.0.0.1:{port}/?key={token}", flush=True)
     ThreadingHTTPServer((host, port), Handler).serve_forever()
 
