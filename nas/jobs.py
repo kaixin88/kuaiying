@@ -59,8 +59,8 @@ def run_job(job_id: int) -> None:
     remote_cfg["save_root"] = remote_root
     try:
         own = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
-        if not own.get("ok"):
-            raise RuntimeError(own.get("error") or "转存失败")
+        if not own.get("share_url"):
+            raise RuntimeError("网盘已转存，但没有返回分享链接")
         core.update_transfer_job(job_id, own_url=own.get("share_url") or "", own_passcode=own.get("passcode") or "",
             remote_folder=own.get("folder") or "", progress=8, message="网盘转存完成")
         if job["action"] == "transfer":

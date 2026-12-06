@@ -1,0 +1,464 @@
+# 快影自动追剧 · NAS 端开发维护指南
+
+面向后续接手的人或 AI。读完这一篇应能：定位模块、判断改动影响面、跑测试、部署到 NAS、避开已知坑。
+
+只覆盖 `nas/`（用户自己 NAS 上的使用者端）。网页前端搜索站、云端索引、运营后台都不在本仓库。
+
+---
+
+## 0. 产品边界（改动前先确认没有越界）
+
+这是"装在用户 NAS 上的一套个人工具"，不是运营平台。以下约束来自用户明确定位，后续修改必须保持：
+
+- **只做用户端。** 不接入旧前台、Supabase 索引、热度系统、运营配额，也不要以"顺便"为由加回来。
+- **三个来源独立可选**：`quark`、`guangya`、`baidu`，默认全开。
+- **清晰度由用户选**：`2160p`、`1080p`、`720p`、`remux`，默认 2160p + 1080p。不要写死 1080p。
+- **不做内容淘汰策略**：没有热度门槛、没有"冷剧自动退场"、不按剧集长度限制、不做短剧特判。
+- **不假设账号权益一致**：每人的网盘容量、会员、限流都不同，代码里不要出现统一容量或统一配额判断。
+- **不依赖外部容器/登录态**：授权只存本机 `data/`，不读 Octop 或其他项目的凭据。
+- **日常功能必须在网页完成**：搜索、转存、下载、目录选择、授权、追剧、任务进度。命令行只用于部署和排障。
+- **下载后清理是可选能力**，默认关闭；只在用户显式勾选且文件已核验时执行。
+
+---
+
+## 1. 运行形态
+
+两个长期进程，共用一份 SQLite 和一个数据目录。
+
+| 进程 | 启动命令 | 职责 |
+| --- | --- | --- |
+| 网页服务 | `kuaiying.py ui --host 0.0.0.0 --port 8765` | 静态页面 + JSON API；搜索、任务、设置、授权、目录浏览 |
+| 自动追剧 | `kuaiying.py run --daemon` | 按 `interval_minutes` 循环执行 `core.run_once()` |
+| 一次性命令 | `kuaiying.py search/save/add/list/...` | 排障和脚本化，非日常入口 |
+
+调用关系：
+
+```text
+浏览器 ──HTTP──> web.py ──> core.py（配置/SQLite/搜索/校验/转存）
+                    │            └──> subprocess: qshare.py / gy_share.py / baidu_share.py ──> 网盘
+                    └──> jobs.py ──> downloads.py ──> NAS 本地目录
+                              └──> data/kuaiying.db（transfer_jobs）
+
+kuaiying.py run --daemon ──> core.run_once ──> core.run_subscription ──> 同上
+```
+
+线程模型：`ThreadingHTTPServer`，每个请求一个线程；网页任务另起 daemon 线程执行，HTTP 立即返回任务记录。没有队列、没有 worker 进程，进程重启会中断进行中的任务（记录保留为中间状态）。
+
+---
+
+## 2. 目录与模块职责
+
+```text
+nas/
+├── kuaiying.py          # CLI 入口与子命令分发
+├── web.py               # HTTP 服务、鉴权、API 路由、状态聚合
+├── static/              # index.html + app.js + style.css，纯本地资源，无 CDN
+├── jobs.py              # 网页一次性任务：转存 → 下载 → 清理
+├── downloads.py         # 三网盘下载、.part 校验、安全清理
+├── core.py              # 配置、SQLite、聚合搜索、校验、自动追剧
+├── auth.py              # 扫码会话、Cookie/密码登录、授权状态
+├── baidu_auth.py        # 百度扫码与密码登录（passport）
+├── qshare.py            # 夸克：转存公开分享 → 建自有分享（CLI/JSON）
+├── gy_share.py          # 光鸭：调用 vendor 客户端完成转存与分享
+├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
+├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
+├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
+├── tests/               # 10 项自动化测试
+├── systemd/             # 两个 user service 样例
+├── install.sh           # venv + 依赖 + 私有 Node 20
+├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
+└── config.example.json  # 配置样例（真实 config.json 不入库）
+```
+
+关键约定：
+
+- 所有路径以 `core.BASE_DIR`（`nas/` 目录）为基准，不依赖启动时的工作目录。
+- `web.py` 只做协议和编排，业务规则放 `core.py` / `jobs.py`，方便单测和复用。
+- 网盘差异集中在三个 `*share.py` 和 `downloads.py`，不要散落到 `web.py`。
+- `nss_agent.py` 是历史入口，只接受 `--once` 并转调 `kuaiying.py run --once`；不要在这里加新逻辑。
+
+---
+
+## 3. 配置与数据模型
+
+### 3.1 `config.json`
+
+位置 `nas/config.json`，不入库。`core.save_config()` 只保留 `DEFAULT_CONFIG` 中声明过的键，**新增配置项必须先加进 `DEFAULT_CONFIG`，否则保存时会被丢弃**。
+
+| 键 | 默认 | 含义与约束 |
+| --- | --- | --- |
+| `source_drives` | `["quark","guangya","baidu"]` | 参与搜索的来源；非法值被过滤，全空时回退全开 |
+| `target_drive` | `quark` | 接收转存的网盘；非法值回退 `quark` |
+| `qualities` | `["2160p","1080p"]` | 目标清晰度；非法值被过滤，全空回退 `1080p` |
+| `search_services` | `[]` | 聚合搜索服务，字符串或 `{url, headers, token, name}` |
+| `save_root` | `/快影自动追剧` | 网盘保存根目录，必须 `/` 开头且不含 `..` 段 |
+| `interval_minutes` | `60` | 自动追剧间隔，读取时下限 5 |
+| `request_timeout` | `25` | 单次搜索请求超时，仅配置文件可改 |
+| `verify_links` | `true` | 追剧落库时是否验活，仅配置文件可改 |
+| `verify_sample` | `40` | 每轮复核条数，下限 1 |
+| `download_root` | `downloads` | NAS 下载根；相对路径解析到 `nas/` 下 |
+| `cleanup_after_download` | `false` | 新下载任务的默认勾选状态，不强制 |
+
+`load_config()` 每次从磁盘读取并做归一化，进程内不缓存，所以网页保存后其他进程下一轮即生效。
+
+### 3.2 SQLite：`data/kuaiying.db`
+
+表在 `core.db_connect()` 中用 `CREATE TABLE IF NOT EXISTS` 建立，**没有迁移框架**。改表结构必须同时考虑旧库（见 §8.3）。
+
+| 表 | 用途 | 关键字段 |
+| --- | --- | --- |
+| `subscriptions` | 追剧清单 | `title` 唯一、`qualities_json`、`target_drive`、`last_run_at` |
+| `resources` | 追剧搜到的片源 | `subscription_id` + `signature` 唯一、`pan_type`、`share_url`、`passcode`、`quality`、`coverage_json`、`availability`(active/dead)、`last_checked_at` |
+| `own_shares` | 追剧产生的自有分享 | `resource_id` 唯一、`drive`、`share_url`、`passcode`、`folder` |
+| `activity` | 运行记录 | 保留最近 300 条 |
+| `transfer_jobs` | 网页一次性任务 | 见下 |
+
+`transfer_jobs` 状态机：
+
+```text
+queued ──> transferring ──> (transfer 动作) ──> completed
+                        └─> downloading ──> [cleaning] ──> completed
+                                                    └──> completed + cleanup_status=failed
+任一阶段异常 ──> error（error 字段保留原始原因）
+```
+
+- `status`：`queued`、`transferring`、`downloading`、`cleaning`、`completed`、`error`。
+- `cleanup_status`：`not_requested`、`pending`、`done`、`failed`。
+- `progress` 0–100；下载时封顶 99，完成才置 100。
+- `own_url` 非空且 `cleanup_status != 'done'` 的任务会出现在「我的网盘分享」；清理成功后临时分享消失，任务记录仍保留。
+
+### 3.3 运行数据
+
+| 路径 | 内容 | 权限/说明 |
+| --- | --- | --- |
+| `data/auth/cookies.json` | 夸克、百度 Cookie | 写入时 `chmod 600` |
+| `data/auth/guangya-state/` | 光鸭客户端访问令牌状态 | 由 vendor 客户端维护 |
+| `data/auth/guangya-profile/` | 光鸭客户端 profile | 同上 |
+| `data/ui-token.txt` | 网页访问密钥 | 文件存在且长度 ≥32 时复用；删除即轮换 |
+| `downloads/` | 默认本地下载目录 | 网页可改，`.gitignore` 排除 |
+
+---
+
+## 4. 核心流程
+
+### 4.1 网页搜索
+
+`POST /api/search {title}` → `core.aggregate_search()`：
+
+1. 按 `search_services` 顺序请求，单服务异常不阻断后续。
+2. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
+3. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词。
+4. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
+5. 网页只缓存候选，不做验活。最多 160 条，进程内存保存 1 小时；重启即失效，前端会提示"搜索结果已过期"。
+
+搜索服务不返回任何结果且没有异常时也返回空列表，前端显示空态；未配置服务则直接报错提示去设置。
+
+### 4.2 网页任务：转存 / 下载 / 清理
+
+`POST /api/jobs` 用搜索结果 id 取回候选，`jobs.start_job()` 校验后建记录并起线程。
+
+远端目录命名（`jobs.run_job`）：
+
+| 场景 | 保存根 | 目录名 |
+| --- | --- | --- |
+| 纯转存 | `save_root` | `{title} {quality}` |
+| 下载且保留网盘 | `save_root/NAS下载` | `{title} · 下载 {job_id}` |
+| 下载且清理 | `/快影自动追剧/临时下载` | `{title} · 临时下载 {job_id}` |
+
+每个任务使用独立目录，避免同名旧文件混入下载集合。
+
+执行顺序与保护：
+
+1. `save_to_drive()` 转存并建自有分享；失败抛异常，任务直接 `error`。
+2. 纯转存到此结束，`completed`。
+3. 下载动作解析本地根目录，`download_remote()` 下载并逐文件核对大小。
+4. 结果为空或目录不存在 → 抛错，**网盘文件保留**。
+5. 只有勾选清理、下载成功、且远端目录位于 `/快影自动追剧/临时下载/` 之下并带任务标识，才调用 `cleanup_remote()`。
+6. 清理失败：本地文件保留，`cleanup_status=failed`，前端显示"重试清理"。
+7. `retry_cleanup()` 还要求任务 `completed`、`local_path` 仍存在；本地被删就拒绝清理，防止"只删云端、本地也没了"。
+
+`jobs._cleanup()` 的前缀校验是硬保护，不要为了"清理更灵活"放宽到 `save_root` 任意子目录。
+
+### 4.3 自动追剧
+
+`core.run_once()`：
+
+1. 取 `enabled=1` 的追剧，优先跑从未运行过的。
+2. 每部剧 `run_subscription()`：合并全局配置与剧级 `qualities_json` / `target_drive`；搜索 → `store_resources()` 落库并验活（`verify_links`）。
+3. 按清晰度逐个处理：候选按「覆盖集数、文件大小」倒序，每个清晰度只成功转存第一条，已有 `own_shares` 的跳过。
+4. 单条转存失败只记活动日志，继续下一条；整部剧异常记"本轮失败"。
+5. 最后 `verify_round()` 抽 `verify_sample` 条 6 小时内未检查的 active 资源验活，失效标 `dead`，**不删除任何网盘文件**。
+
+注意：`QUALITY_RANK` 只用于校验合法清晰度，**没有参与排序**。如果产品要"优先 2160p"，需要显式改排序键；当前是"每个所选清晰度各取一条"。
+
+---
+
+## 5. 网盘适配层契约
+
+### 5.1 授权与凭据传递
+
+`core.auth_env()` 构造子进程环境，是唯一的凭据入口：
+
+- `KUAIYING_AUTH_FILE` → `data/auth/cookies.json`
+- `QUARK_COOKIE` / `BAIDU_COOKIE` → 对应 Cookie
+- `GUANGYAPAN_DRIVE_STATE_ROOT` → `data/auth/guangya-state`
+
+`auth.configured(drive)`：夸克/百度看 Cookie 是否存在；光鸭调客户端 `login-status`，结果缓存 60 秒。
+
+`auth.start_qr(drive)` 创建内存会话并起线程：
+
+| 网盘 | 实现 | 会话产出 |
+| --- | --- | --- |
+| 夸克 | `drives.quark_cli.QRLogin`，轮询 240 秒，拿 `service_ticket` 换 Cookie | `qr` data URI、`message`、`state` |
+| 百度 | `baidu_auth.start_qr()`，passport 扫码，写 `BDUSS` 等 Cookie | 同上 |
+| 光鸭 | `gy_share.run_command("login", device_login=True)`，读二维码图片转 data URI | 同上，可能带协议链接 |
+
+网页 `POST /api/auth/qr/start` 返回 `session_id`；`POST /api/auth/qr/check` 返回会话快照并补 `ok` 字段。会话保存在 `auth.SESSIONS`，**目前没有过期清理**，长期运行会缓慢累积小对象；改动时可加 TTL 清理。
+
+Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登录只用于当次请求，密码不落盘；遇到图形验证码或二次验证，网页路径直接报"改用扫码"，命令行路径才支持交互输入验证码。
+
+### 5.2 转存子进程协议
+
+`core.save_to_drive(drive, candidate, title, cfg)` 统一调用：
+
+| 网盘 | 脚本 | 关键参数 | 成功返回 |
+| --- | --- | --- | --- |
+| quark | `qshare.py` | `--url --title --folder [--passcode]` | `{ok, share_url, passcode, folder, files}` |
+| guangya | `gy_share.py` | `--url --title --folder [--code]` | `{ok, share:{url,code}, files, folder}` |
+| baidu | `baidu_share.py` | `--url --title --folder [--passcode]` | `{ok, share_url, passcode, files, folder}` |
+
+规则：
+
+- 子进程把最后一行 stdout 输出为 JSON；`core` 解析最后一行，失败取 `error/stage`。
+- 子进程失败必须 `ok: false` 并给出可读原因；`core.save_to_drive()` 负责抛异常。
+- **`core.save_to_drive()` 成功时只返回 `drive/share_url/passcode/folder`，没有 `ok` 字段。** 调用方判断成功要看 `share_url` 或直接依赖异常，不能查 `ok`（`jobs.py` 曾因此把所有真实任务误判失败，已修复并有回归测试）。
+- 超时 600 秒；`qshare` 等转存任务完成后再建分享，`baidu_share` 等待文件出现在目标目录后再建分享。
+- `candidate` 至少包含 `share_url`、`pan_type`、`passcode`、`quality`、`raw_title`。
+
+### 5.3 下载与清理能力矩阵
+
+| 能力 | 夸克 | 百度 | 光鸭 |
+| --- | --- | --- | --- |
+| 递归枚举目录 | 有 | 有 | 通过客户端 |
+| 逐文件下载 | `requests` 流式 | `dlink` 流式 | 客户端 `download` 操作 |
+| 文件内进度 | 有 | 有 | 只有整体进度 |
+| 大小核对 | 有 | 有 | 下载完成后统计 |
+| 删除本次转存目录 | 有 | 有 | **不支持普通文件删除** |
+| 网页自动清理 | 允许 | 允许 | 入口即拒绝 |
+
+实现要点：
+
+- `downloads.fresh_destination()` 遇到同名目录追加 `(2)`、`(3)`，永不覆盖已有文件。
+- 夸克：`_quark_folder()` 按路径逐级解析 fid；转存后目录可能短暂不可见，最多等 12×5 秒；已存在且大小一致的文件跳过；先写 `.part`，核对大小后 `replace`。
+- 夸克下载地址是签名 URL，**必须用 `requests`**：`httpx` 会稳定返回 403 `SignatureDoesNotMatch`，不要再换回去。
+- 百度：`list_own(..., with_dlink=True)` 取下载地址，请求头需 `netdisk` UA 和 `pan.baidu.com` Referer；同样 `.part` + 大小核对。清理 `/api/filemanager` 只接受 `errno == 0`。
+- 光鸭：下载到 `.` 开头的 staging 目录，要求批次出现 `SUCCEEDED` 且有文件，再把唯一顶层项移动到目标；失败保留 staging 供排查。`cleanup_remote("guangya")` 永远抛错，这是客户端能力限制，不是遗漏。
+- 所有下载拒绝网盘根目录（夸克 `fid == "0"`、百度空路径、光鸭空 parent）。
+
+---
+
+## 6. 网页 API 契约
+
+鉴权：`?key=<token>` 或 `Authorization: Bearer <token>`，`secrets.compare_digest` 比较。`GET /`、`/static/*`、`/api/health` 不需要鉴权，其余全部需要。
+
+| 方法 | 路径 | 请求 | 返回/说明 |
+| --- | --- | --- | --- |
+| GET | `/` | — | `index.html` |
+| GET | `/static/<file>` | — | 仅允许 `static/` 内文件，防目录穿越 |
+| GET | `/api/health` | — | `{ok:true}`，用于探活 |
+| GET | `/api/state` | — | 配置、授权状态、追剧、资源、分享、任务、活动 |
+| GET | `/api/jobs` | — | `{jobs:[...]}` |
+| GET | `/api/fs?path=` | — | 目录列表；缺省为下载根；只列子目录，最多 300 |
+| POST | `/api/search` | `{title}` | `{title, results:[{id,raw_title,quality,pan,share_url,passcode}]}` |
+| POST | `/api/jobs` | `{id,title,action,drive,cleanup,download_root}` | `{ok, job}`；`id` 来自搜索缓存 |
+| POST | `/api/jobs/<id>/cleanup` | `{}` | 重试清理 |
+| POST | `/api/settings` | 配置子集 | 保存并返回实际下载根 |
+| POST | `/api/fs/mkdir` | `{parent,name}` | 新建目录 |
+| POST | `/api/subscriptions` | `{title}` 或 `{action:"remove",id}` | 增删追剧 |
+| POST | `/api/auth/cookie` | `{pan,cookie}` | 保存 Cookie |
+| POST | `/api/auth/qr/start` | `{pan}` | `{ok,session_id}` |
+| POST | `/api/auth/qr/check` | `{session_id}` | 会话快照 + `ok` |
+| POST | `/api/auth/baidu/password` | `{username,password}` | 成功后写 Cookie |
+
+实现细节：
+
+- `Handler.body()` 只读一次请求体，`allowed()` 只看 query 和头部。**不要把鉴权改成读 body**，否则 POST 会挂起等待。
+- `state_payload()` 的 `shares` 是"手动任务分享 + 追剧分享"合并，前端用 `kind` 区分。
+- 设置接口只接受白名单键；`save_root` 必须绝对路径且不含 `..`；`download_root` 会立即建目录；来源、目标、清晰度都做非空校验。
+- 错误统一 `{error: "..."}`，HTTP 400；鉴权失败 401；未匹配路由 404。
+- 静态页面没有外网依赖；`app.js` 把 key 写 localStorage，并每 2 秒轮询进行中任务、每 20 秒整体刷新状态。
+
+---
+
+## 7. 安全不变量（改动必须保持）
+
+1. **鉴权**：除首页、静态资源、健康检查外，所有 API 必须校验 token；token 只从 query 或 `Authorization` 头读取。
+2. **静态资源**：解析后的路径必须位于 `STATIC` 目录内。
+3. **清理路径**：必须严格以 `/快影自动追剧/临时下载/` 开头，且不是该根目录本身。
+4. **清理前置条件**：本地下载非空且大小核对通过；失败、空结果、校验不一致都不得清理。
+5. **清理重试**：仅 `completed` 且有现存本地目录的任务可重试；本地不存在则拒绝。
+6. **根目录保护**：三网盘下载/清理都拒绝根目录。
+7. **文件名**：写本地或远端目录名前过 `core.safe_filename()`，去控制字符、路径分隔符和 `..`。
+8. **凭据**：只存 `data/`，不入 Git；`cookies.json` 权限 600；网页密钥不写进 README、日志或截图。
+9. **不暴露公网**：网页只有单一 token 防护，没有速率限制和账户体系；文档和部署建议都应要求局域网使用，不要在路由器直接映射端口。
+
+---
+
+## 8. 常见改动怎么做
+
+### 8.1 新增一个网盘
+
+按调用链依次改，缺一处就会出现"能授权不能转存"或"能下载不能清理"：
+
+1. `core.py`：`DRIVES`、`DRIVE_NAMES`、`PAN_HOSTS`；如需默认来源再改 `DEFAULT_CONFIG`。
+2. 新建 `xxx_share.py`：实现 `--probe/--url/--title/--folder/--passcode`，stdout 最后一行输出 JSON，成功含 `share_url`、`passcode`、`folder`。
+3. `core.save_to_drive()`：加入脚本映射与参数差异（光鸭用 `--code`）。
+4. `downloads.py`：实现 `_download_xxx`、`_cleanup_xxx`，并在 `download_remote` / `cleanup_remote` 注册；无删除能力就明确抛错。
+5. `jobs.start_job()`：若无清理能力，加入与光鸭相同的拒绝分支。
+6. `auth.py`：`configured()`、`start_qr()`、`logout()` 分支；必要时新增认证模块。
+7. `web.py` / `config.example.json`：如需暴露新配置键，先加进 `DEFAULT_CONFIG` 和 settings 白名单。
+8. `static/`：`app.js` 的 `PAN` 映射、设置页来源勾选与目标网盘下拉、授权方式列表；`index.html` 同步。
+9. `tests/`：至少覆盖解析、转存结果契约、下载大小校验、清理保护。
+10. 更新 `README.md` 能力矩阵与本文档。
+
+### 8.2 新增清晰度
+
+`core.QUALITY_RANK` → `quality_of()` 识别规则 → `DEFAULT_CONFIG` 默认值（如需要）→ `static/index.html` 勾选项 → 测试。注意 `quality` 在任务、资源、分享里都是字符串，历史数据不需要迁移。
+
+### 8.3 修改 `transfer_jobs` 表结构
+
+没有迁移框架，`CREATE TABLE IF NOT EXISTS` 不会更新旧库。必须：
+
+1. 改 `db_connect()` 里的 DDL（新库直接生效）。
+2. 给已有库补 `ALTER TABLE transfer_jobs ADD COLUMN ...`，可在启动时做一次幂等检查，或提供手动 SQL。
+3. 同步 `core.create_transfer_job()` 的插入列、`update_transfer_job()` 的 `allowed` 集合、`state_payload()` 暴露字段、`app.js` 展示。
+4. 若要保留历史任务，不能简单删库重建。
+
+`update_transfer_job()` 有字段白名单，新增字段不加进去会被静默忽略——这是最常见的"改了没生效"。
+
+### 8.4 修改网页
+
+- 只改 `static/` 三件套即可，不需要重启进程（浏览器刷新生效，注意 `Cache-Control: no-store` 已设置）。
+- 保持无外网依赖；不要把 CDN、在线字体加回来。
+- 新增接口时同步 `web.py` 路由、`app.js` 调用、本文档 §6。
+- 页面上的"人性化"文案可以改，但不要承诺代码做不到的事（例如"光鸭下载后自动清理"）。
+
+### 8.5 调整搜索服务兼容
+
+协议入口集中在 `core.search_one()` 和 `core.candidates_from_response()`。新增返回结构时只改这两处，并在 `tests/test_core.py` 加一个最小响应样例；不要在各网盘适配层里解析搜索响应。
+
+---
+
+## 9. 测试与验收
+
+### 9.1 本地
+
+```bash
+cd nas
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+python -m unittest discover -s tests -q
+```
+
+Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
+
+当前 10 项：
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `test_core.py`（4） | 三网盘解析与清晰度、追剧落库与自有分享、非法配置归一化、多服务补全 |
+| `test_web_jobs.py`（6） | 页面/鉴权/搜索/目录/设置、转存结果契约、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝 |
+
+测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
+
+### 9.2 部署后
+
+```bash
+ssh <nas>
+cd <部署目录>/nas
+.venv/bin/python -m unittest discover -s tests -q
+systemctl --user restart kuaiying-ui.service kuaiying-agent.service
+curl -fsS http://127.0.0.1:8765/api/health
+```
+
+### 9.3 真实链路验收
+
+- 网页搜索：浏览器输入片名，确认有结果、来源和清晰度筛选正常。
+- 授权：打开授权弹窗，确认二维码能签发；扫码成功后状态变为已授权。
+- 转存/下载：用一个小文件或短剧集验证，确认任务状态、进度、本地路径、分享链接、清理结果。
+- 清理保护：故意制造下载失败（断网或错误目录），确认网盘目录仍在。
+- 光鸭：确认网页在选择光鸭时禁用清理选项。
+
+历史验收基线（截至 2026-12-06）：真实搜索「抓娃娃」返回 127 条，来源含夸克与百度，清晰度含 1080p/2160p；夸克小文件下载、大小校验、临时目录清理闭环通过。该基线不能替代改动后的重新验收。
+
+---
+
+## 10. 部署、升级与回滚
+
+### 10.1 首次部署
+
+```bash
+git clone https://github.com/kaixin88/kuaiying.git
+cd kuaiying/nas
+chmod +x install.sh && ./install.sh
+.venv/bin/python kuaiying.py ui --host 0.0.0.0 --port 8765
+```
+
+`install.sh` 会：建 venv、装 `requirements.txt`、检查系统 Node ≥20，否则下载 `20.18.3` 到 `.runtime/node`（不修改系统 Node），最后 `kuaiying.py init`。
+
+`systemd/` 样例默认写 `/opt/kuaiying/nas`，**部署前必须改成实际目录**。当前实例使用用户级 unit 和 Linger，路径为 `/vol1/1000/apps/kuaiying/nas`：
+
+```bash
+systemctl --user enable --now kuaiying-ui.service kuaiying-agent.service
+loginctl enable-linger $USER
+```
+
+`kuaiying-agent.service` 的 `ExecStart` 是 `kuaiying.py run --daemon`；`Restart=always` 或 `on-failure` 均可，但要注意失败循环会持续写活动日志。
+
+### 10.2 升级
+
+1. 本地改完并跑测试。
+2. 只同步改动文件（或整目录），保留 NAS 上的 `config.json`、`data/`、`downloads/`。
+3. NAS 上重跑测试。
+4. 重启 `kuaiying-ui.service` 与 `kuaiying-agent.service`。
+5. `curl /api/health`，再在浏览器做一次搜索。
+
+### 10.3 回滚
+
+代码可用 Git 回退；数据不要回滚。任务记录和追剧都在 SQLite，回退代码前先备份 `data/kuaiying.db`，避免旧代码不识别新字段。
+
+### 10.4 密钥与备份
+
+- 网页 key 存在 `data/ui-token.txt`；删除文件并重启即可轮换，旧链接立即失效。
+- 定期备份 `config.json` 和 `data/`；`downloads/` 按需备份。
+- 不要把 `config.json`、`data/`、`downloads/` 提交到仓库；`.gitignore` 已覆盖。
+
+---
+
+## 11. 已知限制与未验证项
+
+- **百度、光鸭真实账号链路未完整验收**：百度密码登录、真实转存、下载、删除都未在真实账号跑通；光鸭独立扫码后的下载也未验收。改动这两个适配层必须真机验证。
+- **光鸭不支持删除普通转存文件**：这是客户端能力限制。网页禁用清理，任务层拒绝。不要用"删除云添加任务"冒充删除文件。
+- **百度密码登录可能被验证码/二次验证拦截**：网页只提示改用扫码；命令行才支持输入图形验证码。
+- **网页会话不清理**：`auth.SESSIONS` 只增不减，长时间运行会累积；影响很小，但可作为后续改进项。
+- **搜索缓存仅内存**：重启丢结果；前端会要求重新搜索，属预期行为。
+- **搜索结果展示时未验活**：失效链接会在任务阶段报错；自动追剧落库时才验活。
+- **单用户设计**：没有多账号、多用户隔离；一份部署对应一个 NAS 使用者。
+- **没有限流与审计**：token 是唯一边界，不要暴露公网。
+- **自动追剧每清晰度只存一条**：如果需要"全量保存"，要改 `run_subscription()` 的 `break` 逻辑，并考虑配额与重复分享。
+- **systemd 样例路径是占位**：直接复制会启动失败，必须改 `WorkingDirectory` 和 `ExecStart`。
+
+---
+
+## 12. 接手检查清单（给后续 AI）
+
+1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
+2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
+3. 跑本地 10 项测试，记录基线。
+4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
+5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
+6. 加/改测试；至少覆盖失败路径和清理保护。
+7. 敏感信息扫描：`ghp_`、NAS 内网地址、Supabase、Cookie、`ui-token`。
+8. 提交并推送；推送地址临时带 token，不写入 `origin`。
+9. 同步 NAS、跑测试、重启两个 unit、`/api/health`。
+10. 涉及网页或任务链路的改动，用真实浏览器和一次真实小文件任务复验，再更新 README 与本文档的"验证情况"。

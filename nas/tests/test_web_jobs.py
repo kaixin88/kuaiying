@@ -141,6 +141,24 @@ class JobTests(unittest.TestCase):
         self.assertEqual(result["cleanup_status"], "done")
         self.assertTrue(Path(result["local_path"]).is_dir())
 
+    def test_job_accepts_real_save_result_without_ok_flag(self):
+        """core.save_to_drive 成功时只返回分享字段，不带 ok；任务不能因此误判失败。"""
+        job_id = self.make_job(cleanup=False)
+        def save(drive, candidate, title, cfg):
+            return {"drive": "quark", "share_url": "https://own.invalid/s/2", "passcode": "abcd",
+                    "folder": f"{cfg['save_root']}/{title}"}
+        def download(drive, folder, root, title, progress):
+            target = root / "测试剧 1080p"
+            target.mkdir(parents=True)
+            (target / "episode.mkv").write_bytes(b"complete")
+            return {"path": str(target), "files": 1, "bytes": 8}
+        with mock.patch.object(core, "save_to_drive", side_effect=save), \
+             mock.patch.object(jobs.downloads, "download_remote", side_effect=download):
+            jobs.run_job(job_id)
+        result = core.get_transfer_job(job_id)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["own_url"], "https://own.invalid/s/2")
+
     def test_failed_download_never_cleans_cloud(self):
         job_id = self.make_job()
         own = {"ok": True, "share_url": "https://own.invalid/s/1", "folder": jobs.TEMP_REMOTE_ROOT + "/测试 1"}
