@@ -169,5 +169,6 @@ async function loadFs(path){try{const data=await api('/api/fs'+(path?'?path='+en
 $('fsUp').onclick=()=>loadFs($('fsUp').dataset.parent);$('fsSelect').onclick=()=>{if(fsTarget)fsTarget.value=fsPath;$('fsDialog').close()};$('fsMkdir').onclick=async()=>{const name=$('fsNewName').value.trim();if(!name)return;try{await api('/api/fs/mkdir',{method:'POST',body:{parent:fsPath,name}});$('fsNewName').value='';await loadFs(fsPath)}catch(e){toast(e.message,true)}};
 setInterval(()=>{if(KEY&&(activeTab==='tasks'||(appState.jobs||[]).some(x=>['queued','transferring','downloading','cleaning'].includes(x.status))))refreshJobs()},2000);
 setInterval(()=>{if(KEY&&!document.querySelector('dialog[open]'))loadState().catch(()=>{})},20000);
-activeTab=location.hash.slice(1);if(!['search','tasks','settings'].includes(activeTab))activeTab='search';switchTab(activeTab);
+activeTab=location.hash.slice(1);if(!['search','tasks','settings'].includes(activeTab))activeTab='tasks';switchTab(activeTab);
 if(KEY)loadState().catch(e=>{$('loginError').textContent=e.message});else $('login').classList.remove('hidden');
+

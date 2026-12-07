@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207c">
+<link rel="stylesheet" href="/static/style.css?v=20261207e">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -18,14 +18,14 @@
 <header class="topbar">
   <a class="brand" href="#search"><span class="brand-mark">快</span><span><b>快影自动追剧</b><small>NAS 用户端</small></span></a>
   <nav class="main-nav">
-    <button class="nav-item active" data-tab="search">搜剧</button>
-    <button class="nav-item" data-tab="tasks">任务 <span id="activeBadge" class="badge hidden">0</span></button>
+    <button class="nav-item active" data-tab="tasks">我的追剧 <span id="activeBadge" class="badge hidden">0</span></button>
+    <button class="nav-item" data-tab="search">搜剧</button>
     <button class="nav-item" data-tab="settings">设置</button>
   </nav>
   <div class="local-status"><i></i><span>NAS 本机运行</span></div>
 </header>
 <main>
-<section id="page-search" class="page active">
+<section id="page-search" class="page">
   <div class="hero">
     <div class="eyebrow">豆瓣找片 · 可用资源直接拿</div><h1>想看什么，直接搜</h1>
     <p>一次搜豆瓣影片和网盘资源。影片点「追剧」自动更新，资源可直接转存或下载到 NAS。</p>
@@ -50,17 +50,17 @@
       </div>
       <div id="results" class="result-list"></div>
       <div id="noFiltered" class="empty hidden"><b>没有符合筛选条件的资源</b><p>换个来源或清晰度看看。</p></div>
-      <div id="resourceEmpty" class="empty hidden"><b>暂时没有可用片源</b><p>失效的链接不会展示。可以换个关键词，或在设置里增加搜索服务、来源和清晰度。</p></div>
+      <div id="resourceEmpty" class="empty hidden"><b>暂时没有可用片源</b><p>失效的链接不会展示。可以换个关键词，或到设置里授权更多网盘、调整清晰度。</p></div>
     </section>
   </div>
   <div id="welcome" class="welcome-grid">
     <article><span>01</span><h3>豆瓣找片</h3><p>搜到的影片列表不可点，右侧一键加入追剧。</p></article>
-    <article><span>02</span><h3>追剧自动更新</h3><p>后台按你的清晰度和来源找片，更新到第几集一目了然。</p></article>
+    <article><span>02</span><h3>追剧自动更新</h3><p>后台按你的清晰度和已授权网盘找片，更新到第几集一目了然。</p></article>
     <article><span>03</span><h3>资源直接用</h3><p>只展示还能打开的资源，点卡片看原分享，或直接转存、下载。</p></article>
   </div>
 </section>
-<section id="page-tasks" class="page">
-  <div class="page-title"><div><h1>任务中心</h1><p>下载、追剧和分享都在这。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
+<section id="page-tasks" class="page active">
+  <div class="page-title"><div><h1>我的追剧</h1><p>追剧进度、下载任务和分享都在这。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
   <section class="panel">
     <div class="section-head"><div><h2>下载与转存</h2><p>按进度显示，下载完成后可在这里找到本地文件。</p></div></div>
     <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
@@ -99,7 +99,7 @@
       <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与分享有效性抽查。</p></div></div>
         <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
         <label>每轮复核分享数量</label><input id="settingVerify" type="number" min="1" value="40">
-        <div class="notice compact">清晰度、来源和保存位置均使用上面的个人设置。</div>
+        <div class="notice compact">清晰度、已授权网盘和保存位置均使用上面的个人设置。</div>
       </section>
     </div>
     <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
@@ -124,6 +124,9 @@
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207c"></script>
+<script src="/static/app.js?v=20261207e"></script>
 </body></html>
+
+
+
 
