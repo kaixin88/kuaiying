@@ -72,3 +72,16 @@
 .cleanup-result b{color:var(--ink)}
 .cleanup-result .danger-text{color:var(--red)}
 
+.auth-account{display:flex;align-items:center;gap:10px;margin-top:13px;padding:9px 10px;border-radius:10px;background:#f8f9fc;border:1px solid #eef0f5;min-width:0}
+.auth-avatar{position:relative;flex:0 0 38px;width:38px;height:38px;border-radius:10px;display:grid;place-items:center;overflow:hidden;font-weight:800;font-size:15px;background:#eeebff;color:#6657d9}
+.auth-avatar.guangya{background:#fff1e7;color:#dd6b20}
+.auth-avatar.baidu{background:#e9f1ff;color:#3574df}
+.auth-avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.auth-account>div{min-width:0}
+.auth-account b{display:block;font-size:13px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.auth-account small{display:block;color:var(--muted);font-size:11px;line-height:1.35}
+.auth-actions{display:grid;gap:5px}
+.auth-link-row{display:flex;justify-content:center;gap:12px}
+.auth-actions .text-btn{justify-self:center;font-size:12px}
+.auth-card p{min-height:24px}
+

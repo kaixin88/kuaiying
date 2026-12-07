@@ -34,10 +34,10 @@ class Baidu:
         self.opener.addheaders = [("User-Agent", UA), ("Referer", PAN + "/")]
         self.bdstoken = ""
 
-    def req(self, path, params=None, data=None):
+    def req(self, path, params=None, data=None, timeout=45):
         url = PAN + path + ("?" + urllib.parse.urlencode(params) if params else "")
         body = urllib.parse.urlencode(data).encode() if data else None
-        response = self.opener.open(urllib.request.Request(url, data=body), timeout=45)
+        response = self.opener.open(urllib.request.Request(url, data=body), timeout=timeout)
         return json.loads(response.read().decode("utf-8", "ignore"))
 
     def token(self):

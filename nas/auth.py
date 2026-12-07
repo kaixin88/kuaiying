@@ -14,6 +14,7 @@ import uuid
 import webbrowser
 from pathlib import Path
 
+import account
 import baidu_auth
 import gy_share
 from core import (AUTH_FILE, BASE_DIR, DATA_DIR, DRIVE_NAMES, auth_env, clear_drive_auth,
@@ -68,6 +69,7 @@ def start_quark_qr(session_id: str) -> None:
                 if not cookie:
                     raise RuntimeError("扫码成功，但没有取得 Cookie")
                 save_drive_cookie("quark", cookie)
+                account.forget("quark")
                 _set_session(session_id, state="success", message="夸克网盘授权成功", qr=None, payload=None)
                 return
             time.sleep(2)
@@ -102,6 +104,7 @@ def start_guangya_qr(session_id: str) -> None:
             value = status.get("data") or {}
             if value.get("logged_in") is True:
                 PRESENCE_CACHE["guangya"] = (time.time(), True)
+                account.forget("guangya")
                 _set_session(session_id, state="success", message="光鸭网盘授权成功", qr=None)
                 return
             if status.get("code") == "LOGIN_DENIED" or value.get("state") == "CANCELLED":
@@ -132,6 +135,7 @@ def cookie_login(drive: str, cookie: str | None = None) -> None:
     if cookie is None:
         cookie = getpass.getpass(f"粘贴{DRIVE_NAMES[drive]} Cookie（输入不显示）：")
     save_drive_cookie(drive, cookie)
+    account.forget(drive)
     print(f"{DRIVE_NAMES[drive]} Cookie 已保存到本机")
 
 
@@ -155,6 +159,7 @@ def password_login(drive: str, username: str | None = None, password: str | None
 
     cookie = baidu_auth.password_login(username, password, captcha if interactive else None)
     save_drive_cookie("baidu", cookie)
+    account.forget("baidu")
     print("百度账号登录成功，Cookie 已保存；密码未保存")
 
 
@@ -187,6 +192,7 @@ def logout(drive: str) -> None:
     else:
         raise ValueError("未知网盘")
     PRESENCE_CACHE.pop(drive, None)
+    account.forget(drive)
     print(f"已清除本机的{DRIVE_NAMES[drive]}授权")
 
 

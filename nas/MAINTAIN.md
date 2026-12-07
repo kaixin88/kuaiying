@@ -59,13 +59,14 @@ nas/
 ├── ai.py                # 可选 AI 片源清洗（OpenAI 兼容接口；未配置不启用）
 ├── maintenance.py       # NAS 下载目录：残留分片清理、同剧同集保大弃小
 ├── auth.py              # 扫码会话、Cookie/密码登录、授权状态
+├── account.py           # 已绑定网盘的昵称/头像，短时缓存，失败不影响授权
 ├── baidu_auth.py        # 百度扫码与密码登录（passport）
 ├── qshare.py            # 夸克：转存公开分享 → 建自有分享（CLI/JSON）
 ├── gy_share.py          # 光鸭：调用 vendor 客户端完成转存与分享
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 26 项自动化测试（含清理/AI 清洗）
+├── tests/               # 32 项自动化测试（含清理、AI 清洗与账号资料）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖 + 私有 Node 20
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -79,7 +80,7 @@ nas/
 - 网盘差异集中在三个 `*share.py` 和 `downloads.py`，不要散落到 `web.py`。
 - `nss_agent.py` 是历史入口，只接受 `--once` 并转调 `kuaiying.py run --once`；不要在这里加新逻辑。
 
-网页只有两个主页面（2026-12-07 起重构）：
+网页有 3 个主页面（2026-12-07 起重构）：
 
 | 页面 | 内容 |
 | --- | --- |
@@ -249,6 +250,10 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 - `GUANGYAPAN_DRIVE_STATE_ROOT` → `data/auth/guangya-state`
 
 `auth.configured(drive)`：夸克/百度看 Cookie 是否存在；光鸭调客户端 `login-status`，结果缓存 60 秒。
+
+`account.py` 读取已绑定网盘的账号昵称和头像：夸克走 `/account/info` 的 `nickname`、`avatarUri`；百度先读 `gettemplatevariable.username`，再尽力读 `xpan/nas?method=uinfo` 的 `avatar_url`；光鸭官方接口目前只返回账号 ID 和容量，不返回昵称、头像。成功缓存 30 分钟，空结果缓存 5 分钟，失败静默返回空，**不能影响 `auth.configured()` 的 `ok` 状态、搜索或转存**。`/api/state` 的 `auth` 形如 `{drive: {ok, profile: {name, avatar}}}`。
+
+`POST /api/auth/logout` 只在用户确认后清除**所选网盘**在快影本机的授权，不影响其他项目；设置页对应「解除绑定」按钮。设置页「更换账号」不先清旧授权，直接打开扫码，**新账号扫码成功后才覆盖**，取消扫码不会改变现有账号。夸克/百度只删 `data/auth/cookies.json` 里的对应条目，光鸭调用官方客户端 `logout`。若用户在网盘官方 App 里退出所有设备、改密码或撤销授权，其他项目保存的旧 Cookie 也会在服务端失效；这是账号侧操作，不是快影本机的清理。
 
 `auth.start_qr(drive)` 创建内存会话并起线程：
 

@@ -135,13 +135,13 @@ class CookieManager:
 class QuarkClient:
     """夸克网盘客户端"""
     
-    def __init__(self, cookie: Optional[str] = None):
+    def __init__(self, cookie: Optional[str] = None, timeout: float = 30.0):
         self.cookie = cookie or CookieManager.get_cookie()
         if not self.cookie:
             raise ValueError("未配置 Cookie，请先运行 login 命令或设置 QUARK_COOKIE 环境变量")
         
         self.client = httpx.Client(
-            timeout=30.0,
+            timeout=timeout,
             follow_redirects=True,
             headers={
                 "User-Agent": "Mozilla/5.0 (iPod; U; CPU iPhone OS 3_3 like Mac OS X) AppleWebKit/534.37.3",

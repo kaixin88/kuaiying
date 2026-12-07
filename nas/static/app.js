@@ -44,9 +44,26 @@ function renderSettings(){
 }
 function renderAuth(){
   $('authList').innerHTML=Object.keys(PAN).map(pan=>{
-    const ok=authorized(pan),methods=pan==='baidu'?'扫码、密码或 Cookie':pan==='quark'?'扫码或 Cookie':'官方 App 扫码授权';
-    return `<article class="auth-card"><div class="auth-card-head"><span class="pan-logo ${pan}">${PAN[pan].short}</span><h3>${PAN[pan].name}网盘</h3></div><div class="auth-state ${ok?'ok':''}"><i></i>${ok?'已授权，可以使用':'尚未授权'}</div><p>${methods}。${pan==='guangya'?'登录状态为本机访问令牌。':''}</p><button class="soft full" data-auth="${pan}">${ok?'重新授权 / 检查':'立即授权'}</button></article>`}).join('');
+    const ok=authorized(pan),profile=appState.auth?.[pan]?.profile||{},methods=pan==='baidu'?'扫码、密码或 Cookie':pan==='quark'?'扫码或 Cookie':'官方 App 扫码授权';
+    const name=profile.name||'',avatar=profile.avatar?`<img src="${esc(profile.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`:'';
+    const account=ok?`<div class="auth-account"><span class="auth-avatar ${pan}">${PAN[pan].short}${avatar}</span><div><b>${esc(name||'账号已连接')}</b><small>${esc(name?'已绑定账号':'账号资料暂不可用')}</small></div></div>`:'';
+    return `<article class="auth-card"><div class="auth-card-head"><span class="pan-logo ${pan}">${PAN[pan].short}</span><h3>${PAN[pan].name}网盘</h3></div>${account}<div class="auth-state ${ok?'ok':''}"><i></i>${ok?'已授权，可以使用':'尚未授权'}</div><p>${methods}。${pan==='guangya'?'登录状态为本机访问令牌，官方接口暂不返回昵称和头像。':''}</p><div class="auth-actions"><button class="soft full" data-auth="${pan}">${ok?'重新授权 / 检查':'立即授权'}</button>${ok?`<div class="auth-link-row"><button class="text-btn" data-switch="${pan}">更换账号</button><button class="text-btn danger" data-unlink="${pan}">解除绑定</button></div>`:''}</div></article>`}).join('');
   document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>openAuth(b.dataset.auth));
+  document.querySelectorAll('[data-switch]').forEach(b=>b.onclick=()=>changeAccount(b.dataset.switch));
+  document.querySelectorAll('[data-unlink]').forEach(b=>b.onclick=()=>unlinkAccount(b.dataset.unlink));
+}
+async function changeAccount(pan){
+  if(!authorized(pan)){openAuth(pan);return}
+  if(!confirm(`扫码成功后会用新账号覆盖快影当前${PAN[pan].name}授权；取消扫码不会改变现有账号。继续？`))return;
+  openAuth(pan);
+}
+async function unlinkAccount(pan){
+  if(!confirm(`只清除快影在这台 NAS 上保存的${PAN[pan].name}授权，不会影响其他项目。清除后需要重新授权才能使用。继续？`))return;
+  try{
+    await api('/api/auth/logout',{method:'POST',body:{pan,confirm:true}});
+    await loadState();
+    toast('已解除快影本机授权');
+  }catch(err){toast(err.message,true)}
 }
 function renderActivity(){$('activity').innerHTML=appState.activity?.length?appState.activity.map(x=>`<div class="activity-row"><time>${esc(timeText(x.created_at))}</time>${esc(x.message)}</div>`).join(''):'<div class="empty">还没有运行记录</div>'}
 function renderAll(){renderSetup();renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults()}

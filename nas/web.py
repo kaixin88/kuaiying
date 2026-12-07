@@ -13,8 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import auth
+import account
 import ai
+import auth
 import baidu_auth
 import core
 import jobs
@@ -67,8 +68,16 @@ def state_payload() -> dict:
         download_root = str(core.download_root_path(cfg))
     except OSError:
         download_root = cfg.get("download_root") or "downloads"
+    auth_map = {}
+    for drive in core.DRIVES:
+        try:
+            auth_map[drive] = auth.configured(drive)
+        except Exception:
+            auth_map[drive] = False
+    profiles = account.profiles(auth_map)
     return {"config": public_config(cfg), "resolved_download_root": download_root,
-            "auth": {drive: {"ok": auth.configured(drive)} for drive in core.DRIVES},
+            "auth": {drive: {"ok": ok, "profile": profiles.get(drive) or {"name": "", "avatar": ""}}
+                     for drive, ok in auth_map.items()},
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "jobs": core.list_transfer_jobs(),
             "activity": core.list_activity()}
@@ -353,8 +362,17 @@ class Handler(BaseHTTPRequestHandler):
                     core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
                                           cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""))
                 self.json({"ok": True})
+            elif route == "/api/auth/logout":
+                pan = str(data.get("pan") or "")
+                if not data.get("confirm"):
+                    raise ValueError("请确认后再解除本机授权")
+                auth.logout(pan)
+                core.log_activity(f"设置页解除{core.DRIVE_NAMES.get(pan, pan)}本机授权")
+                self.json({"ok": True})
             elif route == "/api/auth/cookie":
-                core.save_drive_cookie(str(data.get("pan")), str(data.get("cookie")))
+                pan = str(data.get("pan"))
+                core.save_drive_cookie(pan, str(data.get("cookie")))
+                account.forget(pan)
                 self.json({"ok": True})
             elif route == "/api/auth/qr/start":
                 session_id = auth.start_qr(str(data.get("pan") or ""))
@@ -367,6 +385,7 @@ class Handler(BaseHTTPRequestHandler):
                 cookie = baidu_auth.password_login(str(data.get("username") or ""),
                     str(data.get("password") or ""), None)
                 core.save_drive_cookie("baidu", cookie)
+                account.forget("baidu")
                 self.json({"ok": True})
             else:
                 self.error("接口不存在", 404)

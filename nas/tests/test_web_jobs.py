@@ -49,6 +49,8 @@ class TempCore:
 class WebTests(unittest.TestCase):
     def setUp(self):
         self.temp = TempCore()
+        self.profile_patch = mock.patch.object(web.account, "profiles", return_value={})
+        self.profile_patch.start()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -59,6 +61,7 @@ class WebTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+        self.profile_patch.stop()
         gc.collect()
         self.temp.close()
 
@@ -126,6 +129,17 @@ class WebTests(unittest.TestCase):
         self.assertEqual(result["drives"], [])
         self.assertEqual(result["results"], [])
         self.assertIn("授权", result["resource_error"])
+
+    def test_logout_only_clears_selected_drive(self):
+        core.save_drive_cookie("baidu", "BDUSS=test-baidu")
+        _, result = self.request("/api/auth/logout", "POST", {"pan": "quark", "confirm": True})
+        self.assertTrue(result["ok"])
+        auth = core.load_auth()
+        self.assertNotIn("quark", auth)
+        self.assertIn("baidu", auth)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.request("/api/auth/logout", "POST", {"pan": "quark"})
+        self.assertEqual(denied.exception.code, 400)
 
 
 class JobTests(unittest.TestCase):
