@@ -8,7 +8,21 @@ from __future__ import annotations
 
 import json
 import re
+import time
+import urllib.error
 import urllib.request
+
+# 同一个片名、同一组候选在短时间内重复搜索时复用结果，省网关 token。
+_CACHE: dict[tuple, tuple[float, list[int], dict]] = {}
+_COOLDOWN: dict[str, float] = {}
+_CACHE_TTL = 600
+_FAIL_COOLDOWN = 60
+
+
+def reset_runtime_state() -> None:
+    """测试或多槽切换时清空进程内缓存。"""
+    _CACHE.clear()
+    _COOLDOWN.clear()
 
 
 def _endpoint(cfg: dict) -> str:
@@ -25,9 +39,32 @@ def configured(cfg: dict) -> bool:
 
 def _content_from_response(data: dict) -> str:
     try:
-        return str(data["choices"][0]["message"]["content"] or "").strip()
+        message = data["choices"][0]["message"] or {}
     except (KeyError, IndexError, TypeError) as exc:
         raise RuntimeError("AI 返回格式不正确") from exc
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    text = str(content or "").strip()
+    if not text:
+        # 少数推理模型把正文放在 reasoning_content；只有正文为空时才兜底。
+        text = str(message.get("reasoning_content") or "").strip()
+    if not text:
+        raise RuntimeError("AI 返回内容为空")
+    return text
+
+
+def _post(cfg: dict, body: bytes, timeout: int) -> str:
+    url = _endpoint(cfg)
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + str(cfg.get("ai_api_key") or ""),
+        "User-Agent": "kuaiying-nas/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 
 
 def chat(cfg: dict, messages: list[dict], timeout: int = 30) -> str:
@@ -35,20 +72,31 @@ def chat(cfg: dict, messages: list[dict], timeout: int = 30) -> str:
     if not url:
         raise RuntimeError("没有配置 AI 接口地址")
     body = json.dumps({"model": cfg.get("ai_model"), "messages": messages,
-                       "temperature": 0, "max_tokens": 800}, ensure_ascii=False).encode()
-    req = urllib.request.Request(url, data=body, method="POST", headers={
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + str(cfg.get("ai_api_key") or ""),
-        "User-Agent": "kuaiying-nas/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-    except Exception as exc:
-        raise RuntimeError(f"AI 请求失败：{exc}") from exc
-    try:
-        return _content_from_response(json.loads(raw))
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("AI 返回不是 JSON") from exc
+                       "temperature": 0, "max_tokens": 1200}, ensure_ascii=False).encode()
+    last_error = "AI 请求失败"
+    # 网关/上游偶发 429/5xx 时短暂退避一次；仍然失败就交给本地规则兜底。
+    for attempt in range(2):
+        try:
+            raw = _post(cfg, body, timeout)
+            try:
+                return _content_from_response(json.loads(raw))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("AI 返回不是 JSON") from exc
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read(500).decode("utf-8", "replace")
+            except Exception:
+                pass
+            last_error = f"AI 请求失败：HTTP {exc.code}" + (f"：{detail[:160]}" if detail else "")
+            if exc.code not in RETRY_STATUS or attempt == 1:
+                raise RuntimeError(last_error) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = f"AI 请求失败：{exc}"
+            if attempt == 1:
+                raise RuntimeError(last_error) from exc
+        time.sleep(0.8 if attempt == 0 else 0)
+    raise RuntimeError(last_error)
 
 
 def _json_object(text: str) -> dict:
@@ -82,11 +130,36 @@ PROMPT = """你是影视网盘资源清洗器。目标作品：{title}
 keep 里必须包含所有应保留的 id；如果全都明显不对，keep 可以为空数组。"""
 
 
+def _cache_key(title: str, rows: list[dict], cfg: dict) -> tuple:
+    signature = []
+    for row in rows:
+        signature.append((
+            str(row.get("raw_title") or "")[:180],
+            str(row.get("quality") or ""),
+            str(row.get("coverage_label") or ""),
+            int(row.get("size_bytes") or 0),
+            str(row.get("pan_type") or ""),
+        ))
+    return (_endpoint(cfg), str(cfg.get("ai_model") or ""), title, tuple(signature))
+
+
 def clean_candidates(title: str, rows: list[dict], cfg: dict) -> tuple[list[dict], dict]:
     """返回 (清洗后的候选, 元信息)。未配置 AI 时原样返回。"""
     meta = {"used": False, "before": len(rows), "after": len(rows),
-            "dropped": 0, "error": "", "model": str(cfg.get("ai_model") or "")}
+            "dropped": 0, "error": "", "model": str(cfg.get("ai_model") or ""),
+            "cached": False}
     if not configured(cfg) or len(rows) < max(1, int(cfg.get("ai_min_candidates") or 3)):
+        return rows, meta
+    endpoint = _endpoint(cfg)
+    now = time.time()
+    cache_key = _cache_key(title, rows, cfg)
+    hit = _CACHE.get(cache_key)
+    if hit and now - hit[0] < _CACHE_TTL:
+        cached_meta = dict(hit[2])
+        cached_meta["cached"] = True
+        return [rows[number - 1] for number in hit[1]], cached_meta
+    if _COOLDOWN.get(endpoint, 0) > now:
+        meta["error"] = "AI 上次请求失败，正在短暂冷却；已使用本地规则"
         return rows, meta
     items = []
     for index, row in enumerate(rows, 1):
@@ -114,10 +187,22 @@ def clean_candidates(title: str, rows: list[dict], cfg: dict) -> tuple[list[dict
                 continue
             if 1 <= number <= len(rows) and number not in ids:
                 ids.append(number)
+        # 空 keep 只有在 AI 逐条给出 drop 理由时才认；否则按格式异常回退，
+        # 防止模型偶发输出空数组把整页结果清空。
+        if not ids:
+            drops = data.get("drop")
+            if not (isinstance(drops, list) and len(drops) >= len(rows)):
+                raise RuntimeError("AI 返回空 keep 但缺少逐条剔除理由")
         kept = [rows[number - 1] for number in ids]
         meta.update({"used": True, "after": len(kept), "dropped": len(rows) - len(kept)})
+        if len(_CACHE) > 200:
+            oldest = min(_CACHE, key=lambda key: _CACHE[key][0])
+            _CACHE.pop(oldest, None)
+        _CACHE[cache_key] = (now, ids, dict(meta))
+        _COOLDOWN.pop(endpoint, None)
         return kept, meta
     except Exception as exc:
         # AI 是可选增强：网络/格式失败时退回本地规则结果，不影响搜索。
+        _COOLDOWN[endpoint] = time.time() + _FAIL_COOLDOWN
         meta["error"] = str(exc)[:240]
         return rows, meta

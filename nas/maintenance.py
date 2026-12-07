@@ -34,24 +34,37 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s._·・:：\-]+", "", value)
 
 
-def _episode(name: str) -> tuple[int, int] | None:
+def _episode(name: str) -> tuple[int, int, bool] | None:
+    """返回 (季, 集, 是否文件名里明确写了季)。"""
     value = str(name or "")
-    match = re.search(r"(?i)s(\d{1,2})[\s._-]*e(?:p)?[\s._-]*(\d{1,4})", value)
+    match = re.search(r"(?i)s(\d{1,2})[\s._\-\[\]]*e(?:p)?[\s._\-\[\]]*(\d{1,4})", value)
     if match:
-        return int(match.group(1)), int(match.group(2))
+        return int(match.group(1)), int(match.group(2)), True
     match = re.search(r"(?:第\s*)?(\d{1,4})\s*(?:集|话|期)", value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1))
+        return 1, int(match.group(1)), False
     match = re.search(r"(?i)(?:^|[\s._\-\[\(])(?:e|ep|episode)[\s._-]*(\d{1,4})", value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1))
+        return 1, int(match.group(1)), False
     match = re.search(r"\[(\d{1,4})\]", value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1))
+        return 1, int(match.group(1)), False
     # 纯序号文件名：01.mkv / 12 - 标题.mp4 / E01...
     match = re.match(r"^\s*(\d{1,4})(?:[\s._-]|$)", value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1))
+        return 1, int(match.group(1)), False
+    return None
+
+
+def _season_hint(relative: str) -> int | None:
+    """从目录/文件名里提取季号，防止 S1 与 S2 的同一集被误判为重复。"""
+    for part in reversed(Path(relative).parts[:-1]):
+        match = re.search(r"(?i)(?:^|[\s._\-\[\(])(?:s|season)[\s._-]*(\d{1,2})(?=$|[\s._\-\]\)])", part)
+        if match:
+            return int(match.group(1))
+        match = re.search(r"第\s*(\d{1,2})\s*季", part)
+        if match:
+            return int(match.group(1))
     return None
 
 
@@ -101,7 +114,10 @@ def _scan(root: Path, min_age_hours: int) -> dict:
         episode = _episode(item["name"])
         if not show or not episode:
             continue
-        groups.setdefault((_normalize(show), *episode), []).append(item)
+        season, number, explicit = episode
+        if not explicit:
+            season = _season_hint(item["relative"]) or season
+        groups.setdefault((_normalize(show), season, number), []).append(item)
     duplicates = []
     for (show_key, season, episode), items in groups.items():
         if len(items) < 2:
@@ -189,7 +205,7 @@ def clean(root: Path, mode: str, confirm: bool = False, min_age_hours: int = 24)
             removed += 1
             removed_bytes += plan["size"]
         except OSError as exc:
-            errors.append(f"{path.name}: {exc}")
+            errors.append(f"{raw.name}: {exc}")
     return {"ok": not errors, "mode": mode, "removed": removed, "removed_bytes": removed_bytes,
             "skipped": skipped, "errors": errors[:20]}
 

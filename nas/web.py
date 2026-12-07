@@ -57,6 +57,7 @@ def public_config(cfg: dict) -> dict:
     key = str(value.get("ai_api_key") or "")
     value["ai_api_key"] = ""
     value["ai_api_key_set"] = bool(key)
+    value["ai_ready"] = ai.configured(cfg)
     return value
 
 
@@ -280,9 +281,11 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = core.load_config()
                 if not ai.configured(cfg):
                     raise ValueError("请先启用 AI 清洗并填写接口地址、模型和 Key")
+                started = time.time()
                 reply = ai.chat(cfg, [{"role": "user", "content": "只回复两个字：可用"}],
-                                timeout=min(30, int(cfg.get("ai_timeout") or 30)))
-                self.json({"ok": True, "reply": reply[:200]})
+                                timeout=min(45, int(cfg.get("ai_timeout") or 30)))
+                self.json({"ok": True, "reply": reply[:200], "model": cfg.get("ai_model") or "",
+                           "elapsed_ms": int((time.time() - started) * 1000)})
             elif route == "/api/settings":
                 cfg = core.load_config()
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",

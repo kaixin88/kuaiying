@@ -62,9 +62,25 @@ class CleanupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             maintenance.clean(self.root, "partials", confirm=False)
 
+    def test_season_one_and_two_are_not_duplicates(self):
+        self._blob("Show/Season 1/01.mkv", 10 * 1024 * 1024)
+        self._blob("Show/Season 2/01.mkv", 5 * 1024 * 1024)
+        self._blob("Show/S01/02.mkv", 10 * 1024 * 1024)
+        self._blob("Show/S02/02.mkv", 5 * 1024 * 1024)
+        scan = maintenance.scan(self.root, 24)
+        self.assertEqual(scan["duplicate_count"], 0)
+
+    def test_same_season_still_detected(self):
+        self._blob("Show/Season 1/01.mkv", 10 * 1024 * 1024)
+        self._blob("Show (2)/Season 1/01.mkv", 5 * 1024 * 1024)
+        scan = maintenance.scan(self.root, 24)
+        self.assertEqual(scan["duplicate_count"], 1)
+        self.assertEqual(scan["duplicates"][0]["season"], 1)
+
 
 class AiCleanTests(unittest.TestCase):
     def setUp(self):
+        ai.reset_runtime_state()
         self.rows = [
             {"raw_title": "目标剧 1080p 全10集", "quality": "1080p", "pan_type": "quark",
              "size_bytes": 1000 * 1024 * 1024},
@@ -100,6 +116,41 @@ class AiCleanTests(unittest.TestCase):
         chat.assert_not_called()
         self.assertEqual(kept, self.rows)
         self.assertFalse(meta["used"])
+
+    def test_empty_keep_requires_per_item_reasons(self):
+        with mock.patch.object(ai, "chat", return_value='{"keep":[]}'):
+            kept, meta = ai.clean_candidates("目标剧", self.rows, self.cfg)
+        self.assertEqual(kept, self.rows)
+        self.assertFalse(meta["used"])
+        self.assertIn("缺少逐条剔除理由", meta["error"])
+
+    def test_explicit_empty_keep_is_honored(self):
+        drop = [{"id": i, "reason": "不是目标作品"} for i in range(1, len(self.rows) + 1)]
+        reply = json.dumps({"keep": [], "drop": drop}, ensure_ascii=False)
+        with mock.patch.object(ai, "chat", return_value=reply):
+            kept, meta = ai.clean_candidates("目标剧", self.rows, self.cfg)
+        self.assertEqual(kept, [])
+        self.assertTrue(meta["used"])
+
+    def test_same_candidates_use_cache(self):
+        reply = json.dumps({"keep": [1, 3]}, ensure_ascii=False)
+        with mock.patch.object(ai, "chat", return_value=reply) as chat:
+            first, _ = ai.clean_candidates("目标剧", self.rows, self.cfg)
+            second, meta = ai.clean_candidates("目标剧", list(self.rows), self.cfg)
+        chat.assert_called_once()
+        self.assertEqual([x["raw_title"] for x in first], [x["raw_title"] for x in second])
+        self.assertTrue(meta["cached"])
+
+    def test_failure_sets_short_cooldown(self):
+        with mock.patch.object(ai, "chat", side_effect=RuntimeError("HTTP 429")):
+            kept, meta = ai.clean_candidates("目标剧", self.rows, self.cfg)
+        self.assertFalse(meta["used"])
+        self.assertIn("429", meta["error"])
+        with mock.patch.object(ai, "chat") as chat:
+            again, second = ai.clean_candidates("目标剧", self.rows, self.cfg)
+        chat.assert_not_called()
+        self.assertEqual(again, self.rows)
+        self.assertIn("冷却", second["error"])
 
     def test_local_dedupe_keeps_largest(self):
         rows = [

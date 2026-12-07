@@ -39,7 +39,7 @@ function renderSettings(){
   $('settingAutoClean').checked=c.auto_clean_partials!==false;$('settingPartialAge').value=c.partial_min_age_hours||24;
   $('settingAiEnabled').checked=!!c.ai_clean_enabled;$('settingAiBase').value=c.ai_base_url||'';$('settingAiModel').value=c.ai_model||'';
   $('settingAiKey').value='';$('settingAiKey').placeholder=c.ai_api_key_set?'已保存，留空不修改':'未保存';
-  $('aiKeyState').textContent=c.ai_api_key_set?'API Key 已保存在本机；留空保存不会覆盖。':'还没有保存 API Key。';
+  $('aiKeyState').textContent=c.ai_api_key_set?(c.ai_ready?`已启用，模型 ${c.ai_model||''}；Key 保存在本机，留空保存不会覆盖。`:'Key 已保存但 AI 清洗未启用；留空保存不会覆盖。'):'还没有保存 API Key。';
   $('aiTestMsg').textContent='';
 }
 function renderAuth(){
@@ -152,7 +152,7 @@ function renderCleanup(scan){
   const bits=[`<b>${scan.partial_count}</b> 个残留分片（${bytes(scan.partial_bytes)}）`,`<b>${scan.duplicate_groups}</b> 组重复集（可释放 ${bytes(scan.reclaim_bytes)}）`];
   let html=`${bits.join(' · ')}<br><span>${esc(scan.root)}</span>`;
   if(scan.duplicates?.length){
-    html+='<div style="margin-top:8px">'+scan.duplicates.slice(0,5).map(g=>`<div>${esc(g.show)} · 第 ${g.episode} 集：保留 ${esc(g.keep)}，可删 ${g.remove.length} 份更小的</div>`).join('')+'</div>';
+    html+='<div style="margin-top:8px">'+scan.duplicates.slice(0,5).map(g=>`<div>${esc(g.show)} · S${g.season}E${g.episode}：保留 ${esc(g.keep)}（${bytes(g.keep_size)}），可删 ${g.remove.length} 份更小的</div>`).join('')+'</div>';
     if(scan.duplicates.length>5)html+=`<div>还有 ${scan.duplicates.length-5} 组未展开</div>`;
   }
   if(!scan.partial_count&&!scan.duplicate_groups)html+='<div style="margin-top:8px">目录很干净，没有需要清理的文件。</div>';
@@ -175,7 +175,7 @@ $('cleanPartialsBtn').onclick=()=>runCleanup('partials');
 $('dedupeCleanupBtn').onclick=()=>runCleanup('duplicates');
 $('testAiBtn').onclick=async()=>{
   const b=$('testAiBtn'),msg=$('aiTestMsg');b.disabled=true;msg.textContent='正在测试已保存的配置…';
-  try{const data=await api('/api/ai/test',{method:'POST',body:{}});msg.textContent='连接正常：'+(data.reply||'可用')}
+  try{const data=await api('/api/ai/test',{method:'POST',body:{}});msg.textContent=`连接正常：${data.reply||'可用'}（${data.model||'AI'}，${data.elapsed_ms||0} ms）`}
   catch(e){msg.textContent=e.message}finally{b.disabled=false}
 };
 function openAuth(pan){
