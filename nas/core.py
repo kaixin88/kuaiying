@@ -15,6 +15,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import ai
+import maintenance
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -35,6 +38,14 @@ DEFAULT_CONFIG = {
     "verify_sample": 40,
     "download_root": "downloads",
     "cleanup_after_download": False,
+    "auto_clean_partials": True,
+    "partial_min_age_hours": 24,
+    "ai_base_url": "",
+    "ai_api_key": "",
+    "ai_model": "",
+    "ai_clean_enabled": False,
+    "ai_min_candidates": 3,
+    "ai_timeout": 30,
 }
 PAN_HOSTS = {
     "pan.quark.cn": "quark", "drive.quark.cn": "quark",
@@ -81,12 +92,15 @@ def load_config() -> dict:
     qualities = cfg.get("qualities") or ["1080p"]
     cfg["qualities"] = [q for q in qualities if q in QUALITY_RANK] or ["1080p"]
     cfg["interval_minutes"] = max(5, int(cfg.get("interval_minutes") or 60))
+    cfg["partial_min_age_hours"] = max(1, int(cfg.get("partial_min_age_hours") or 24))
+    cfg["ai_min_candidates"] = max(1, int(cfg.get("ai_min_candidates") or 3))
+    cfg["ai_timeout"] = max(10, int(cfg.get("ai_timeout") or 30))
     return cfg
 
 
 def save_config(cfg: dict) -> None:
     clean = {k: cfg[k] for k in DEFAULT_CONFIG if k in cfg}
-    atomic_json(CONFIG_FILE, clean)
+    atomic_json(CONFIG_FILE, clean, private=True)
 
 
 def download_root_path(cfg: dict | None = None) -> Path:
@@ -546,8 +560,40 @@ def search_one(service, title: str, drives: list[str], timeout: int) -> list[dic
     return candidates_from_response(data, title)
 
 
-def aggregate_search(title: str, cfg: dict) -> list[dict]:
-    """按顺序查询；有结果仍继续补全缺少的清晰度，服务失败自动切换。"""
+def _dedupe_key(row: dict) -> tuple:
+    note = re.sub(r"https?://\S+", " ", str(row.get("raw_title") or ""))
+    note = re.sub(r"[\[\]【】()（）{}<>《》]", " ", note).lower()
+    note = re.sub(r"[\s._·・:：\-]+", "", note)
+    coverage = json.dumps(row.get("coverage") or [], ensure_ascii=False, sort_keys=True)
+    if not note:
+        return "__signature__", row.get("signature") or id(row), coverage
+    return note, row.get("quality") or "", coverage
+
+
+def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]:
+    """同一条片名/清晰度/集数覆盖的多条分享，只留体积最大、优先网盘那份。"""
+    best: dict[tuple, dict] = {}
+    for row in rows:
+        key = _dedupe_key(row)
+        current = best.get(key)
+        if current is None:
+            best[key] = row
+            continue
+        def score(item):
+            return (int(item.get("size_bytes") or 0) > 0,
+                    int(item.get("size_bytes") or 0),
+                    1 if item.get("pan_type") == preferred_drive else 0,
+                    -QUALITY_RANK.get(item.get("quality"), 99))
+        if score(row) > score(current):
+            best[key] = row
+    return list(best.values())
+
+
+def aggregate_search(title: str, cfg: dict, with_meta: bool = False):
+    """按顺序查询；有结果仍继续补全缺少的清晰度，服务失败自动切换。
+
+    确定性去重永远先跑；可选 AI 清洗只在配置了接口后做软过滤。
+    """
     found: dict[str, dict] = {}
     errors = []
     services = cfg.get("search_services") or []
@@ -567,7 +613,17 @@ def aggregate_search(title: str, cfg: dict) -> list[dict]:
         raise RuntimeError("请先在设置中添加至少一个聚合搜索服务")
     if not found and errors:
         log("部分聚合服务不可用：" + "；".join(errors))
-    return list(found.values())
+    merged = list(found.values())
+    for row in merged:
+        row.setdefault("coverage_label", coverage_label(row.get("coverage"), row.get("raw_title") or ""))
+    before = len(merged)
+    merged = dedupe_candidates(merged, str(cfg.get("target_drive") or ""))
+    meta = {"dedupe_before": before, "dedupe_removed": before - len(merged),
+            "ai": {"used": False, "before": len(merged), "after": len(merged),
+                   "dropped": 0, "error": ""}}
+    merged, ai_meta = ai.clean_candidates(title, merged, cfg)
+    meta["ai"] = ai_meta
+    return (merged, meta) if with_meta else merged
 
 
 def verify_link(pan: str, url: str, passcode: str = "") -> bool:
@@ -702,6 +758,16 @@ def verify_round(cfg: dict) -> int:
 def run_once() -> list[dict]:
     cfg = load_config()
     db = db_connect()
+    try:
+        sweep = maintenance.maybe_daily_sweep(
+            download_root_path(cfg), DATA_DIR / "cleanup-state.json",
+            int(cfg.get("partial_min_age_hours") or 24),
+            bool(cfg.get("auto_clean_partials", True)))
+        if sweep and sweep.get("removed"):
+            record_activity(db, f"本地清理：删除 {sweep['removed']} 个残留分片，"
+                                f"释放 {sweep.get('removed_bytes', 0) / 1048576:.1f} MB")
+    except Exception as exc:
+        record_activity(db, f"本地分片清理失败：{exc}")
     rows = db.execute("SELECT * FROM subscriptions WHERE enabled=1 ORDER BY last_run_at IS NOT NULL,last_run_at,id").fetchall()
     if not rows:
         log("还没有追剧，请先添加剧名")

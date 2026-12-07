@@ -66,4 +66,9 @@
 
 #page-settings .save-bar{position:static;bottom:auto;margin-top:20px}
 #page-settings .settings-grid{margin-top:6px}
+.cleanup-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
+.cleanup-actions .soft{padding:8px 13px;font-size:12px}
+.cleanup-result{margin-top:12px;padding:11px 13px;border:1px solid var(--line);border-radius:9px;background:#f8f9fc;color:var(--muted);font-size:12px;line-height:1.6}
+.cleanup-result b{color:var(--ink)}
+.cleanup-result .danger-text{color:var(--red)}
 

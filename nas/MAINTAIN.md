@@ -56,6 +56,8 @@ nas/
 ├── jobs.py              # 网页一次性任务：转存 → 下载 → 清理
 ├── downloads.py         # 三网盘下载、.part 校验、安全清理
 ├── core.py              # 配置、SQLite、豆瓣搜索、聚合搜索、校验、自动追剧
+├── ai.py                # 可选 AI 片源清洗（OpenAI 兼容接口；未配置不启用）
+├── maintenance.py       # NAS 下载目录：残留分片清理、同剧同集保大弃小
 ├── auth.py              # 扫码会话、Cookie/密码登录、授权状态
 ├── baidu_auth.py        # 百度扫码与密码登录（passport）
 ├── qshare.py            # 夸克：转存公开分享 → 建自有分享（CLI/JSON）
@@ -63,7 +65,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 11 项自动化测试
+├── tests/               # 19 项自动化测试（含清理/AI 清洗）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖 + 私有 Node 20
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -84,7 +86,7 @@ nas/
 | 我的追剧（首页） | 追剧进度（更新至 N 集 / 全 N 集 / 全集）、下载与转存任务（进度条 + 集数标签）、运行记录 |
 | 搜剧 | 顶部搜索框；豆瓣影片列表（不可点，右侧「＋追剧」）；可用资源列表（整卡可点开原分享，右侧「转存 / 下载到 NAS」） |
 
-设置是独立的「设置」页，放搜索服务、清晰度、默认网盘/下载目录/清理、自动追剧参数和三个网盘授权；搜索页点资源按钮不再弹目录/网盘选择，直接用设置里的默认值。改 UI 时保持我的追剧（首页）、搜剧、设置三个页面，不要再拆回五页。
+设置是独立的「设置」页，放清晰度、默认网盘/下载目录/清理、自动追剧参数、可选的 AI 清洗接口、本地清理和三个网盘授权；搜索页点资源按钮不再弹目录/网盘选择，直接用设置里的默认值。改 UI 时保持我的追剧（首页）、搜剧、设置三个页面，不要再拆回五页。
 
 ---
 
@@ -107,6 +109,14 @@ nas/
 | `verify_sample` | `40` | 每轮复核条数，下限 1 |
 | `download_root` | `downloads` | NAS 下载根；相对路径解析到 `nas/` 下 |
 | `cleanup_after_download` | `false` | 新下载任务的默认勾选状态，不强制 |
+| `auto_clean_partials` | `true` | 每天最多清一次下载目录里 24h 未变动的残留分片 |
+| `partial_min_age_hours` | `24` | 分片多久没变动才删，下限 1 |
+| `ai_base_url` | 空 | OpenAI 兼容接口根地址（如 `https://api.deepseek.com/v1`） |
+| `ai_api_key` | 空 | AI Key；只在 `config.json` 保存，网页接口不回传明文 |
+| `ai_model` | 空 | 模型名；启用 AI 清洗时必填 |
+| `ai_clean_enabled` | `false` | 可选 AI 清洗开关；没填 Key 时保持关闭 |
+| `ai_min_candidates` | `3` | 少于这个候选数不调 AI，省 token |
+| `ai_timeout` | `30` | AI 请求超时，下限 10 |
 
 `load_config()` 每次从磁盘读取并做归一化，进程内不缓存，所以网页保存后其他进程下一轮即生效。
 
@@ -206,6 +216,27 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 ---
 
+### 4.4 片源去重、AI 清洗与本地清理
+
+**片源清洗顺序（不要调换）**：
+
+1. 链接硬去重：`signature()` 按网盘分享 ID 去重，永远先跑。
+2. 本地软去重：`core.dedupe_candidates()` 把「同一片名 + 同一清晰度 + 同一集数覆盖」的多条分享归组，保留体积最大、优先接收网盘的那份。体积接近的不同版本不跨清晰度合并。
+3. AI 清洗（可选）：`ai.clean_candidates()` 只把片名、清晰度、集数、大小、网盘类型发给 OpenAI 兼容接口，**不发送分享链接/提取码/文件内容**；返回 `keep` 后按 AI 的保留列表过滤。AI 请求失败、返回格式不对才退回本地结果；如果 AI 明确返回空 `keep`，按空结果处理，不用旧规则翻回。
+
+配置 `ai_clean_enabled=false` 或没填 `ai_api_key` 时，`ai.configured()` 为假，完全不走网络请求。设置页的 Key 只写不进读：`/api/state` 返回 `ai_api_key_set`，不返回明文；留空保存不会覆盖已存 Key。
+
+**本地清理（`maintenance.py`）安全边界**：
+
+- `partials`：只删后缀命中 `.part/.qkpart/.tmp/.!qb/.aria2/.downloading/.crdownload` 且 mtime ≥ `partial_min_age_hours`（默认 24h）的文件；后台每天最多跑一次，正在写的分片不会碰。
+- `duplicates`：同一顶层剧名（去掉 ` (2)` 这类副本后缀）+ 同一季/集，保留体积最大的一份；只有小于最大份 80% 才删，体积接近的视为不同版本保留。**只在设置页手动预览并确认后执行**，不自动删完整视频。
+- 删除前逐条复验：路径必须在下载根内、不是软链接、大小和 mtime 与扫描时一致；删后复查文件确已消失，失败逐条记入 `errors`。
+- 单次扫描最多回传 200 条预览，避免大库把页面拖死。
+
+对应接口：`POST /api/cleanup/scan`、`POST /api/cleanup/clean`（必须 `confirm=true`）、`POST /api/ai/test`（用已保存配置发一条“只回复可用”的测试请求）。
+
+---
+
 ## 5. 网盘适配层契约
 
 ### 5.1 授权与凭据传递
@@ -282,10 +313,13 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 | GET | `/api/state` | — | 配置、授权状态、追剧、资源、分享、任务、活动 |
 | GET | `/api/jobs` | — | `{jobs:[...]}` |
 | GET | `/api/fs?path=` | — | 目录列表；缺省为下载根；只列子目录，最多 300 |
-| POST | `/api/search` | `{title}` | `{title, douban:[{id,title,cover,rating,region,genre}], results:[{id,raw_title,quality,pan,share_url,passcode,coverage_label,size_bytes}], douban_error, resource_error}` |
+| POST | `/api/search` | `{title}` | `{title, douban:[{id,title,cover,rating,region,genre}], results:[{id,raw_title,quality,pan,share_url,passcode,coverage_label,size_bytes}], douban_error, resource_error, clean_meta}` |
 | POST | `/api/jobs` | `{id,title,action,drive?,cleanup?,download_root?}` | `{ok, job}`；`id` 来自搜索缓存；省略项走设置默认值 |
 | POST | `/api/jobs/<id>/cleanup` | `{}` | 重试清理 |
-| POST | `/api/settings` | 配置子集 | 保存并返回实际下载根 |
+| POST | `/api/cleanup/scan` | `{}` | 扫描下载根，返回残留分片/重复集预览 |
+| POST | `/api/cleanup/clean` | `{mode:"partials"\|"duplicates",confirm:true}` | 逐条复验后删除，返回 removed/skipped/errors |
+| POST | `/api/ai/test` | `{}` | 用已保存 AI 配置发测试请求；未启用/未配置报错 |
+| POST | `/api/settings` | 配置子集 | 保存并返回实际下载根；`ai_api_key` 留空不覆盖旧值 |
 | POST | `/api/fs/mkdir` | `{parent,name}` | 新建目录 |
 | POST | `/api/subscriptions` | `{title,douban_id?,cover?,meta?}` 或 `{action:"remove",id}` | 增删追剧；同名片名按 title 覆盖更新海报信息 |
 | POST | `/api/auth/cookie` | `{pan,cookie}` | 保存 Cookie |
@@ -375,12 +409,13 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 11 项：
+当前 19 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
 | `test_core.py`（5） | 三网盘解析与清晰度、集数标签（更新至/全 N 集/全集/全 N 季、年份区间不误判）、追剧落库与转存去重标记、非法配置归一化、多服务补全 |
 | `test_web_jobs.py`（6） | 页面/鉴权/搜索（含豆瓣字段）/目录/设置、转存不建分享、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝 |
+| `test_cleanup_ai.py`（7） | 分片 24h 新鲜度、同剧同集保大弃小、接近体积不删、AI 过滤/失败降级/未配置不请求、本地去重保留最大 |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 
@@ -468,7 +503,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 11 项测试，记录基线。
+3. 跑本地 19 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

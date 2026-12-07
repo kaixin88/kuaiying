@@ -14,9 +14,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import auth
+import ai
 import baidu_auth
 import core
 import jobs
+import maintenance
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC = BASE_DIR / "static"
@@ -50,13 +52,21 @@ def authorized_drives() -> list[str]:
     return drives
 
 
+def public_config(cfg: dict) -> dict:
+    value = dict(cfg)
+    key = str(value.get("ai_api_key") or "")
+    value["ai_api_key"] = ""
+    value["ai_api_key_set"] = bool(key)
+    return value
+
+
 def state_payload() -> dict:
     cfg = core.load_config()
     try:
         download_root = str(core.download_root_path(cfg))
     except OSError:
         download_root = cfg.get("download_root") or "downloads"
-    return {"config": cfg, "resolved_download_root": download_root,
+    return {"config": public_config(cfg), "resolved_download_root": download_root,
             "auth": {drive: {"ok": auth.configured(drive)} for drive in core.DRIVES},
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "jobs": core.list_transfer_jobs(),
@@ -188,13 +198,14 @@ class Handler(BaseHTTPRequestHandler):
                 search_cfg = dict(cfg)
                 search_cfg["source_drives"] = drives
                 douban, douban_error, resource_error = [], "", ""
+                clean_meta = {}
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     douban_future = pool.submit(core.douban_search, title)
                     if not drives:
                         resource_future = None
                         resource_error = "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"
                     elif cfg.get("search_services"):
-                        resource_future = pool.submit(core.aggregate_search, title, search_cfg)
+                        resource_future = pool.submit(core.aggregate_search, title, search_cfg, True)
                     else:
                         resource_future = None
                         resource_error = "还没有配置聚合搜索服务，请到「设置」添加"
@@ -205,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
                     items = []
                     if resource_future is not None:
                         try:
-                            items = resource_future.result()
+                            items, clean_meta = resource_future.result()
                         except Exception as exc:
                             resource_error = str(exc)
                 items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
@@ -232,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
                 core.log_activity(f"网页搜索：{title}，豆瓣 {len(douban)} 条，可用资源 {len(result)} 条")
                 self.json({"title": title, "douban": douban[:20], "results": result,
                            "douban_error": douban_error, "resource_error": resource_error,
-                           "drives": drives})
+                           "drives": drives, "clean_meta": clean_meta})
             elif route == "/api/jobs":
                 search_id = str(data.get("id") or "")
                 with SEARCH_LOCK:
@@ -250,10 +261,34 @@ class Handler(BaseHTTPRequestHandler):
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
                 job_id = int(route.split("/")[3])
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})
+            elif route == "/api/cleanup/scan":
+                cfg = core.load_config()
+                root = core.download_root_path(cfg)
+                result = maintenance.scan(root, int(cfg.get("partial_min_age_hours") or 24))
+                self.json({"ok": True, "scan": result})
+            elif route == "/api/cleanup/clean":
+                cfg = core.load_config()
+                mode = str(data.get("mode") or "")
+                if not data.get("confirm"):
+                    raise ValueError("请先预览并确认后再清理")
+                result = maintenance.clean(core.download_root_path(cfg), mode, True,
+                                           int(cfg.get("partial_min_age_hours") or 24))
+                core.log_activity(f"本地清理：{mode}，删除 {result['removed']} 个文件，"
+                                  f"释放 {result['removed_bytes'] / 1048576:.1f} MB")
+                self.json({"ok": True, "result": result})
+            elif route == "/api/ai/test":
+                cfg = core.load_config()
+                if not ai.configured(cfg):
+                    raise ValueError("请先启用 AI 清洗并填写接口地址、模型和 Key")
+                reply = ai.chat(cfg, [{"role": "user", "content": "只回复两个字：可用"}],
+                                timeout=min(30, int(cfg.get("ai_timeout") or 30)))
+                self.json({"ok": True, "reply": reply[:200]})
             elif route == "/api/settings":
                 cfg = core.load_config()
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
-                           "download_root", "cleanup_after_download", "interval_minutes", "verify_sample"}
+                           "download_root", "cleanup_after_download", "interval_minutes", "verify_sample",
+                           "auto_clean_partials", "partial_min_age_hours", "ai_base_url", "ai_model",
+                           "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
                 for key in allowed:
                     if key not in data:
                         continue
@@ -262,12 +297,15 @@ class Handler(BaseHTTPRequestHandler):
                         value = value if isinstance(value, list) else []
                     elif key == "search_services":
                         value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
-                    elif key == "cleanup_after_download":
+                    elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
                         value = bool(value)
-                    elif key in ("interval_minutes", "verify_sample"):
+                    elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",
+                                 "ai_min_candidates", "ai_timeout"):
                         value = max(5 if key == "interval_minutes" else 1, int(value))
                     else:
                         value = str(value).strip()
+                    if key == "ai_api_key" and not value:
+                        continue
                     cfg[key] = value
                 if not cfg["source_drives"]:
                     raise ValueError("至少选择一个来源网盘")
@@ -275,6 +313,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("接收转存的网盘不正确")
                 if not cfg["qualities"]:
                     raise ValueError("至少选择一个清晰度")
+                base = str(cfg.get("ai_base_url") or "").strip().rstrip("/")
+                if base and not base.startswith(("http://", "https://")):
+                    raise ValueError("AI 接口地址必须以 http:// 或 https:// 开头")
+                cfg["ai_base_url"] = base
+                cfg["ai_model"] = str(cfg.get("ai_model") or "").strip()
+                if cfg.get("ai_clean_enabled"):
+                    if not (cfg.get("ai_base_url") and cfg.get("ai_model") and cfg.get("ai_api_key")):
+                        raise ValueError("启用 AI 清洗需要填写接口地址、模型和 API Key")
                 save_root = str(cfg.get("save_root") or "").strip()
                 if not save_root.startswith("/") or ".." in save_root.split("/"):
                     raise ValueError("网盘保存目录必须是以 / 开头的绝对路径")

@@ -4,7 +4,7 @@ const STATUS={queued:'排队中',transferring:'转存中',downloading:'下载中
 let KEY=new URLSearchParams(location.search).get('key')||localStorage.getItem('kuaiying_key')||'';
 if(new URLSearchParams(location.search).get('key')){localStorage.setItem('kuaiying_key',KEY);history.replaceState({},'',location.pathname+location.hash)}
 let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
-let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',panFilter='all',taskFilter='all',activeTab='search',
+let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',
     authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null;
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(message,error=false){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').className='toast'+(error?' error':'');toastTimer=setTimeout(()=>$('toast').classList.add('hidden'),error?6500:3500)}
@@ -36,6 +36,11 @@ function renderSettings(){
   $('settingTarget').value=c.target_drive||'quark';$('settingSaveRoot').value=c.save_root||'/快影自动追剧';
   $('settingDownloadRoot').value=c.download_root||'downloads';$('resolvedDownloadRoot').textContent='实际保存到：'+(appState.resolved_download_root||'');
   $('settingCleanup').checked=!!c.cleanup_after_download;$('settingInterval').value=c.interval_minutes||60;$('settingVerify').value=c.verify_sample||40;
+  $('settingAutoClean').checked=c.auto_clean_partials!==false;$('settingPartialAge').value=c.partial_min_age_hours||24;
+  $('settingAiEnabled').checked=!!c.ai_clean_enabled;$('settingAiBase').value=c.ai_base_url||'';$('settingAiModel').value=c.ai_model||'';
+  $('settingAiKey').value='';$('settingAiKey').placeholder=c.ai_api_key_set?'已保存，留空不修改':'未保存';
+  $('aiKeyState').textContent=c.ai_api_key_set?'API Key 已保存在本机；留空保存不会覆盖。':'还没有保存 API Key。';
+  $('aiTestMsg').textContent='';
 }
 function renderAuth(){
   $('authList').innerHTML=Object.keys(PAN).map(pan=>{
@@ -50,11 +55,11 @@ $('loginForm').onsubmit=async e=>{e.preventDefault();KEY=$('loginKey').value.tri
 
 $('searchForm').onsubmit=async e=>{
   e.preventDefault();const title=$('q').value.trim();if(!title)return;
-  searchTitle=title;doubanResults=[];searchResults=[];
+  searchTitle=title;doubanResults=[];searchResults=[];searchCleanMeta={};
   $('welcome').classList.add('hidden');$('resultArea').classList.add('hidden');$('searchLoading').classList.remove('hidden');$('loadingText').textContent='正在搜索「'+title+'」';$('searchBtn').disabled=true;
   try{
     const data=await api('/api/search',{method:'POST',body:{title}});
-    doubanResults=data.douban||[];searchResults=data.results||[];searchDrives=data.drives||[];panFilter='all';
+    doubanResults=data.douban||[];searchResults=data.results||[];searchDrives=data.drives||[];panFilter='all';searchCleanMeta=data.clean_meta||{};
     renderDouban(data.douban_error||'');buildFilters();renderResults(data.resource_error||'');
     $('resultArea').classList.remove('hidden');
   }catch(err){toast(err.message,true);$('welcome').classList.remove('hidden')}
@@ -86,7 +91,12 @@ function renderResults(note=''){
   const quality=$('filterQuality')?.value||'all';
   const items=searchResults.filter(x=>(panFilter==='all'||x.pan===panFilter)&&(quality==='all'||x.quality===quality));
   const scope=searchDrives.length?`已搜 ${searchDrives.map(p=>PAN[p]?.name||p).join('、')} · `:'';
-  $('resultCount').textContent=note||(searchResults.length?`${scope}校验后可用的共 ${searchResults.length} 条`:'没有可展示的资源');
+  const clean=searchCleanMeta||{},bits=[];
+  if(clean.dedupe_removed)bits.push(`本地去重 ${clean.dedupe_removed} 条`);
+  if(clean.ai?.used)bits.push(`AI 清洗剔除 ${clean.ai.dropped} 条`);
+  else if(clean.ai?.error)bits.push('AI 清洗失败，已用本地规则');
+  const cleanText=bits.length?` · ${bits.join(' · ')}`:'';
+  $('resultCount').textContent=(note||(searchResults.length?`${scope}校验后可用的共 ${searchResults.length} 条`:'没有可展示的资源'))+cleanText;
   $('results').innerHTML=items.map(x=>{
     const tags=[`<span class="tag">${PAN[x.pan]?.name||esc(x.pan)}</span>`,`<span class="tag quality">${esc(x.quality||'清晰度未知')}</span>`];
     if(x.coverage_label)tags.push(`<span class="tag episode">${esc(x.coverage_label)}</span>`);
@@ -133,10 +143,41 @@ function renderSubs(){
 }
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value};
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
   try{await api('/api/settings',{method:'POST',body});$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));
+function renderCleanup(scan){
+  if(!scan){$('cleanupResult').textContent='还没有扫描。';return}
+  const bits=[`<b>${scan.partial_count}</b> 个残留分片（${bytes(scan.partial_bytes)}）`,`<b>${scan.duplicate_groups}</b> 组重复集（可释放 ${bytes(scan.reclaim_bytes)}）`];
+  let html=`${bits.join(' · ')}<br><span>${esc(scan.root)}</span>`;
+  if(scan.duplicates?.length){
+    html+='<div style="margin-top:8px">'+scan.duplicates.slice(0,5).map(g=>`<div>${esc(g.show)} · 第 ${g.episode} 集：保留 ${esc(g.keep)}，可删 ${g.remove.length} 份更小的</div>`).join('')+'</div>';
+    if(scan.duplicates.length>5)html+=`<div>还有 ${scan.duplicates.length-5} 组未展开</div>`;
+  }
+  if(!scan.partial_count&&!scan.duplicate_groups)html+='<div style="margin-top:8px">目录很干净，没有需要清理的文件。</div>';
+  $('cleanupResult').innerHTML=html;
+}
+async function scanCleanup(){
+  const b=$('scanCleanupBtn');b.disabled=true;b.textContent='扫描中…';
+  try{const data=await api('/api/cleanup/scan',{method:'POST',body:{}});renderCleanup(data.scan);toast('扫描完成')}
+  catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='扫描下载目录'}
+}
+$('scanCleanupBtn').onclick=scanCleanup;
+async function runCleanup(mode){
+  const label=mode==='partials'?'残留分片':'同剧同集的较小重复文件';
+  if(!confirm(`确定删除${label}？删除后不可恢复；正在写入/大小刚变化的文件会自动跳过。`))return;
+  try{const data=await api('/api/cleanup/clean',{method:'POST',body:{mode,confirm:true}});
+    toast(`已删除 ${data.result.removed} 个文件，释放 ${bytes(data.result.removed_bytes)}`);await scanCleanup()}
+  catch(e){toast(e.message,true)}
+}
+$('cleanPartialsBtn').onclick=()=>runCleanup('partials');
+$('dedupeCleanupBtn').onclick=()=>runCleanup('duplicates');
+$('testAiBtn').onclick=async()=>{
+  const b=$('testAiBtn'),msg=$('aiTestMsg');b.disabled=true;msg.textContent='正在测试已保存的配置…';
+  try{const data=await api('/api/ai/test',{method:'POST',body:{}});msg.textContent='连接正常：'+(data.reply||'可用')}
+  catch(e){msg.textContent=e.message}finally{b.disabled=false}
+};
 function openAuth(pan){
   authPan=pan;authMethod='qr';$('authTitle').textContent=PAN[pan].name+'网盘授权';
   const methods=pan==='baidu'?[['qr','扫码'],['password','账号密码'],['cookie','Cookie']]:pan==='quark'?[['qr','扫码'],['cookie','Cookie']]:[['qr','官方扫码']];

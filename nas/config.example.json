@@ -11,5 +11,13 @@
   "verify_links": true,
   "verify_sample": 40,
   "download_root": "downloads",
-  "cleanup_after_download": false
+  "cleanup_after_download": false,
+  "auto_clean_partials": true,
+  "partial_min_age_hours": 24,
+  "ai_base_url": "",
+  "ai_api_key": "",
+  "ai_model": "",
+  "ai_clean_enabled": false,
+  "ai_min_candidates": 3,
+  "ai_timeout": 30
 }
