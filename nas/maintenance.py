@@ -57,8 +57,8 @@ def _episode(name: str) -> tuple[int, int, bool] | None:
 
 
 def _season_hint(relative: str) -> int | None:
-    """从目录/文件名里提取季号，防止 S1 与 S2 的同一集被误判为重复。"""
-    for part in reversed(Path(relative).parts[:-1]):
+    """从文件名/目录里提取季号，防止 S1 与 S2 的同一集被误判为重复。"""
+    for part in reversed(Path(relative).parts):
         match = re.search(r"(?i)(?:^|[\s._\-\[\(])(?:s|season)[\s._-]*(\d{1,2})(?=$|[\s._\-\]\)])", part)
         if match:
             return int(match.group(1))

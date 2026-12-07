@@ -77,6 +77,12 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(scan["duplicate_count"], 1)
         self.assertEqual(scan["duplicates"][0]["season"], 1)
 
+    def test_chinese_season_in_filename_is_not_cross_merged(self):
+        self._blob("Show/第1季 第01集.mkv", 10 * 1024 * 1024)
+        self._blob("Show/第2季 第01集.mkv", 5 * 1024 * 1024)
+        scan = maintenance.scan(self.root, 24)
+        self.assertEqual(scan["duplicate_count"], 0)
+
 
 class AiCleanTests(unittest.TestCase):
     def setUp(self):
