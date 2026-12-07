@@ -84,12 +84,15 @@ def state_payload() -> dict:
             "activity": core.list_activity()}
 
 
-def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8) -> list[dict]:
+def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
+                      strict_kuaisou: bool = False) -> list[dict]:
     """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。"""
     now = time.time()
     items = items[:limit]
 
     def check(candidate: dict) -> bool:
+        if candidate.get("source") == core.SOURCE_KUAISOU and candidate.get("trusted"):
+            return True
         signature = core.signature(candidate["pan_type"], candidate["share_url"])
         with VERIFY_LOCK:
             hit = VERIFY_CACHE.get(signature)
@@ -114,8 +117,7 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8) -> 
         for future in as_completed(futures):
             if future.result():
                 kept.append(futures[future])
-    kept.sort(key=lambda x: (core.QUALITY_RANK.get(x.get("quality") or "", 9),
-                             -core.coverage_end(x), -(x.get("size_bytes") or 0)))
+    kept.sort(key=lambda x: core.candidate_sort_key(x, strict_kuaisou))
     return kept
 
 
@@ -223,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not drives:
                         resource_future = None
                         resource_error = "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"
-                    elif cfg.get("search_services"):
+                    elif cfg.get("search_services") or cfg.get("kuaisou_enabled"):
                         resource_future = pool.submit(core.aggregate_search, title, search_cfg, True)
                     else:
                         resource_future = None
@@ -240,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
                             resource_error = str(exc)
                 items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
                 if cfg.get("verify_links", True):
-                    items = verify_candidates(items)
+                    items = verify_candidates(items, strict_kuaisou=bool(cfg.get("kuaisou_strict_priority")))
                 else:
                     items = items[:100]
                 result = []
@@ -258,7 +260,11 @@ class Handler(BaseHTTPRequestHandler):
                             "passcode": candidate.get("passcode") or "", "provider": candidate.get("provider"),
                             "coverage_label": core.coverage_label(candidate.get("coverage"),
                                                                   candidate.get("raw_title") or ""),
-                            "size_bytes": candidate.get("size_bytes") or 0})
+                            "size_bytes": candidate.get("size_bytes") or 0,
+                            "source": candidate.get("source") or "",
+                            "source_label": candidate.get("source_label") or "",
+                            "file_count": int(candidate.get("file_count") or 0),
+                            "checked_at": candidate.get("checked_at") or ""})
                 core.log_activity(f"网页搜索：{title}，豆瓣 {len(douban)} 条，可用资源 {len(result)} 条")
                 self.json({"title": title, "douban": douban[:20], "results": result,
                            "douban_error": douban_error, "resource_error": resource_error,
@@ -309,7 +315,8 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
                            "download_root", "cleanup_after_download", "interval_minutes", "verify_sample",
                            "auto_clean_partials", "partial_min_age_hours", "ai_base_url", "ai_model",
-                           "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
+                           "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout",
+                           "kuaisou_enabled", "kuaisou_strict_priority"}
                 for key in allowed:
                     if key not in data:
                         continue
@@ -318,7 +325,8 @@ class Handler(BaseHTTPRequestHandler):
                         value = value if isinstance(value, list) else []
                     elif key == "search_services":
                         value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
-                    elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
+                    elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled",
+                                 "kuaisou_enabled", "kuaisou_strict_priority"):
                         value = bool(value)
                     elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",
                                  "ai_min_candidates", "ai_timeout"):

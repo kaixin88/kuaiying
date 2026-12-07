@@ -26,11 +26,41 @@ AUTH_FILE = DATA_DIR / "auth" / "cookies.json"
 DRIVES = ("quark", "guangya", "baidu")
 DRIVE_NAMES = {"quark": "夸克", "guangya": "光鸭", "baidu": "百度"}
 QUALITY_RANK = {"remux": 0, "2160p": 1, "1080p": 2, "720p": 3}
+SOURCE_KUAISOU = "kuaisou"
+
+
+def source_priority(item: dict) -> int:
+    """快搜优选排在其它聚合来源前面；同清晰度内生效。"""
+    return 0 if str(item.get("source") or "") == SOURCE_KUAISOU else 1
+
+
+def candidate_sort_key(item: dict, strict_kuaisou: bool = False) -> tuple:
+    quality = QUALITY_RANK.get(item.get("quality") or "", 9)
+    source = source_priority(item)
+    if strict_kuaisou:
+        return (source, quality, -coverage_end(item), -(item.get("size_bytes") or 0))
+    return (quality, source, -coverage_end(item), -(item.get("size_bytes") or 0))
+
+
+def pansou_source(raw: str) -> tuple[str, str]:
+    """把 Pansou 的 plugin:xxx 标记变成可存储、可展示的来源。"""
+    value = str(raw or "").strip()
+    if not value:
+        return "pansou", "Pansou"
+    channel = value.split(":")[-1] if value.startswith("plugin:") else value
+    return f"pansou:{channel}", f"Pansou · {channel}"
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
     "target_drive": "quark",
     "qualities": ["2160p", "1080p"],
     "search_services": [],
+    "kuaisou_enabled": True,
+    "kuaisou_base_url": "https://kuaisou.us.ci",
+    "kuaisou_timeout": 20,
+    "kuaisou_cache_seconds": 600,
+    "kuaisou_first": True,
+    "kuaisou_strict_priority": False,
+    "kuaisou_max_items": 3,
     "save_root": "/快影自动追剧",
     "interval_minutes": 60,
     "request_timeout": 25,
@@ -95,6 +125,13 @@ def load_config() -> dict:
     cfg["partial_min_age_hours"] = max(1, int(cfg.get("partial_min_age_hours") or 24))
     cfg["ai_min_candidates"] = max(1, int(cfg.get("ai_min_candidates") or 3))
     cfg["ai_timeout"] = max(10, int(cfg.get("ai_timeout") or 30))
+    cfg["kuaisou_enabled"] = bool(cfg.get("kuaisou_enabled", True))
+    cfg["kuaisou_first"] = bool(cfg.get("kuaisou_first", True))
+    cfg["kuaisou_strict_priority"] = bool(cfg.get("kuaisou_strict_priority", False))
+    cfg["kuaisou_base_url"] = str(cfg.get("kuaisou_base_url") or "https://kuaisou.us.ci").rstrip("/")
+    cfg["kuaisou_timeout"] = max(8, int(cfg.get("kuaisou_timeout") or 20))
+    cfg["kuaisou_cache_seconds"] = max(30, int(cfg.get("kuaisou_cache_seconds") or 600))
+    cfg["kuaisou_max_items"] = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
     return cfg
 
 
@@ -203,6 +240,7 @@ def db_connect() -> sqlite3.Connection:
       signature TEXT NOT NULL, pan_type TEXT NOT NULL, share_url TEXT NOT NULL,
       passcode TEXT NOT NULL DEFAULT '', raw_title TEXT NOT NULL DEFAULT '', quality TEXT,
       coverage_json TEXT NOT NULL DEFAULT '[]', availability TEXT NOT NULL DEFAULT 'active',
+      source TEXT NOT NULL DEFAULT '', source_label TEXT NOT NULL DEFAULT '', file_count INTEGER NOT NULL DEFAULT 0,
       last_checked_at TEXT, transferred_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE(subscription_id,signature),
       FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
@@ -220,7 +258,7 @@ def db_connect() -> sqlite3.Connection:
     CREATE TABLE IF NOT EXISTS transfer_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, raw_title TEXT NOT NULL DEFAULT '',
       quality TEXT, source_pan TEXT NOT NULL, source_url TEXT NOT NULL, source_passcode TEXT NOT NULL DEFAULT '',
-      target_drive TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+      source_label TEXT NOT NULL DEFAULT '', target_drive TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
       own_url TEXT NOT NULL DEFAULT '', own_passcode TEXT NOT NULL DEFAULT '', remote_folder TEXT NOT NULL DEFAULT '',
       download_root TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '',
       cleanup_requested INTEGER NOT NULL DEFAULT 0, cleanup_status TEXT NOT NULL DEFAULT 'not_requested',
@@ -238,6 +276,16 @@ def db_connect() -> sqlite3.Connection:
     resource_columns = {r["name"] for r in db.execute("PRAGMA table_info(resources)")}
     if "transferred_at" not in resource_columns:
         db.execute("ALTER TABLE resources ADD COLUMN transferred_at TEXT")
+    for name, ddl in (
+        ("source", "TEXT NOT NULL DEFAULT ''"),
+        ("source_label", "TEXT NOT NULL DEFAULT ''"),
+        ("file_count", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in resource_columns:
+            db.execute(f"ALTER TABLE resources ADD COLUMN {name} {ddl}")
+    job_columns = {r["name"] for r in db.execute("PRAGMA table_info(transfer_jobs)")}
+    if "source_label" not in job_columns:
+        db.execute("ALTER TABLE transfer_jobs ADD COLUMN source_label TEXT NOT NULL DEFAULT ''")
     db.execute("""UPDATE resources SET transferred_at=(SELECT o.created_at FROM own_shares o
       WHERE o.resource_id=resources.id) WHERE transferred_at IS NULL
       AND EXISTS (SELECT 1 FROM own_shares o WHERE o.resource_id=resources.id)""")
@@ -365,18 +413,19 @@ def create_transfer_job(candidate: dict, title: str, action: str, target_drive: 
                         cleanup: bool, download_root: str = "") -> int:
     db = db_connect()
     cur = db.execute("""INSERT INTO transfer_jobs(title,raw_title,quality,source_pan,source_url,source_passcode,
-      target_drive,action,cleanup_requested,cleanup_status,download_root,message)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+      source_label,target_drive,action,cleanup_requested,cleanup_status,download_root,message)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
       (title, candidate.get("raw_title") or "", candidate.get("quality") or "", candidate["pan_type"],
-       candidate["share_url"], candidate.get("passcode") or "", target_drive, action, int(cleanup),
-       "pending" if cleanup else "not_requested", download_root, "等待开始"))
+       candidate["share_url"], candidate.get("passcode") or "", candidate.get("source_label") or "",
+       target_drive, action, int(cleanup), "pending" if cleanup else "not_requested", download_root, "等待开始"))
     db.commit()
     return int(cur.lastrowid)
 
 
 def update_transfer_job(job_id: int, **fields) -> None:
     allowed = {"status", "own_url", "own_passcode", "remote_folder", "local_path", "cleanup_status",
-               "progress", "downloaded_bytes", "total_bytes", "message", "error", "download_root"}
+               "progress", "downloaded_bytes", "total_bytes", "message", "error", "download_root",
+               "source_label"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if not values:
         return
@@ -566,11 +615,16 @@ def candidates_from_response(data: dict, title: str) -> list[dict]:
         if wanted and wanted not in normalized:
             continue
         size = item.get("size") or item.get("size_bytes") or 0
+        source, source_label = pansou_source(item.get("source") or "")
         out.append({
             "signature": signature(pan, str(link)), "pan_type": pan, "share_url": str(link),
             "passcode": str(item.get("password") or item.get("passcode") or ""),
             "raw_title": note, "quality": quality_of(note), "coverage": coverage_of(note),
             "size_bytes": int(size) if str(size).isdigit() else 0,
+            "source": source, "source_label": source_label, "source_priority": 1,
+            "file_count": int(item.get("file_count") or 0),
+            "checked_at": str(item.get("datetime") or ""),
+            "trusted": False,
         })
     return out
 
@@ -710,7 +764,8 @@ def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]
             best[key] = row
             continue
         def score(item):
-            return (int(item.get("size_bytes") or 0) > 0,
+            return (-source_priority(item),
+                    int(item.get("size_bytes") or 0) > 0,
                     int(item.get("size_bytes") or 0),
                     1 if item.get("pan_type") == preferred_drive else 0,
                     -QUALITY_RANK.get(item.get("quality"), 99))
@@ -719,13 +774,26 @@ def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]
     return list(best.values())
 
 
-def aggregate_search(title: str, cfg: dict, with_meta: bool = False):
-    """按顺序查询；有结果仍继续补全缺少的清晰度，服务失败自动切换。
+def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: str = ""):
+    """快搜优选先查，再查 Pansou 聚合；失败或空结果自动降级。
 
     确定性去重永远先跑；可选 AI 清洗只在配置了接口后做软过滤。
     """
     found: dict[str, dict] = {}
     errors = []
+    kuaisou_count = 0
+    kuaisou_error = ""
+    if cfg.get("kuaisou_enabled", True):
+        try:
+            import kuaisou
+            for row in kuaisou.search(title, douban_id, cfg):
+                if row["pan_type"] in cfg["source_drives"] and row.get("quality") in cfg["qualities"]:
+                    found.setdefault(row["signature"], row)
+                    kuaisou_count += 1
+        except Exception as exc:
+            kuaisou_error = str(exc)
+            errors.append(f"快搜优选: {exc}")
+            log(f"快搜优选不可用，回退 Pansou：{exc}")
     services = cfg.get("search_services") or []
     for service in services:
         try:
@@ -734,12 +802,13 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False):
                 if row["pan_type"] in cfg["source_drives"]:
                     found.setdefault(row["signature"], row)
             available = {r.get("quality") for r in found.values() if r["pan_type"] in cfg["source_drives"]}
-            if found and set(cfg["qualities"]).issubset(available):
+            # 快搜开启时始终补查 Pansou，避免快搜只有一两条就提前截断。
+            if not cfg.get("kuaisou_enabled", True) and found and set(cfg["qualities"]).issubset(available):
                 break
         except Exception as exc:  # 单服务失败不阻断后续服务
             errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
             continue
-    if not services:
+    if not services and not cfg.get("kuaisou_enabled", True):
         raise RuntimeError("请先在设置中添加至少一个聚合搜索服务")
     if not found and errors:
         log("部分聚合服务不可用：" + "；".join(errors))
@@ -749,10 +818,12 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False):
     before = len(merged)
     merged = dedupe_candidates(merged, str(cfg.get("target_drive") or ""))
     meta = {"dedupe_before": before, "dedupe_removed": before - len(merged),
+            "kuaisou": {"used": kuaisou_count, "error": kuaisou_error},
             "ai": {"used": False, "before": len(merged), "after": len(merged),
                    "dropped": 0, "error": ""}}
     merged, ai_meta = ai.clean_candidates(title, merged, cfg)
     meta["ai"] = ai_meta
+    merged.sort(key=lambda x: candidate_sort_key(x, bool(cfg.get("kuaisou_strict_priority"))))
     return (merged, meta) if with_meta else merged
 
 
@@ -805,15 +876,20 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
     for item in candidates:
         if item["pan_type"] not in DRIVES:
             continue
-        active = verify_link(item["pan_type"], item["share_url"], item.get("passcode") or "") if verify else True
+        active = True
+        if not (item.get("source") == SOURCE_KUAISOU and item.get("trusted")):
+            active = verify_link(item["pan_type"], item["share_url"], item.get("passcode") or "") if verify else True
         db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,raw_title,
-          quality,coverage_json,availability,last_checked_at) VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+          quality,coverage_json,availability,source,source_label,file_count,last_checked_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
           ON CONFLICT(subscription_id,signature) DO UPDATE SET share_url=excluded.share_url,passcode=excluded.passcode,
           raw_title=excluded.raw_title,quality=excluded.quality,coverage_json=excluded.coverage_json,
-          availability=excluded.availability,last_checked_at=CURRENT_TIMESTAMP""",
+          availability=excluded.availability,source=excluded.source,source_label=excluded.source_label,
+          file_count=excluded.file_count,last_checked_at=CURRENT_TIMESTAMP""",
           (sub_id, item["signature"], item["pan_type"], item["share_url"], item.get("passcode") or "",
            item.get("raw_title") or "", item.get("quality"), json.dumps(item.get("coverage") or []),
-           "active" if active else "dead"))
+           "active" if active else "dead", item.get("source") or "", item.get("source_label") or "",
+           int(item.get("file_count") or 0)))
         db.commit()
         if active:
             kept.append(item)
@@ -843,7 +919,8 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         sub_cfg["qualities"] = json.loads(raw)
     target = row["target_drive"] if isinstance(row, sqlite3.Row) else row.get("target_drive")
     sub_cfg["target_drive"] = target or cfg["target_drive"]
-    candidates = aggregate_search(title, sub_cfg)
+    candidates = aggregate_search(title, sub_cfg,
+                                  douban_id=str((row["douban_id"] if isinstance(row, sqlite3.Row) else row.get("douban_id")) or ""))
     active = store_resources(db, int(row["id"]), candidates, bool(cfg.get("verify_links", True)))
     saved, failed = 0, 0
     owned = _owned_episodes(db, int(row["id"]))
@@ -852,8 +929,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         pool.extend([r for r in active if r.get("quality") == quality])
     skipped = len(pool) - len([r for r in pool if not _already_covered(r, owned)])
     pool = [r for r in pool if not _already_covered(r, owned)]
-    pool.sort(key=lambda r: (QUALITY_RANK.get(r.get("quality") or "", 9), -coverage_end(r),
-                             -(r.get("size_bytes") or 0)))
+    pool.sort(key=lambda r: candidate_sort_key(r, bool(cfg.get("kuaisou_strict_priority"))))
     for item in pool:
         quality = item.get("quality") or ""
         resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
@@ -878,6 +954,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
             except Exception as exc:
                 log(f"入库扫描失败：{exc}")
             update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
+                                source_label=item.get("source_label") or "",
                                 message=f"网盘端已入库 {cloud_count} 集" if cloud_count else "网盘端已入库")
             break
         except Exception as exc:

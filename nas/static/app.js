@@ -34,7 +34,7 @@ document.querySelectorAll('[data-settings-tab]').forEach(b=>b.onclick=()=>switch
 function authorized(pan){return !!appState.auth?.[pan]?.ok}
 function renderSetup(){
   const hint=$('setupHint'),cfg=appState.config||{};
-  if(!cfg.search_services?.length){hint.innerHTML='NAS 本机搜索服务未就绪，暂时只能搜豆瓣影片。';hint.classList.remove('hidden');return}
+  if(!cfg.search_services?.length&&!cfg.kuaisou_enabled){hint.innerHTML='NAS 本机搜索服务未就绪，暂时只能搜豆瓣影片。';hint.classList.remove('hidden');return}
   const authed=Object.keys(PAN).filter(authorized);
   if(!authed.length){hint.innerHTML='豆瓣影片可以搜，但还没有授权任何网盘，资源搜索不会返回结果。<button class="soft" id="hintAuth">去授权</button>';hint.classList.remove('hidden');$('hintAuth').onclick=()=>{switchTab('settings');switchSettingsTab('auth')};return}
   if(cfg.target_drive&&!authorized(cfg.target_drive)){hint.innerHTML=`资源搜索会用已授权的${authed.map(p=>PAN[p].name).join('、')}，但接收转存的${PAN[cfg.target_drive]?.name||'网盘'}还没授权。<button class="soft" id="hintAuth">去授权</button>`;hint.classList.remove('hidden');$('hintAuth').onclick=()=>{switchTab('settings');switchSettingsTab('auth');openAuth(cfg.target_drive)};return}
@@ -47,6 +47,7 @@ function renderSettings(){
   $('settingDownloadRoot').value=c.download_root||'downloads';$('resolvedDownloadRoot').textContent='实际保存到：'+(appState.resolved_download_root||'');
   $('settingCleanup').checked=!!c.cleanup_after_download;$('settingInterval').value=c.interval_minutes||60;$('settingVerify').value=c.verify_sample||40;
   $('settingAutoClean').checked=c.auto_clean_partials!==false;$('settingPartialAge').value=c.partial_min_age_hours||24;
+  $('settingKuaiSou').checked=c.kuaisou_enabled!==false;$('settingKuaiSouStrict').checked=!!c.kuaisou_strict_priority;
   $('settingAiEnabled').checked=!!c.ai_clean_enabled;$('settingAiBase').value=c.ai_base_url||'';$('settingAiModel').value=c.ai_model||'';
   $('settingAiKey').value='';$('settingAiKey').placeholder=c.ai_api_key_set?'已保存，留空不修改':'未保存';
   $('aiKeyState').textContent=c.ai_api_key_set?(c.ai_ready?`已启用，模型 ${c.ai_model||''}；Key 保存在本机，留空保存不会覆盖。`:'Key 已保存但 AI 清洗未启用；留空保存不会覆盖。'):'还没有保存 API Key。';
@@ -128,6 +129,8 @@ function renderResults(note=''){
   $('resultCount').textContent=(note||(searchResults.length?`${scope}校验后可用的共 ${searchResults.length} 条`:'没有可展示的资源'))+cleanText;
   $('results').innerHTML=items.map(x=>{
     const tags=[`<span class="tag">${PAN[x.pan]?.name||esc(x.pan)}</span>`,`<span class="tag quality">${esc(x.quality||'清晰度未知')}</span>`];
+    if(x.source_label)tags.push(`<span class="tag source ${x.source==='kuaisou'?'kuaisou':''}">${esc(x.source_label)}</span>`);
+    if(x.file_count)tags.push(`<span class="tag">${x.file_count} 个文件</span>`);
     if(x.coverage_label)tags.push(`<span class="tag episode">${esc(x.coverage_label)}</span>`);
     if(x.passcode)tags.push('<span class="tag">有提取码</span>');
     if(x.size_bytes)tags.push(`<span class="tag">${bytes(x.size_bytes)}</span>`);
@@ -154,7 +157,7 @@ function renderJobs(){
   $('jobs').innerHTML=items.length?items.map(j=>{
     const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=j.status==='completed'?100:Math.max(0,Math.min(100,j.progress||0));
     const flow=j.action==='download'?`${PAN[j.source_pan]?.name||esc(j.source_pan)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
-    const meta=[j.quality,j.status==='completed'?null:j.episode_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
+    const meta=[j.quality,j.status==='completed'?null:j.episode_label,j.source_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
     return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
   $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async()=>{try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(e){toast(e.message,true)}});
 }
@@ -238,7 +241,7 @@ $('cleanSubBtn').onclick=async()=>{
 };
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value,kuaisou_enabled:$('settingKuaiSou').checked,kuaisou_strict_priority:$('settingKuaiSouStrict').checked};
   try{await api('/api/settings',{method:'POST',body});$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));

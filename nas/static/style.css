@@ -30,6 +30,8 @@
 .open-hint{font-size:11px;color:#98a1b1;white-space:nowrap}
 .tag.episode{background:#fff4e5;color:#b54708;font-weight:600}
 .tag.episode.full{background:#ecf8f1;color:#087a4b}
+.tag.source{background:#f3f1ff;color:#5149d9}
+.tag.source.kuaisou{background:#e8f7ed;color:#087a4b;font-weight:700}
 .sub-list{display:grid;gap:10px}
 .sub-row{display:flex;align-items:center;gap:13px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:13px 16px}
 .sub-cover{flex:0 0 46px;width:46px;height:62px;border-radius:8px;object-fit:cover;background:#eef0f6;display:block}
