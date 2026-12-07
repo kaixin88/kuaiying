@@ -25,7 +25,7 @@ document.querySelectorAll('.nav-item').forEach(b=>b.onclick=()=>switchTab(b.data
 function authorized(pan){return !!appState.auth?.[pan]?.ok}
 function renderSetup(){
   const hint=$('setupHint'),cfg=appState.config||{};
-  if(!cfg.search_services?.length){hint.innerHTML='还没有搜索服务，先添加一个才能找片源。<button class="soft" id="hintSettings">去设置</button>';hint.classList.remove('hidden');$('hintSettings').onclick=()=>switchTab('settings');return}
+  if(!cfg.search_services?.length){hint.innerHTML='NAS 本机搜索服务未就绪，暂时只能搜豆瓣影片。';hint.classList.remove('hidden');return}
   const authed=Object.keys(PAN).filter(authorized);
   if(!authed.length){hint.innerHTML='豆瓣影片可以搜，但还没有授权任何网盘，资源搜索不会返回结果。<button class="soft" id="hintAuth">去授权</button>';hint.classList.remove('hidden');$('hintAuth').onclick=()=>switchTab('settings');return}
   if(cfg.target_drive&&!authorized(cfg.target_drive)){hint.innerHTML=`资源搜索会用已授权的${authed.map(p=>PAN[p].name).join('、')}，但接收转存的${PAN[cfg.target_drive]?.name||'网盘'}还没授权。<button class="soft" id="hintAuth">去授权</button>`;hint.classList.remove('hidden');$('hintAuth').onclick=()=>openAuth(cfg.target_drive);return}
@@ -33,7 +33,6 @@ function renderSetup(){
 }
 function renderSettings(){
   const c=appState.config||{};
-  $('settingSearchServices').value=(c.search_services||[]).join('\n');
   document.querySelectorAll('[name=quality]').forEach(x=>x.checked=(c.qualities||[]).includes(x.value));
   $('settingTarget').value=c.target_drive||'quark';$('settingSaveRoot').value=c.save_root||'/快影自动追剧';
   $('settingDownloadRoot').value=c.download_root||'downloads';$('resolvedDownloadRoot').textContent='实际保存到：'+(appState.resolved_download_root||'');
@@ -140,7 +139,7 @@ function renderShares(){
 }
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={search_services:$('settingSearchServices').value,qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value};
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value};
   try{await api('/api/settings',{method:'POST',body});$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));
@@ -171,4 +170,5 @@ setInterval(()=>{if(KEY&&(activeTab==='tasks'||(appState.jobs||[]).some(x=>['que
 setInterval(()=>{if(KEY&&!document.querySelector('dialog[open]'))loadState().catch(()=>{})},20000);
 activeTab=location.hash.slice(1);if(!['search','tasks','settings'].includes(activeTab))activeTab='tasks';switchTab(activeTab);
 if(KEY)loadState().catch(e=>{$('loginError').textContent=e.message});else $('login').classList.remove('hidden');
+
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207e">
+<link rel="stylesheet" href="/static/style.css?v=20261207f">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -80,9 +80,7 @@
   <div class="page-title"><div><h1>设置</h1><p>搜索、转存、下载和网盘授权都在这。</p></div></div>
   <form id="settingsForm">
     <div class="settings-grid">
-      <section class="settings-card wide"><div class="card-title"><span>⌕</span><div><h2>搜索与清晰度</h2><p>可添加多个服务；前面没有合适结果时，会继续尝试后面的。</p></div></div>
-        <label>聚合搜索服务地址 <span class="label-note">每行一个</span></label>
-        <textarea id="settingSearchServices" rows="3" placeholder="https://你的搜索服务地址"></textarea>
+      <section class="settings-card"><div class="card-title"><span>⌕</span><div><h2>清晰度与搜索范围</h2><p>资源搜索由 NAS 本机处理，不用填服务地址。</p></div></div>
         <div class="notice compact">资源搜索自动使用下方已授权的网盘：授权了哪个就搜哪个，未授权的不搜。豆瓣影片不受影响。</div>
         <label>需要的清晰度</label><div class="check-row">
           <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
@@ -124,8 +122,10 @@
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207e"></script>
+<script src="/static/app.js?v=20261207f"></script>
 </body></html>
+
+
 
 
 
