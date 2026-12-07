@@ -32,6 +32,7 @@ class TempCore:
         cfg["download_root"] = str(self.root / "downloads")
         cfg["verify_links"] = False
         core.save_config(cfg)
+        core.save_drive_cookie("quark", "__pus=test-cookie")
 
     def close(self):
         gc.collect()
@@ -89,6 +90,7 @@ class WebTests(unittest.TestCase):
              mock.patch.object(web.jobs, "start_job", return_value={"id": 1, "status": "queued"}):
             _, result = self.request("/api/search", "POST", {"title": "测试剧"})
             self.assertEqual(result["results"][0]["quality"], "1080p")
+            self.assertEqual(result["drives"], ["quark"])
             self.assertIn("douban", result)
             _, created = self.request("/api/jobs", "POST", {"id": result["results"][0]["id"],
                 "title": "测试剧", "action": "download", "drive": "quark", "cleanup": True})
@@ -102,6 +104,17 @@ class WebTests(unittest.TestCase):
             "download_root": str(self.temp.root / "video"), "cleanup_after_download": True})
         self.assertTrue(saved["ok"])
         self.assertTrue((self.temp.root / "video").is_dir())
+
+    def test_search_skips_when_no_drive_authorized(self):
+        self.assertTrue(core.AUTH_FILE.exists())
+        core.AUTH_FILE.unlink()
+        with mock.patch.object(core, "aggregate_search") as aggregate, \
+             mock.patch.object(core, "douban_search", return_value=[]):
+            _, result = self.request("/api/search", "POST", {"title": "测试剧"})
+        aggregate.assert_not_called()
+        self.assertEqual(result["drives"], [])
+        self.assertEqual(result["results"], [])
+        self.assertIn("授权", result["resource_error"])
 
 
 class JobTests(unittest.TestCase):

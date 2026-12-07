@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=20261207c">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -20,8 +20,8 @@
   <nav class="main-nav">
     <button class="nav-item active" data-tab="search">搜剧</button>
     <button class="nav-item" data-tab="tasks">任务 <span id="activeBadge" class="badge hidden">0</span></button>
+    <button class="nav-item" data-tab="settings">设置</button>
   </nav>
-  <button id="openSettings" class="icon-btn" type="button" title="设置" aria-label="设置">⚙</button>
   <div class="local-status"><i></i><span>NAS 本机运行</span></div>
 </header>
 <main>
@@ -76,43 +76,40 @@
   </section>
   <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
 </section>
+<section id="page-settings" class="page">
+  <div class="page-title"><div><h1>设置</h1><p>搜索、转存、下载和网盘授权都在这。</p></div></div>
+  <form id="settingsForm">
+    <div class="settings-grid">
+      <section class="settings-card wide"><div class="card-title"><span>⌕</span><div><h2>搜索与清晰度</h2><p>可添加多个服务；前面没有合适结果时，会继续尝试后面的。</p></div></div>
+        <label>聚合搜索服务地址 <span class="label-note">每行一个</span></label>
+        <textarea id="settingSearchServices" rows="3" placeholder="https://你的搜索服务地址"></textarea>
+        <div class="notice compact">资源搜索自动使用下方已授权的网盘：授权了哪个就搜哪个，未授权的不搜。豆瓣影片不受影响。</div>
+        <label>需要的清晰度</label><div class="check-row">
+          <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
+        </div>
+      </section>
+      <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
+        <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
+        <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
+        <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
+        <small id="resolvedDownloadRoot" class="field-help"></small>
+        <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
+        <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
+      </section>
+      <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与分享有效性抽查。</p></div></div>
+        <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
+        <label>每轮复核分享数量</label><input id="settingVerify" type="number" min="1" value="40">
+        <div class="notice compact">清晰度、来源和保存位置均使用上面的个人设置。</div>
+      </section>
+    </div>
+    <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
+  </form>
+  <div class="section-head"><div><h2>网盘授权</h2><p>凭据仅保存在这台 NAS，不会提交到代码仓库；授权后才能搜到对应网盘的资源。</p></div></div>
+  <div id="authList" class="auth-grid"></div>
+</section>
 </main>
 <footer>快影自动追剧 · 数据与下载均在你的 NAS 本机</footer>
 </div>
-
-<dialog id="settingsDialog" class="modal settings-modal">
- <button type="button" class="modal-close" data-close="settingsDialog">×</button>
- <h2>设置</h2><p class="muted">只配置你自己的搜索、网盘和下载方式。</p>
- <form id="settingsForm">
-  <div class="settings-grid">
-    <section class="settings-card wide"><div class="card-title"><span>⌕</span><div><h2>搜索与清晰度</h2><p>可添加多个服务；前面没有合适结果时，会继续尝试后面的。</p></div></div>
-      <label>聚合搜索服务地址 <span class="label-note">每行一个</span></label>
-      <textarea id="settingSearchServices" rows="3" placeholder="https://你的搜索服务地址"></textarea>
-      <label>参与搜索的来源</label><div id="settingSources" class="check-row">
-        <label><input type="checkbox" name="source" value="quark">夸克</label><label><input type="checkbox" name="source" value="guangya">光鸭</label><label><input type="checkbox" name="source" value="baidu">百度</label>
-      </div><label>需要的清晰度</label><div class="check-row">
-        <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
-      </div>
-    </section>
-    <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
-      <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
-      <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
-      <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
-      <small id="resolvedDownloadRoot" class="field-help"></small>
-      <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
-      <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
-    </section>
-    <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与分享有效性抽查。</p></div></div>
-      <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
-      <label>每轮复核分享数量</label><input id="settingVerify" type="number" min="1" value="40">
-      <div class="notice compact">清晰度、来源和保存位置均使用上面的个人设置。</div>
-    </section>
-  </div>
-  <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
- </form>
- <div class="section-head"><div><h2>网盘授权</h2><p>凭据仅保存在这台 NAS，不会提交到代码仓库。</p></div></div>
- <div id="authList" class="auth-grid"></div>
-</dialog>
 
 <dialog id="authDialog" class="modal auth-modal">
  <button type="button" class="modal-close" data-close="authDialog">×</button><h2 id="authTitle">网盘授权</h2><p class="muted">选择你方便的登录方式。</p>
@@ -127,5 +124,6 @@
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=20261207c"></script>
 </body></html>
+

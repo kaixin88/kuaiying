@@ -38,6 +38,18 @@ def ui_token() -> str:
     return value
 
 
+def authorized_drives() -> list[str]:
+    """资源搜索只查用户已授权的网盘，没授权的不发请求。"""
+    drives = []
+    for drive in core.DRIVES:
+        try:
+            if auth.configured(drive):
+                drives.append(drive)
+        except Exception:
+            continue
+    return drives
+
+
 def state_payload() -> dict:
     cfg = core.load_config()
     try:
@@ -178,11 +190,20 @@ class Handler(BaseHTTPRequestHandler):
                 if not title:
                     raise ValueError("请输入剧名或影片名")
                 cfg = core.load_config()
+                drives = authorized_drives()
+                search_cfg = dict(cfg)
+                search_cfg["source_drives"] = drives
                 douban, douban_error, resource_error = [], "", ""
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     douban_future = pool.submit(core.douban_search, title)
-                    resource_future = (pool.submit(core.aggregate_search, title, cfg)
-                                       if cfg.get("search_services") else None)
+                    if not drives:
+                        resource_future = None
+                        resource_error = "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"
+                    elif cfg.get("search_services"):
+                        resource_future = pool.submit(core.aggregate_search, title, search_cfg)
+                    else:
+                        resource_future = None
+                        resource_error = "还没有配置聚合搜索服务，请到「设置」添加"
                     try:
                         douban = douban_future.result()
                     except Exception as exc:
@@ -193,8 +214,6 @@ class Handler(BaseHTTPRequestHandler):
                             items = resource_future.result()
                         except Exception as exc:
                             resource_error = str(exc)
-                    else:
-                        resource_error = "还没有配置聚合搜索服务，请到「设置」添加"
                 items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
                 if cfg.get("verify_links", True):
                     items = verify_candidates(items)
@@ -218,7 +237,8 @@ class Handler(BaseHTTPRequestHandler):
                             "size_bytes": candidate.get("size_bytes") or 0})
                 core.log_activity(f"网页搜索：{title}，豆瓣 {len(douban)} 条，可用资源 {len(result)} 条")
                 self.json({"title": title, "douban": douban[:20], "results": result,
-                           "douban_error": douban_error, "resource_error": resource_error})
+                           "douban_error": douban_error, "resource_error": resource_error,
+                           "drives": drives})
             elif route == "/api/jobs":
                 search_id = str(data.get("id") or "")
                 with SEARCH_LOCK:

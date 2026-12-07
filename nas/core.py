@@ -652,10 +652,24 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
     return kept
 
 
+def authorized_source_drives() -> list[str]:
+    """后台追剧也只搜索已授权网盘，和网页搜索保持一致。"""
+    import auth
+    drives = []
+    for drive in DRIVES:
+        try:
+            if auth.configured(drive):
+                drives.append(drive)
+        except Exception:
+            continue
+    return drives
+
+
 def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     db = db_connect()
     title = row["title"]
     sub_cfg = dict(cfg)
+    sub_cfg["source_drives"] = authorized_source_drives()
     if row["qualities_json"] if isinstance(row, sqlite3.Row) else row.get("qualities_json"):
         raw = row["qualities_json"] if isinstance(row, sqlite3.Row) else row.get("qualities_json")
         sub_cfg["qualities"] = json.loads(raw)
