@@ -276,6 +276,10 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
     if not title:
         raise ValueError("剧名不能为空")
     db = db_connect()
+    douban_id = douban_id.strip()
+    existing = db.execute("SELECT id,douban_id FROM subscriptions WHERE title=?", (title,)).fetchone()
+    if existing and douban_id and existing["douban_id"] and existing["douban_id"] != douban_id:
+        raise ValueError(f"已追过同名剧《{title}》，请先移除原追剧再添加这部")
     cur = db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive,douban_id,cover,meta,episode_total) "
                      "VALUES (?,?,?,?,?,?,?) "
                      "ON CONFLICT(title) DO UPDATE SET enabled=1,qualities_json=excluded.qualities_json,"
@@ -283,7 +287,7 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
                      "meta=excluded.meta,episode_total=CASE WHEN excluded.episode_total>0 "
                      "THEN excluded.episode_total ELSE subscriptions.episode_total END",
                      (title, json.dumps(qualities, ensure_ascii=False) if qualities else None, target_drive,
-                      douban_id.strip(), cover.strip(), meta.strip(), int(episode_total or 0)))
+                      douban_id, cover.strip(), meta.strip(), int(episode_total or 0)))
     db.commit()
     row = db.execute("SELECT id FROM subscriptions WHERE title=?", (title,)).fetchone()
     record_activity(db, f"已添加追剧：{title}")
@@ -330,8 +334,7 @@ def list_subscriptions() -> list[dict]:
                 coverage = []
             labels.append(coverage_label(coverage, r["raw_title"] or ""))
             end = max(end, coverage_end({"coverage": coverage}))
-        if not owned:
-            owned = end
+        # 这里的已收集数只认实际扫到的文件；片源标题里的“更新至 6 集”不能当已入库。
         if total:
             full = owned >= total
         else:
@@ -487,32 +490,29 @@ def coverage_end(item: dict) -> int:
     return max([int(x.get("end") or 0) for x in item.get("coverage") or []] or [0])
 
 
-def _transferred_coverages(db: sqlite3.Connection, sub_id: int) -> dict[int, int]:
-    """记住已经转存到的最大集数；跨清晰度统一去重，避免同一集存两份。"""
-    result: dict[int, int] = {}
-    rows = db.execute("""SELECT coverage_json FROM resources
-      WHERE subscription_id=? AND transferred_at IS NOT NULL""", (sub_id,)).fetchall()
-    for row in rows:
-        try:
-            coverage = json.loads(row["coverage_json"] or "[]")
-        except json.JSONDecodeError:
-            continue
-        for part in coverage:
-            season = int(part.get("season") or 0)
-            end = int(part.get("end") or 0)
-            result[season] = max(result.get(season, 0), end)
+def _owned_episodes(db: sqlite3.Connection, sub_id: int) -> dict[int, set[int]]:
+    """已实际入库的季/集；只认文件表，不把片源标题的覆盖范围当已收。"""
+    result: dict[int, set[int]] = {}
+    for row in db.execute("""SELECT season,episode FROM subscription_files
+      WHERE subscription_id=? AND episode>0""", (sub_id,)).fetchall():
+        result.setdefault(int(row["season"] or 1), set()).add(int(row["episode"]))
     return result
 
 
-def _already_covered(item: dict, owned: dict[int, int]) -> bool:
-    """候选片源的集数范围是否已完整转存过；连集数都解析不出来时，已转过一次就保守跳过。"""
+def _already_covered(item: dict, owned: dict[int, set[int]]) -> bool:
+    """候选片源提到的每一集是否都已有实际文件；缺任何一集就允许再转存。"""
     coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
     if not coverage:
-        # 没有集数信息时，只要这一清晰度已经成功转过一次，就不再冒险重复转存。
+        # 没有集数信息时，只要已经收过文件，就不再冒险重复转存。
         return bool(owned)
     for part in coverage:
         season = int(part.get("season") or 0)
-        if int(part.get("end") or 0) > owned.get(season, 0):
+        start = int(part.get("start") or 1)
+        end = int(part.get("end") or 0)
+        if end >= 999:
+            return False
+        have = owned.get(season, set())
+        if any(number not in have for number in range(start, end + 1)):
             return False
     return True
 
@@ -846,12 +846,12 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     candidates = aggregate_search(title, sub_cfg)
     active = store_resources(db, int(row["id"]), candidates, bool(cfg.get("verify_links", True)))
     saved, failed = 0, 0
-    covered = _transferred_coverages(db, int(row["id"]))
+    owned = _owned_episodes(db, int(row["id"]))
     pool = []
     for quality in sub_cfg["qualities"]:
         pool.extend([r for r in active if r.get("quality") == quality])
-    skipped = len(pool) - len([r for r in pool if not _already_covered(r, covered)])
-    pool = [r for r in pool if not _already_covered(r, covered)]
+    skipped = len(pool) - len([r for r in pool if not _already_covered(r, owned)])
+    pool = [r for r in pool if not _already_covered(r, owned)]
     pool.sort(key=lambda r: (QUALITY_RANK.get(r.get("quality") or "", 9), -coverage_end(r),
                              -(r.get("size_bytes") or 0)))
     for item in pool:
@@ -865,21 +865,20 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
             db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
             db.commit()
             saved += 1
-            effective = item.get("coverage") or coverage_of(item.get("raw_title") or "")
-            for part in effective:
-                season = int(part.get("season") or 0)
-                end = int(part.get("end") or 0)
-                covered[season] = max(covered.get(season, 0), end)
-            end = coverage_end(item)
-            job_id = create_transfer_job(item, title, "transfer", sub_cfg["target_drive"], False)
-            update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
-                                message=f"网盘端已入库，更新至 {end} 集" if end else "网盘端已入库")
+            auto_job = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
+              AND message LIKE '网盘端已入库%' ORDER BY id DESC LIMIT 1""", (title,)).fetchone()
+            job_id = int(auto_job["id"]) if auto_job else create_transfer_job(
+                item, title, "transfer", sub_cfg["target_drive"], False)
             record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[transfer['drive']]}")
+            cloud_count = 0
             try:
                 import library
-                library.sync(int(row["id"]), cfg, prune=True)
+                scanned = library.sync(int(row["id"]), cfg, prune=True)
+                cloud_count = int(scanned.get("cloud") or 0)
             except Exception as exc:
                 log(f"入库扫描失败：{exc}")
+            update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
+                                message=f"网盘端已入库 {cloud_count} 集" if cloud_count else "网盘端已入库")
             break
         except Exception as exc:
             failed += 1

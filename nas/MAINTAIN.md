@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 35 项自动化测试（含清理、AI 清洗与账号资料）
+├── tests/               # 37 项自动化测试（含清理、AI 清洗与账号资料）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖 + 私有 Node 20
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -219,8 +219,9 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 **追剧入库与详情（`library.py`）**：
 
-- `subscription_files` 存每个实际文件的 `location`（`cloud`/`local`）、网盘、路径、季集、清晰度、大小；`/api/state` 的追剧卡从这张表算已入库集数。
-- 总集数优先取豆瓣详情的 `episodes_count`（存 `subscriptions.episode_total`），取不到才从 `meta` 的「共 N 集」解析；状态按「已入库集数 / 总集数」显示「追剧中 12/30」或「全集 30」。
+- `subscription_files` 存每个实际文件的 `location`（`cloud`/`local`）、网盘、路径、季集、清晰度、大小；`/api/state` 的已入库集数**只数这张表里的实际文件**，不能拿片源标题的「更新至 N 集」兜底。
+- 总集数优先取豆瓣详情的 `episodes_count`（存 `subscriptions.episode_total`），取不到才从 `meta` 的「共 N 集」解析；状态按「实际已入库季集数 / 总集数」显示「追剧中 12/30」或「全集 30」。
+- 自动补集也只看实际文件：候选片源覆盖的季集里缺哪一集就允许转存；已齐全才跳过。任务页「网盘端已入库 N 集」在扫描完成后按实际集数回写，不用候选标题的 N；同一追剧的自动转存复用一条汇总任务，不再每轮新增记录。
 - `/api/subscription?id=` 打开详情时实时扫夸克 `/保存目录/剧名 清晰度` 和本地下载目录，返回按集文件列表；网盘端或本地用不同标签。
 - `/api/subscription/clean` 只清理该追剧自己的网盘目录；删除前只处理同季同集重复视频与非视频垃圾，保留清晰度最高/体积最大的一份，不碰其它目录。
 
@@ -520,7 +521,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 35 项测试，记录基线。
+3. 跑本地 37 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

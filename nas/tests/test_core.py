@@ -95,6 +95,24 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(row["progress_pct"], 3)
         core.remove_subscription(sub_id)
 
+    def test_source_coverage_does_not_count_as_owned_without_files(self):
+        sub_id = core.add_subscription("测试剧", ["2160p"], "quark", episode_total=12)
+        db = core.db_connect()
+        db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,
+          raw_title,quality,coverage_json,availability) VALUES (?,?,?,?,?,?,?,?,?)""",
+          (sub_id, "quark:a", "quark", "https://pan.quark.cn/s/a", "", "测试剧 更至6集",
+           "2160p", json.dumps([{"season": 1, "start": 1, "end": 6}]), "active"))
+        db.commit()
+        row = next(x for x in core.list_subscriptions() if x["id"] == sub_id)
+        self.assertEqual(row["episode_owned"], 0)
+        self.assertEqual(row["status_label"], "等待首集 · 共 12 集")
+        core.remove_subscription(sub_id)
+
+    def test_same_title_with_another_douban_id_is_rejected(self):
+        core.add_subscription("同名剧", ["2160p"], "quark", douban_id="111")
+        with self.assertRaisesRegex(ValueError, "同名剧"):
+            core.add_subscription("同名剧", ["2160p"], "quark", douban_id="222")
+
     def test_same_coverage_is_not_transferred_twice(self):
         sub_id = core.add_subscription("测试剧", ["2160p", "1080p"], "quark")
         row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
@@ -112,6 +130,13 @@ class CoreTests(unittest.TestCase):
         with mock.patch.object(core, "aggregate_search", return_value=first), \
              mock.patch.object(core, "save_to_drive", transfer):
             self.assertEqual(core.run_subscription(row, cfg)["saved"], 1)
+            db = core.db_connect()
+            for episode in range(1, 11):
+                db.execute("""INSERT INTO subscription_files(subscription_id,location,drive,path,name,
+                  season,episode,quality,size_bytes) VALUES (?,?,?,?,?,?,?,?,?)""",
+                  (sub_id, "cloud", "quark", f"/a/S01E{episode:02d}.mp4",
+                   f"S01E{episode:02d}.mp4", 1, episode, "2160p", 100))
+            db.commit()
             self.assertEqual(core.run_subscription(row, cfg)["saved"], 0)
         self.assertEqual(transfer.call_count, 1)
         latest = core.recent_activity(1)[0]["message"]

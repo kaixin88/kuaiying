@@ -226,6 +226,18 @@ def _ensure_auto_job(sub: dict, cfg: dict, episodes: int) -> None:
     core.update_transfer_job(job_id, status="completed", remote_folder=folder, message=marker)
 
 
+def _reconcile_auto_job(sub: dict, episodes: int) -> None:
+    """任务页的自动入库记录改按实际文件数显示，不再用片源标题的“更至 N 集”。"""
+    if not episodes:
+        return
+    db = core.db_connect()
+    row = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
+      AND status='completed' AND message LIKE '网盘端已入库%' ORDER BY id DESC LIMIT 1""",
+                     (sub["title"],)).fetchone()
+    if row:
+        core.update_transfer_job(int(row["id"]), message=f"网盘端已入库 {episodes} 集")
+
+
 def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     cfg = cfg or core.load_config()
     sub = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
@@ -254,6 +266,7 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
       WHERE subscription_id=? AND location='local' AND episode>0""", (sub_id,)).fetchone()["c"]
     try:
         _ensure_auto_job(sub, cfg, cloud_count)
+        _reconcile_auto_job(sub, cloud_count)
     except Exception:
         pass
     return {"cloud": cloud_count, "local": local_count, "duplicates": len(duplicates),

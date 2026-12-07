@@ -92,20 +92,22 @@ $('searchForm').onsubmit=async e=>{
   }catch(err){toast(err.message,true);$('welcome').classList.remove('hidden')}
   finally{$('searchLoading').classList.add('hidden');$('searchBtn').disabled=false}
 };
-function isSubscribed(d){return (appState.subscriptions||[]).some(s=>s.title===d.title||(d.id&&s.douban_id===d.id))}
+function subscriptionOf(d){const subs=appState.subscriptions||[];if(d.id)return subs.find(s=>String(s.douban_id||'')===String(d.id));return subs.find(s=>s.title===d.title)}
+function isSubscribed(d){return !!subscriptionOf(d)}
+function sameTitleSubscribed(d){return !subscriptionOf(d)&&(appState.subscriptions||[]).some(s=>s.title===d.title)}
 function renderDouban(error=''){
   $('doubanCount').textContent=doubanResults.length?`${doubanResults.length} 部`:'';
   $('doubanList').innerHTML=doubanResults.map((d,i)=>{
-    const followed=isSubscribed(d),meta=[d.year,d.region,d.genre].filter(Boolean).join(' · ')||d.subtitle||'';
+    const followed=isSubscribed(d),sameTitle=sameTitleSubscribed(d),meta=[d.year,d.region,d.genre].filter(Boolean).join(' · ')||d.subtitle||'';
     const cover=d.cover?`<img class="douban-poster" src="${esc(d.cover)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('broken')">`:'<span class="douban-poster placeholder">影</span>';
-    return `<article class="douban-card">${cover}<div class="douban-info"><h3>${esc(d.title)}</h3><p class="douban-meta">${esc(meta)}</p><p class="douban-rating">${d.rating?`★ ${esc(d.rating)}`:'暂无评分'}${d.rating_count?` <span class="muted">${Number(d.rating_count).toLocaleString()} 人</span>`:''}</p></div><button class="soft follow-btn ${followed?'followed':''}" data-follow="${i}" ${followed?'disabled':''}>${followed?'已追剧':'＋ 追剧'}</button></article>`}).join('');
+    return `<article class="douban-card">${cover}<div class="douban-info"><h3>${esc(d.title)}</h3><p class="douban-meta">${esc(meta)}</p><p class="douban-rating">${d.rating?`★ ${esc(d.rating)}`:'暂无评分'}${d.rating_count?` <span class="muted">${Number(d.rating_count).toLocaleString()} 人</span>`:''}</p></div><button class="soft follow-btn ${followed?'followed':''}" data-follow="${i}" ${followed||sameTitle?'disabled':''}>${followed?'已追剧':sameTitle?'同名剧已追':'＋ 追剧'}</button></article>`}).join('');
   $('doubanEmpty').classList.toggle('hidden',!!doubanResults.length);
   if(!doubanResults.length)$('doubanEmpty').innerHTML=`<b>豆瓣没有匹配的影片</b><p>${esc(error||'换个片名试试，或检查 NAS 是否能访问豆瓣。')}</p>`;
   $('doubanList').querySelectorAll('[data-follow]').forEach(b=>b.onclick=()=>followDouban(Number(b.dataset.follow),b));
 }
 async function followDouban(index,button){
   const d=doubanResults[index];if(!d)return;button.disabled=true;button.textContent='正在添加…';
-  try{const res=await api('/api/subscriptions',{method:'POST',body:{title:d.title,douban_id:d.id,cover:d.cover,meta:d.subtitle}});toast(res.run_now?'已加入追剧，正在立即检查片源…':'已加入追剧，后台会自动找片源');await loadState();if(res.run_now)[4000,12000,30000].forEach(ms=>setTimeout(()=>loadState().catch(()=>{}),ms))}
+  try{const res=await api('/api/subscriptions',{method:'POST',body:{title:d.title,douban_id:d.id,cover:d.cover,meta:d.subtitle}});toast(res.run_now?'已加入追剧，后台检查完才会更新集数':'已加入追剧，后台会自动找片源');await loadState()}
   catch(err){toast(err.message,true);button.disabled=false;button.textContent='＋ 追剧'}
 }
 function buildFilters(){
@@ -152,7 +154,7 @@ function renderJobs(){
   $('jobs').innerHTML=items.length?items.map(j=>{
     const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=j.status==='completed'?100:Math.max(0,Math.min(100,j.progress||0));
     const flow=j.action==='download'?`${PAN[j.source_pan]?.name||esc(j.source_pan)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
-    const meta=[j.quality,j.episode_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.created_at)].filter(Boolean).join(' · ');
+    const meta=[j.quality,j.status==='completed'?null:j.episode_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
     return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
   $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async()=>{try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(e){toast(e.message,true)}});
 }
