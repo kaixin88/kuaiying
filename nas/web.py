@@ -8,6 +8,7 @@ import mimetypes
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -22,6 +23,8 @@ STATIC = BASE_DIR / "static"
 TOKEN_FILE = BASE_DIR / "data" / "ui-token.txt"
 SEARCH_CACHE = {}
 SEARCH_LOCK = threading.Lock()
+VERIFY_CACHE = {}
+VERIFY_LOCK = threading.Lock()
 
 
 def ui_token() -> str:
@@ -52,6 +55,41 @@ def state_payload() -> dict:
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "shares": manual + subscriptions, "jobs": core.list_transfer_jobs(),
             "activity": core.list_activity()}
+
+
+def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8) -> list[dict]:
+    """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。"""
+    now = time.time()
+    items = items[:limit]
+
+    def check(candidate: dict) -> bool:
+        signature = core.signature(candidate["pan_type"], candidate["share_url"])
+        with VERIFY_LOCK:
+            hit = VERIFY_CACHE.get(signature)
+        if hit and now - hit[0] < 900:
+            return hit[1]
+        try:
+            ok = core.verify_link(candidate["pan_type"], candidate["share_url"],
+                                  candidate.get("passcode") or "")
+        except Exception:
+            ok = False
+        with VERIFY_LOCK:
+            VERIFY_CACHE[signature] = (now, ok)
+            if len(VERIFY_CACHE) > 5000:
+                stale = [k for k, v in VERIFY_CACHE.items() if now - v[0] > 3600]
+                for key in stale:
+                    VERIFY_CACHE.pop(key, None)
+        return ok
+
+    kept = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(check, item): item for item in items}
+        for future in as_completed(futures):
+            if future.result():
+                kept.append(futures[future])
+    kept.sort(key=lambda x: (core.QUALITY_RANK.get(x.get("quality") or "", 9),
+                             -core.coverage_end(x), -(x.get("size_bytes") or 0)))
+    return kept
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -140,24 +178,47 @@ class Handler(BaseHTTPRequestHandler):
                 if not title:
                     raise ValueError("请输入剧名或影片名")
                 cfg = core.load_config()
-                if not cfg.get("search_services"):
-                    raise ValueError("还没有配置聚合搜索服务，请到「设置」添加")
-                items = core.aggregate_search(title, cfg)
+                douban, douban_error, resource_error = [], "", ""
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    douban_future = pool.submit(core.douban_search, title)
+                    resource_future = (pool.submit(core.aggregate_search, title, cfg)
+                                       if cfg.get("search_services") else None)
+                    try:
+                        douban = douban_future.result()
+                    except Exception as exc:
+                        douban_error = f"豆瓣搜索暂时不可用：{exc}"
+                    items = []
+                    if resource_future is not None:
+                        try:
+                            items = resource_future.result()
+                        except Exception as exc:
+                            resource_error = str(exc)
+                    else:
+                        resource_error = "还没有配置聚合搜索服务，请到「设置」添加"
+                items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
+                if cfg.get("verify_links", True):
+                    items = verify_candidates(items)
+                else:
+                    items = items[:100]
                 result = []
                 now = time.time()
                 with SEARCH_LOCK:
                     expired = [k for k, v in SEARCH_CACHE.items() if now - v[0] > 3600]
                     for key in expired:
                         SEARCH_CACHE.pop(key, None)
-                    for index, candidate in enumerate(items[:160]):
+                    for candidate in items[:80]:
                         search_id = secrets.token_urlsafe(12)
                         SEARCH_CACHE[search_id] = (now, candidate)
                         result.append({"id": search_id, "title": candidate.get("title"),
                             "raw_title": candidate.get("raw_title"), "quality": candidate.get("quality"),
                             "pan": candidate.get("pan_type"), "share_url": candidate.get("share_url"),
-                            "passcode": candidate.get("passcode") or "", "provider": candidate.get("provider")})
-                core.log_activity(f"网页搜索：{title}，返回 {len(result)} 条结果")
-                self.json({"title": title, "results": result})
+                            "passcode": candidate.get("passcode") or "", "provider": candidate.get("provider"),
+                            "coverage_label": core.coverage_label(candidate.get("coverage"),
+                                                                  candidate.get("raw_title") or ""),
+                            "size_bytes": candidate.get("size_bytes") or 0})
+                core.log_activity(f"网页搜索：{title}，豆瓣 {len(douban)} 条，可用资源 {len(result)} 条")
+                self.json({"title": title, "douban": douban[:20], "results": result,
+                           "douban_error": douban_error, "resource_error": resource_error})
             elif route == "/api/jobs":
                 search_id = str(data.get("id") or "")
                 with SEARCH_LOCK:
@@ -165,9 +226,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not cached:
                     raise ValueError("搜索结果已过期，请重新搜索后再操作")
                 candidate = cached[1]
-                job = jobs.start_job(candidate, str(data.get("title") or candidate["title"]),
-                    str(data.get("action") or "transfer"), str(data.get("drive") or ""),
-                    bool(data.get("cleanup")), str(data.get("download_root") or ""))
+                cfg = core.load_config()
+                action = str(data.get("action") or "transfer")
+                drive = str(data.get("drive") or cfg.get("target_drive") or "quark")
+                cleanup = bool(data["cleanup"]) if "cleanup" in data else bool(cfg.get("cleanup_after_download"))
+                job = jobs.start_job(candidate, str(data.get("title") or candidate["title"]), action,
+                    drive, cleanup, str(data.get("download_root") or ""))
                 self.json({"ok": True, "job": job})
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
                 job_id = int(route.split("/")[3])
@@ -223,7 +287,8 @@ class Handler(BaseHTTPRequestHandler):
                     title = str(data.get("title") or "").strip()
                     if not title:
                         raise ValueError("剧名不能为空")
-                    core.add_subscription(title)
+                    core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
+                                          cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""))
                 self.json({"ok": True})
             elif route == "/api/auth/cookie":
                 core.save_drive_cookie(str(data.get("pan")), str(data.get("cookie")))

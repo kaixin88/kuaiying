@@ -55,7 +55,7 @@ nas/
 ├── static/              # index.html + app.js + style.css，纯本地资源，无 CDN
 ├── jobs.py              # 网页一次性任务：转存 → 下载 → 清理
 ├── downloads.py         # 三网盘下载、.part 校验、安全清理
-├── core.py              # 配置、SQLite、聚合搜索、校验、自动追剧
+├── core.py              # 配置、SQLite、豆瓣搜索、聚合搜索、校验、自动追剧
 ├── auth.py              # 扫码会话、Cookie/密码登录、授权状态
 ├── baidu_auth.py        # 百度扫码与密码登录（passport）
 ├── qshare.py            # 夸克：转存公开分享 → 建自有分享（CLI/JSON）
@@ -63,7 +63,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 10 项自动化测试
+├── tests/               # 11 项自动化测试
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖 + 私有 Node 20
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -76,6 +76,15 @@ nas/
 - `web.py` 只做协议和编排，业务规则放 `core.py` / `jobs.py`，方便单测和复用。
 - 网盘差异集中在三个 `*share.py` 和 `downloads.py`，不要散落到 `web.py`。
 - `nss_agent.py` 是历史入口，只接受 `--once` 并转调 `kuaiying.py run --once`；不要在这里加新逻辑。
+
+网页只有两个主页面（2026-12-07 起重构）：
+
+| 页面 | 内容 |
+| --- | --- |
+| 搜剧 | 顶部搜索框；豆瓣影片列表（不可点，右侧「＋追剧」）；可用资源列表（整卡可点开原分享，右侧「转存 / 下载到 NAS」） |
+| 任务 | 下载与转存任务（进度条 + 集数标签）、追剧进度（更新至 N 集 / 全 N 集 / 全集）、我的网盘分享、运行记录 |
+
+设置与网盘授权收进右上角齿轮弹窗；搜索页点资源按钮不再弹目录/网盘选择，直接用设置里的默认值。改 UI 时保持这两个页面，不要再拆回五页。
 
 ---
 
@@ -107,7 +116,7 @@ nas/
 
 | 表 | 用途 | 关键字段 |
 | --- | --- | --- |
-| `subscriptions` | 追剧清单 | `title` 唯一、`qualities_json`、`target_drive`、`last_run_at` |
+| `subscriptions` | 追剧清单 | `title` 唯一、`qualities_json`、`target_drive`、`last_run_at`、`douban_id`/`cover`/`meta`（老库启动时自动 `ALTER TABLE` 补列） |
 | `resources` | 追剧搜到的片源 | `subscription_id` + `signature` 唯一、`pan_type`、`share_url`、`passcode`、`quality`、`coverage_json`、`availability`(active/dead)、`last_checked_at` |
 | `own_shares` | 追剧产生的自有分享 | `resource_id` 唯一、`drive`、`share_url`、`passcode`、`folder` |
 | `activity` | 运行记录 | 保留最近 300 条 |
@@ -143,19 +152,23 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 ### 4.1 网页搜索
 
-`POST /api/search {title}` → `core.aggregate_search()`：
+`POST /api/search {title}` 同时做两件事，再用验活结果决定资源列表：
 
-1. 按 `search_services` 顺序请求，单服务异常不阻断后续。
-2. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
-3. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词。
-4. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
-5. 网页只缓存候选，不做验活。最多 160 条，进程内存保存 1 小时；重启即失效，前端会提示"搜索结果已过期"。
+1. **豆瓣影片**：`core.douban_search()` 请求 `m.douban.com/rexxar/api/v2/search/subjects?q=&type=movie`，返回片名、海报、评分、地区/类型；不跟用户点击，前端只在右侧给「追剧」按钮。结果在进程内缓存 10 分钟，避免豆瓣限流；失败只提示，不影响资源搜索。
+2. **资源聚合**：`core.aggregate_search()` 按 `search_services` 顺序请求，单服务异常不阻断后续。
+3. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
+4. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词；`clean_note()` 去掉标题里的分享链接和「【标题】：」前缀。
+5. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
+6. **验活后才展示**：`web.verify_candidates()` 用 8 线程并发校验最多 100 条，失效或校验异常的候选直接丢弃，不返回给前端；15 分钟内同一链接复用校验结果。按「清晰度优先 → 集数多 → 体积大」排序，最多返回 80 条。
+7. 网页只缓存可用候选，进程内存保存 1 小时；重启即失效，前端提示"搜索结果已过期"。未配置搜索服务时豆瓣仍可搜，资源区显示配置提示。
 
-搜索服务不返回任何结果且没有异常时也返回空列表，前端显示空态；未配置服务则直接报错提示去设置。
+实测「抓娃娃」：豆瓣 16 条、可用资源 63 条，首屏搜索约 6 秒（含逐条验活）。
 
 ### 4.2 网页任务：转存 / 下载 / 清理
 
 `POST /api/jobs` 用搜索结果 id 取回候选，`jobs.start_job()` 校验后建记录并起线程。
+
+网页按钮不弹目录/网盘选择：`drive` 缺省取 `target_drive`，`download_root` 缺省取 `download_root_path()`，`cleanup` 缺省取 `cleanup_after_download`。也就是说设置页就是默认行为，接口仍允许显式覆盖（测试与脚本用）。
 
 远端目录命名（`jobs.run_job`）：
 
@@ -269,12 +282,12 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 | GET | `/api/state` | — | 配置、授权状态、追剧、资源、分享、任务、活动 |
 | GET | `/api/jobs` | — | `{jobs:[...]}` |
 | GET | `/api/fs?path=` | — | 目录列表；缺省为下载根；只列子目录，最多 300 |
-| POST | `/api/search` | `{title}` | `{title, results:[{id,raw_title,quality,pan,share_url,passcode}]}` |
-| POST | `/api/jobs` | `{id,title,action,drive,cleanup,download_root}` | `{ok, job}`；`id` 来自搜索缓存 |
+| POST | `/api/search` | `{title}` | `{title, douban:[{id,title,cover,rating,region,genre}], results:[{id,raw_title,quality,pan,share_url,passcode,coverage_label,size_bytes}], douban_error, resource_error}` |
+| POST | `/api/jobs` | `{id,title,action,drive?,cleanup?,download_root?}` | `{ok, job}`；`id` 来自搜索缓存；省略项走设置默认值 |
 | POST | `/api/jobs/<id>/cleanup` | `{}` | 重试清理 |
 | POST | `/api/settings` | 配置子集 | 保存并返回实际下载根 |
 | POST | `/api/fs/mkdir` | `{parent,name}` | 新建目录 |
-| POST | `/api/subscriptions` | `{title}` 或 `{action:"remove",id}` | 增删追剧 |
+| POST | `/api/subscriptions` | `{title,douban_id?,cover?,meta?}` 或 `{action:"remove",id}` | 增删追剧；同名片名按 title 覆盖更新海报信息 |
 | POST | `/api/auth/cookie` | `{pan,cookie}` | 保存 Cookie |
 | POST | `/api/auth/qr/start` | `{pan}` | `{ok,session_id}` |
 | POST | `/api/auth/qr/check` | `{session_id}` | 会话快照 + `ok` |
@@ -362,12 +375,12 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 10 项：
+当前 11 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
-| `test_core.py`（4） | 三网盘解析与清晰度、追剧落库与自有分享、非法配置归一化、多服务补全 |
-| `test_web_jobs.py`（6） | 页面/鉴权/搜索/目录/设置、转存结果契约、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝 |
+| `test_core.py`（5） | 三网盘解析与清晰度、集数标签（更新至/全 N 集/全集/全 N 季、年份区间不误判）、追剧落库与自有分享、非法配置归一化、多服务补全 |
+| `test_web_jobs.py`（6） | 页面/鉴权/搜索（含豆瓣字段）/目录/设置、转存结果契约、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝 |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 
@@ -442,7 +455,8 @@ loginctl enable-linger $USER
 - **百度密码登录可能被验证码/二次验证拦截**：网页只提示改用扫码；命令行才支持输入图形验证码。
 - **网页会话不清理**：`auth.SESSIONS` 只增不减，长时间运行会累积；影响很小，但可作为后续改进项。
 - **搜索缓存仅内存**：重启丢结果；前端会要求重新搜索，属预期行为。
-- **搜索结果展示时未验活**：失效链接会在任务阶段报错；自动追剧落库时才验活。
+- **搜索页验活是尽力而为**：网页对最多 100 条候选并发校验，校验异常按失效处理，因此可能漏掉少量真实可用的链接；自动追剧落库时还会再验一次。
+- **豆瓣接口无官方承诺**：`m.douban.com/rexxar/api/v2/search/subjects` 是移动端内部接口，可能限流或改版；失败时只降级豆瓣区，资源搜索仍可用。缓存 10 分钟，便于降低请求频率。
 - **单用户设计**：没有多账号、多用户隔离；一份部署对应一个 NAS 使用者。
 - **没有限流与审计**：token 是唯一边界，不要暴露公网。
 - **自动追剧每清晰度只存一条**：如果需要"全量保存"，要改 `run_subscription()` 的 `break` 逻辑，并考虑配额与重复分享。
@@ -454,7 +468,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 10 项测试，记录基线。
+3. 跑本地 11 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

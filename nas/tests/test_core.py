@@ -80,6 +80,16 @@ class CoreTests(unittest.TestCase):
         core.remove_subscription(sub_id)
         self.assertEqual(core.list_shares(), [])
 
+    def test_coverage_label_speaks_plainly(self):
+        self.assertEqual(core.coverage_label(core.coverage_of("测试剧 1080p 更新至24集"), "测试剧 1080p 更新至24集"),
+                         "更新至 24 集")
+        self.assertEqual(core.coverage_label(core.coverage_of("测试剧 2160p 全40集"), "测试剧 2160p 全40集"),
+                         "全 40 集")
+        self.assertEqual(core.coverage_label(core.coverage_of("测试剧 720p 全集"), "测试剧 720p 全集"), "全集")
+        self.assertEqual(core.coverage_of("庆余年 全2季 2019-2024 4K"), [])
+        self.assertEqual(core.coverage_label(core.coverage_of("庆余年 全2季 2019-2024 4K"), "庆余年 全2季 2019-2024 4K"),
+                         "全 2 季")
+
     def test_invalid_configs_are_normalized(self):
         core.save_config({"source_drives": ["quark", "bad"], "target_drive": "bad", "qualities": ["bad"]})
         cfg = core.load_config()

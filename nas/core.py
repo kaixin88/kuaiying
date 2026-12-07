@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -44,6 +45,9 @@ PAN_HOSTS = {
     "123pan.com": "123", "pan.xunlei.com": "xunlei", "drive.uc.cn": "uc",
 }
 BAD_WORDS = ("预告", "花絮", "样片", "特辑", "解说", "原声带")
+DOUBAN_SEARCH_API = "https://m.douban.com/rexxar/api/v2/search/subjects"
+_DOUBAN_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_DOUBAN_LOCK = threading.Lock()
 
 
 def log(message: str) -> None:
@@ -161,7 +165,8 @@ def db_connect() -> sqlite3.Connection:
     CREATE TABLE IF NOT EXISTS subscriptions (
       id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL UNIQUE,
       enabled INTEGER NOT NULL DEFAULT 1, qualities_json TEXT,
-      target_drive TEXT, last_run_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      target_drive TEXT, last_run_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      douban_id TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS resources (
       id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id INTEGER NOT NULL,
@@ -194,6 +199,11 @@ def db_connect() -> sqlite3.Connection:
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     """)
+    columns = {r["name"] for r in db.execute("PRAGMA table_info(subscriptions)")}
+    for name in ("douban_id", "cover", "meta"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE subscriptions ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    db.commit()
     return db
 
 
@@ -221,15 +231,18 @@ def list_resources(limit: int = 300) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def add_subscription(title: str, qualities: list[str] | None = None, target_drive: str | None = None) -> int:
+def add_subscription(title: str, qualities: list[str] | None = None, target_drive: str | None = None,
+                     douban_id: str = "", cover: str = "", meta: str = "") -> int:
     title = title.strip()
     if not title:
         raise ValueError("剧名不能为空")
     db = db_connect()
-    cur = db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive) VALUES (?,?,?) "
+    cur = db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive,douban_id,cover,meta) "
+                     "VALUES (?,?,?,?,?,?) "
                      "ON CONFLICT(title) DO UPDATE SET enabled=1,qualities_json=excluded.qualities_json,"
-                     "target_drive=excluded.target_drive",
-                     (title, json.dumps(qualities, ensure_ascii=False) if qualities else None, target_drive))
+                     "target_drive=excluded.target_drive,douban_id=excluded.douban_id,cover=excluded.cover,meta=excluded.meta",
+                     (title, json.dumps(qualities, ensure_ascii=False) if qualities else None, target_drive,
+                      douban_id.strip(), cover.strip(), meta.strip()))
     db.commit()
     row = db.execute("SELECT id FROM subscriptions WHERE title=?", (title,)).fetchone()
     record_activity(db, f"已添加追剧：{title}")
@@ -243,7 +256,26 @@ def list_subscriptions() -> list[dict]:
       (SELECT COUNT(*) FROM own_shares o JOIN resources r ON r.id=o.resource_id
        WHERE r.subscription_id=s.id) own_shares
       FROM subscriptions s ORDER BY s.id DESC""").fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for row in rows:
+        item = dict(row)
+        labels, end = [], 0
+        for r in db.execute("SELECT raw_title,coverage_json FROM resources "
+                            "WHERE subscription_id=? AND availability='active' ORDER BY id DESC",
+                            (int(row["id"]),)):
+            try:
+                coverage = json.loads(r["coverage_json"] or "[]")
+            except json.JSONDecodeError:
+                coverage = []
+            labels.append(coverage_label(coverage, r["raw_title"] or ""))
+            end = max(end, coverage_end({"coverage": coverage}))
+        full = any(x.startswith("全") for x in labels)
+        item["episode_end"] = end
+        item["episode_full"] = full
+        item["episode_label"] = (f"全 {end} 集" if end and end < 999 else "全集") if full else (
+            f"更新至 {end} 集" if end else "")
+        out.append(item)
+    return out
 
 
 def list_shares(subscription_id: int | None = None) -> list[dict]:
@@ -290,7 +322,11 @@ def get_transfer_job(job_id: int) -> dict | None:
 
 def list_transfer_jobs(limit: int = 60) -> list[dict]:
     db = db_connect()
-    return [dict(r) for r in db.execute("SELECT * FROM transfer_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+    rows = [dict(r) for r in db.execute("SELECT * FROM transfer_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+    for item in rows:
+        item["episode_label"] = coverage_label(coverage_of(item.get("raw_title") or item.get("title") or ""),
+                                              item.get("raw_title") or "")
+    return rows
 
 
 def list_manual_shares() -> list[dict]:
@@ -338,8 +374,15 @@ def quality_of(text: str) -> str | None:
     return None
 
 
+def clean_note(text: str) -> str:
+    """片源标题常带分享链接和「【标题】：」前缀，展示前清理掉。"""
+    value = re.sub(r"https?://\S+", " ", str(text or ""))
+    value = re.sub(r"^[【\[]?(?:标题|资源名称|片名)[】\]]?\s*[：:]\s*", "", value.strip())
+    return re.sub(r"\s{2,}", " ", value).strip()
+
+
 def coverage_of(text: str) -> list[dict]:
-    text = text or ""
+    text = re.sub(r"https?://\S+", " ", text or "")
     season_match = re.search(r"(?:第\s*(\d+)\s*季|s(\d{1,2})\b)", text, re.I)
     season = int(season_match.group(1) or season_match.group(2)) if season_match else 1
     full = re.search(r"全\s*(\d{1,3})\s*集|全集", text)
@@ -350,19 +393,45 @@ def coverage_of(text: str) -> list[dict]:
     if upto:
         return [{"season": season, "start": 1, "end": int(upto.group(1))}]
     ranges = []
-    for m in re.finditer(r"(?:s(\d{1,2})\s*)?(?:e|p)?\s*(\d{1,3})\s*[-~至到]\s*(?:s\d{1,2}\s*)?(?:e|p)?\s*(\d{1,3})", text, re.I):
+    for m in re.finditer(r"(?:s(\d{1,2})\s*)?(?:e|p)\s*(\d{1,3})\s*[-~至]\s*(?:s\d{1,2}\s*)?(?:e|p)\s*(\d{1,3})", text, re.I):
         a, b = int(m.group(2)), int(m.group(3))
         if 0 < a < b <= 500:
             ranges.append({"season": int(m.group(1) or season), "start": a, "end": b})
+    for m in re.finditer(r"第\s*(\d{1,3})\s*[-~至]\s*(\d{1,3})\s*[集话]", text):
+        a, b = int(m.group(1)), int(m.group(2))
+        if 0 < a < b <= 500:
+            ranges.append({"season": season, "start": a, "end": b})
     if ranges:
         return ranges
-    single = re.search(r"(?:s(\d{1,2})\s*)?(?:e|第)\s*(\d{1,3})\s*(?:集)?", text, re.I)
-    return [{"season": int(single.group(1) or season), "start": int(single.group(2)),
-             "end": int(single.group(2))}] if single else []
+    m = re.search(r"(?:s(\d{1,2})\s*)?(?:e|p)\s*(\d{1,3})\b", text, re.I)
+    if m and 0 < int(m.group(2)) <= 500:
+        return [{"season": int(m.group(1) or season), "start": int(m.group(2)), "end": int(m.group(2))}]
+    m = re.search(r"第\s*(\d{1,3})\s*[集话]", text)
+    if m and 0 < int(m.group(1)) <= 500:
+        return [{"season": season, "start": int(m.group(1)), "end": int(m.group(1))}]
+    m = re.search(r"(?<![\d])(\d{1,3})\s*集", text)
+    if m and 0 < int(m.group(1)) <= 500:
+        return [{"season": season, "start": int(m.group(1)), "end": int(m.group(1))}]
+    return []
 
 
 def coverage_end(item: dict) -> int:
     return max([int(x.get("end") or 0) for x in item.get("coverage") or []] or [0])
+
+
+def coverage_label(coverage: list[dict] | None, title: str = "") -> str:
+    """把片源标题里的集数描述变成一句人话：全集 / 全 40 集 / 更新至 24 集。"""
+    ends = [int(x.get("end") or 0) for x in coverage or []]
+    title = title or ""
+    if not ends:
+        seasons = re.search(r"全\s*(\d{1,2})\s*季", title)
+        if seasons:
+            return f"全 {seasons.group(1)} 季"
+    full = bool(re.search(r"全集|全\s*\d{1,3}\s*集", title)) or any(x >= 999 for x in ends)
+    end = max([x for x in ends if x < 999] or [0])
+    if full:
+        return f"全 {end} 集" if end else "全集"
+    return f"更新至 {end} 集" if end else ""
 
 
 def _iter_provider_items(data: dict):
@@ -391,7 +460,7 @@ def candidates_from_response(data: dict, title: str) -> list[dict]:
             link = link[0] if link else ""
         if not str(link).startswith(("http://", "https://")):
             continue
-        note = str(item.get("note") or item.get("title") or item.get("name") or "")
+        note = clean_note(item.get("note") or item.get("title") or item.get("name") or "")
         pan = detect_pan(str(link), pan_key)
         normalized = re.sub(r"[\s·・_-]+", "", note).lower()
         if not pan or any(x in note.lower() for x in BAD_WORDS):
@@ -418,6 +487,57 @@ def http_json(url: str, method: str = "GET", body: dict | None = None,
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", "replace")
     return json.loads(raw) if raw.strip() else {}
+
+
+def douban_search(title: str, limit: int = 20, ttl: int = 600) -> list[dict]:
+    """豆瓣影片搜索（手机端 rexxar 接口）：返回海报、评分和片名候选。"""
+    key = (title or "").strip().lower()
+    if not key:
+        return []
+    now = time.time()
+    with _DOUBAN_LOCK:
+        hit = _DOUBAN_CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        for old in [k for k, v in _DOUBAN_CACHE.items() if now - v[0] > ttl * 6]:
+            _DOUBAN_CACHE.pop(old, None)
+    url = DOUBAN_SEARCH_API + "?" + urllib.parse.urlencode({"q": title, "type": "movie", "count": limit})
+    data = http_json(url, headers={
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                      "AppleWebKit/605.1.15 Mobile/15E148",
+        "Referer": "https://m.douban.com/movie/",
+        "Accept": "application/json",
+    }, timeout=12)
+    items = ((data.get("subjects") or {}).get("items") or [])
+    out = []
+    for item in items:
+        target = item.get("target") or {}
+        if not isinstance(target, dict) or not target.get("id"):
+            continue
+        subtitle = str(target.get("card_subtitle") or "").strip()
+        parts = [p.strip() for p in subtitle.split("/") if p.strip()]
+        year = next((p for p in parts if re.fullmatch(r"(?:19|20)\d{2}", p)), "")
+        region = next((p for p in parts if p != year and ("中国" in p or "美国" in p or "日本" in p
+                        or "韩国" in p or "港" in p or "台" in p or "英" in p or "法" in p
+                        or "泰" in p or "印度" in p or "地区" == p)), "")
+        genre = next((p for p in parts if p not in (year, region)), "")
+        rating = target.get("rating") or {}
+        score = rating.get("value")
+        out.append({
+            "id": str(target.get("id")),
+            "title": str(target.get("title") or "").strip(),
+            "subtitle": subtitle,
+            "year": year,
+            "region": region,
+            "genre": genre,
+            "cover": str(target.get("cover_url") or ""),
+            "rating": f"{score:.1f}" if isinstance(score, (int, float)) and score else "",
+            "rating_count": rating.get("count") or 0,
+            "url": f"https://movie.douban.com/subject/{target.get('id')}/",
+        })
+    with _DOUBAN_LOCK:
+        _DOUBAN_CACHE[key] = (now, out)
+    return out
 
 
 def search_one(service, title: str, drives: list[str], timeout: int) -> list[dict]:
