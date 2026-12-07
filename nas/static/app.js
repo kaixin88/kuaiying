@@ -5,7 +5,9 @@ let KEY=new URLSearchParams(location.search).get('key')||localStorage.getItem('k
 if(new URLSearchParams(location.search).get('key')){localStorage.setItem('kuaiying_key',KEY);history.replaceState({},'',location.pathname+location.hash)}
 let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
 let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',
-    authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null;
+    authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,
+    settingsTab=localStorage.getItem('kuaiying_settings_tab')||'basic';
+if(!['basic','follow','ai','cleanup','auth'].includes(settingsTab))settingsTab='basic';
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(message,error=false){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').className='toast'+(error?' error':'');toastTimer=setTimeout(()=>$('toast').classList.add('hidden'),error?6500:3500)}
 async function api(path,options={}){
@@ -19,15 +21,23 @@ async function api(path,options={}){
 }
 function bytes(n){n=Number(n||0);if(!n)return'';const units=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i>1?1:0)+' '+units[i]}
 function timeText(value){if(!value)return'';const d=new Date(String(value).replace(' ','T')+'Z');return isNaN(d)?value:d.toLocaleString()}
-function switchTab(tab){activeTab=tab;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+tab));document.querySelectorAll('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));location.hash=tab;if(tab==='tasks')refreshJobs();window.scrollTo({top:0,behavior:'smooth'})}
+function switchTab(tab){activeTab=tab;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+tab));document.querySelectorAll('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));location.hash=tab;if(tab==='settings')switchSettingsTab(settingsTab);if(tab==='tasks')refreshJobs();window.scrollTo({top:0,behavior:'smooth'})}
 document.querySelectorAll('.nav-item').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+function switchSettingsTab(tab){
+  if(!['basic','follow','ai','cleanup','auth'].includes(tab))tab='basic';
+  settingsTab=tab;localStorage.setItem('kuaiying_settings_tab',tab);
+  document.querySelectorAll('[data-settings-tab]').forEach(x=>x.classList.toggle('active',x.dataset.settingsTab===tab));
+  document.querySelectorAll('[data-settings-pane]').forEach(x=>x.classList.toggle('active',x.dataset.settingsPane===tab));
+  $('settingsForm').classList.toggle('hidden',tab==='auth');
+}
+document.querySelectorAll('[data-settings-tab]').forEach(b=>b.onclick=()=>switchSettingsTab(b.dataset.settingsTab));
 function authorized(pan){return !!appState.auth?.[pan]?.ok}
 function renderSetup(){
   const hint=$('setupHint'),cfg=appState.config||{};
   if(!cfg.search_services?.length){hint.innerHTML='NAS 本机搜索服务未就绪，暂时只能搜豆瓣影片。';hint.classList.remove('hidden');return}
   const authed=Object.keys(PAN).filter(authorized);
-  if(!authed.length){hint.innerHTML='豆瓣影片可以搜，但还没有授权任何网盘，资源搜索不会返回结果。<button class="soft" id="hintAuth">去授权</button>';hint.classList.remove('hidden');$('hintAuth').onclick=()=>switchTab('settings');return}
-  if(cfg.target_drive&&!authorized(cfg.target_drive)){hint.innerHTML=`资源搜索会用已授权的${authed.map(p=>PAN[p].name).join('、')}，但接收转存的${PAN[cfg.target_drive]?.name||'网盘'}还没授权。<button class="soft" id="hintAuth">去授权</button>`;hint.classList.remove('hidden');$('hintAuth').onclick=()=>openAuth(cfg.target_drive);return}
+  if(!authed.length){hint.innerHTML='豆瓣影片可以搜，但还没有授权任何网盘，资源搜索不会返回结果。<button class="soft" id="hintAuth">去授权</button>';hint.classList.remove('hidden');$('hintAuth').onclick=()=>{switchTab('settings');switchSettingsTab('auth')};return}
+  if(cfg.target_drive&&!authorized(cfg.target_drive)){hint.innerHTML=`资源搜索会用已授权的${authed.map(p=>PAN[p].name).join('、')}，但接收转存的${PAN[cfg.target_drive]?.name||'网盘'}还没授权。<button class="soft" id="hintAuth">去授权</button>`;hint.classList.remove('hidden');$('hintAuth').onclick=()=>{switchTab('settings');switchSettingsTab('auth');openAuth(cfg.target_drive)};return}
   hint.classList.add('hidden');
 }
 function renderSettings(){

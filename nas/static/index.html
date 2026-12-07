@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207n">
+<link rel="stylesheet" href="/static/style.css?v=20261207p">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -73,48 +73,70 @@
   <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
 </section>
 <section id="page-settings" class="page">
-  <div class="page-title"><div><h1>设置</h1><p>搜索、转存、下载和网盘授权都在这。</p></div></div>
-  <form id="settingsForm">
-    <div class="settings-grid">
-      <section class="settings-card"><div class="card-title"><span>⌕</span><div><h2>清晰度与搜索范围</h2><p>资源搜索由 NAS 本机处理，不用填服务地址。</p></div></div>
-        <div class="notice compact">资源搜索自动使用下方已授权的网盘：授权了哪个就搜哪个，未授权的不搜。豆瓣影片不受影响。</div>
-        <label>需要的清晰度</label><div class="check-row">
-          <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
+  <div class="page-title"><div><h1>设置</h1><p>按类别调整，不用在一页里找。</p></div></div>
+  <div class="settings-shell">
+    <aside class="settings-sidebar" aria-label="设置分类">
+      <div class="settings-nav-title">设置分类</div>
+      <button type="button" class="settings-nav-item active" data-settings-tab="basic"><span class="settings-nav-icon">⌕</span><span class="settings-nav-copy"><b>搜索与下载</b><small>清晰度、转存和保存位置</small></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="follow"><span class="settings-nav-icon">↻</span><span class="settings-nav-copy"><b>自动追剧</b><small>后台巡检频率</small></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="ai"><span class="settings-nav-icon">✦</span><span class="settings-nav-copy"><b>AI 清洗</b><small>可选，不填不启用</small></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="cleanup"><span class="settings-nav-icon">⌫</span><span class="settings-nav-copy"><b>本地清理</b><small>分片与重复集</small></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="auth"><span class="settings-nav-icon">◎</span><span class="settings-nav-copy"><b>网盘授权</b><small>夸克、百度、光鸭</small></span></button>
+    </aside>
+    <div class="settings-main">
+      <form id="settingsForm">
+        <div class="settings-pane active" data-settings-pane="basic">
+          <div class="settings-grid">
+            <section class="settings-card"><div class="card-title"><span>⌕</span><div><h2>清晰度与搜索范围</h2><p>资源搜索由 NAS 本机处理，不用填服务地址。</p></div></div>
+              <div class="notice compact">资源搜索自动使用「网盘授权」里已授权的网盘：授权了哪个就搜哪个，未授权的不搜。豆瓣影片不受影响。</div>
+              <label>需要的清晰度</label><div class="check-row">
+                <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
+              </div>
+            </section>
+            <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
+              <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
+              <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
+              <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
+              <small id="resolvedDownloadRoot" class="field-help"></small>
+              <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
+              <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
+            </section>
+          </div>
         </div>
-      </section>
-      <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
-        <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
-        <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
-        <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
-        <small id="resolvedDownloadRoot" class="field-help"></small>
-        <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
-        <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
-      </section>
-      <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与资源有效性抽查。</p></div></div>
-        <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
-        <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
-        <div class="notice compact">清晰度、已授权网盘和保存位置均使用上面的个人设置。</div>
-      </section>
-      <section class="settings-card"><div class="card-title"><span>✦</span><div><h2>AI 清洗（可选）</h2><p>不填就不启用；只做片源软过滤，不删除本地文件。</p></div></div>
-        <label class="switch-line"><span><b>启用 AI 清洗</b><small>本地去重和失效检查始终先跑，AI 只剔除错剧、同名不同作品和重复分享</small></span><input id="settingAiEnabled" type="checkbox" role="switch"></label>
-        <label>接口地址（OpenAI 兼容）</label><input id="settingAiBase" placeholder="https://api.deepseek.com/v1">
-        <label>模型</label><input id="settingAiModel" placeholder="deepseek-chat">
-        <label>API Key</label><input id="settingAiKey" type="password" autocomplete="new-password" placeholder="未保存">
-        <small id="aiKeyState" class="field-help"></small>
-        <div class="cleanup-actions"><button id="testAiBtn" type="button" class="soft">测试连接</button><span id="aiTestMsg" class="field-help"></span></div>
-        <div class="notice compact">只发送片名、清晰度、集数、大小、网盘类型；不会发送分享链接、提取码或文件内容。AI 不可用时自动退回本地规则。</div>
-      </section>
-      <section class="settings-card"><div class="card-title"><span>⌫</span><div><h2>本地清理</h2><p>扫描 NAS 下载目录；只清残留分片，重复集预览后再删。</p></div></div>
-        <label class="switch-line"><span><b>自动清理残留分片</b><small>每天最多一次，只删 24 小时未变动的未完成文件</small></span><input id="settingAutoClean" type="checkbox" role="switch"></label>
-        <label>分片保留时间（小时）</label><input id="settingPartialAge" type="number" min="1" value="24">
-        <div class="cleanup-actions"><button id="scanCleanupBtn" type="button" class="soft">扫描下载目录</button><button id="cleanPartialsBtn" type="button" class="soft">清理残留分片</button><button id="dedupeCleanupBtn" type="button" class="soft">去重（保留最大）</button></div>
-        <div id="cleanupResult" class="cleanup-result">还没有扫描。去重会先列出重复集，确认后才删除更小的文件。</div>
-      </section>
+        <div class="settings-pane" data-settings-pane="follow">
+          <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与资源有效性抽查。</p></div></div>
+            <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
+            <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
+            <div class="notice compact">清晰度、已授权网盘和保存位置均使用「搜索与下载」里的个人设置。</div>
+          </section>
+        </div>
+        <div class="settings-pane" data-settings-pane="ai">
+          <section class="settings-card"><div class="card-title"><span>✦</span><div><h2>AI 清洗（可选）</h2><p>不填就不启用；只做片源软过滤，不删除本地文件。</p></div></div>
+            <label class="switch-line"><span><b>启用 AI 清洗</b><small>本地去重和失效检查始终先跑，AI 只剔除错剧、同名不同作品和重复分享</small></span><input id="settingAiEnabled" type="checkbox" role="switch"></label>
+            <label>接口地址（OpenAI 兼容）</label><input id="settingAiBase" placeholder="https://api.deepseek.com/v1">
+            <label>模型</label><input id="settingAiModel" placeholder="deepseek-chat">
+            <label>API Key</label><input id="settingAiKey" type="password" autocomplete="new-password" placeholder="未保存">
+            <small id="aiKeyState" class="field-help"></small>
+            <div class="cleanup-actions"><button id="testAiBtn" type="button" class="soft">测试连接</button><span id="aiTestMsg" class="field-help"></span></div>
+            <div class="notice compact">只发送片名、清晰度、集数、大小、网盘类型；不会发送分享链接、提取码或文件内容。AI 不可用时自动退回本地规则。</div>
+          </section>
+        </div>
+        <div class="settings-pane" data-settings-pane="cleanup">
+          <section class="settings-card"><div class="card-title"><span>⌫</span><div><h2>本地清理</h2><p>扫描 NAS 下载目录；只清残留分片，重复集预览后再删。</p></div></div>
+            <label class="switch-line"><span><b>自动清理残留分片</b><small>每天最多一次，只删 24 小时未变动的未完成文件</small></span><input id="settingAutoClean" type="checkbox" role="switch"></label>
+            <label>分片保留时间（小时）</label><input id="settingPartialAge" type="number" min="1" value="24">
+            <div class="cleanup-actions"><button id="scanCleanupBtn" type="button" class="soft">扫描下载目录</button><button id="cleanPartialsBtn" type="button" class="soft">清理残留分片</button><button id="dedupeCleanupBtn" type="button" class="soft">去重（保留最大）</button></div>
+            <div id="cleanupResult" class="cleanup-result">还没有扫描。去重会先列出重复集，确认后才删除更小的文件。</div>
+          </section>
+        </div>
+        <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
+      </form>
+      <div id="settingsAuthPane" class="settings-pane" data-settings-pane="auth">
+        <div class="section-head"><div><h2>网盘授权</h2><p>凭据仅保存在这台 NAS，不会提交到代码仓库；授权后才能搜到对应网盘的资源。</p></div></div>
+        <div id="authList" class="auth-grid"></div>
+      </div>
     </div>
-    <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
-  </form>
-  <div class="section-head"><div><h2>网盘授权</h2><p>凭据仅保存在这台 NAS，不会提交到代码仓库；授权后才能搜到对应网盘的资源。</p></div></div>
-  <div id="authList" class="auth-grid"></div>
+  </div>
 </section>
 </main>
 <footer>快影自动追剧 · 数据与下载均在你的 NAS 本机</footer>
@@ -133,5 +155,5 @@
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207n"></script>
+<script src="/static/app.js?v=20261207p"></script>
 </body></html>
