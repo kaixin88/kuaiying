@@ -4,7 +4,7 @@ const STATUS={queued:'排队中',transferring:'转存中',downloading:'下载中
 let KEY=new URLSearchParams(location.search).get('key')||localStorage.getItem('kuaiying_key')||'';
 if(new URLSearchParams(location.search).get('key')){localStorage.setItem('kuaiying_key',KEY);history.replaceState({},'',location.pathname+location.hash)}
 let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
-let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',
+let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',searchSeq=0,
     authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,
     settingsTab=localStorage.getItem('kuaiying_settings_tab')||'basic';
 if(!['basic','follow','ai','cleanup','auth'].includes(settingsTab))settingsTab='basic';
@@ -82,16 +82,35 @@ $('loginForm').onsubmit=async e=>{e.preventDefault();KEY=$('loginKey').value.tri
 
 $('searchForm').onsubmit=async e=>{
   e.preventDefault();const title=$('q').value.trim();if(!title)return;
-  searchTitle=title;doubanResults=[];searchResults=[];searchCleanMeta={};
-  $('welcome').classList.add('hidden');$('resultArea').classList.add('hidden');$('searchLoading').classList.remove('hidden');$('loadingText').textContent='正在搜索「'+title+'」';$('searchBtn').disabled=true;
+  const seq=++searchSeq;
+  searchTitle=title;doubanResults=[];searchResults=[];searchDrives=[];searchCleanMeta={};panFilter='all';
+  $('welcome').classList.add('hidden');$('resultArea').classList.add('hidden');$('searchLoading').classList.remove('hidden');$('loadingText').textContent='正在搜索豆瓣…';$('searchBtn').disabled=true;
   try{
     const data=await api('/api/search',{method:'POST',body:{title}});
-    doubanResults=data.douban||[];searchResults=data.results||[];searchDrives=data.drives||[];panFilter='all';searchCleanMeta=data.clean_meta||{};
-    renderDouban(data.douban_error||'');buildFilters();renderResults(data.resource_error||'');
-    $('resultArea').classList.remove('hidden');
-  }catch(err){toast(err.message,true);$('welcome').classList.remove('hidden')}
-  finally{$('searchLoading').classList.add('hidden');$('searchBtn').disabled=false}
+    if(seq!==searchSeq)return;
+    doubanResults=data.douban||[];searchDrives=data.drives||[];
+    renderDouban(data.douban_error||'');
+    $('resultArea').classList.remove('hidden');$('searchLoading').classList.add('hidden');$('searchBtn').disabled=false;
+    buildFilters();renderResourceLoading();
+    try{
+      const res=await api('/api/search/resources',{method:'POST',body:{title}});
+      if(seq!==searchSeq)return;
+      searchResults=res.results||[];searchDrives=res.drives||searchDrives;searchCleanMeta=res.clean_meta||{};
+      buildFilters();renderResults(res.resource_error||'');
+    }catch(err){
+      if(seq!==searchSeq)return;
+      searchResults=[];buildFilters();renderResults(err.message||'网盘资源搜索失败');
+    }
+  }catch(err){
+    if(seq!==searchSeq)return;
+    toast(err.message,true);$('searchLoading').classList.add('hidden');$('welcome').classList.remove('hidden');$('searchBtn').disabled=false;
+  }
 };
+function renderResourceLoading(){
+  $('resultCount').textContent='豆瓣结果已返回，正在查找网盘资源…';
+  $('results').innerHTML='<div class="empty resource-loading"><span class="spinner"></span><b>正在查找网盘资源</b><p>豆瓣影片已经可以看了，片源会随后显示。</p></div>';
+  $('noFiltered').classList.add('hidden');$('resourceEmpty').classList.add('hidden');
+}
 function subscriptionOf(d){const subs=appState.subscriptions||[];if(d.id)return subs.find(s=>String(s.douban_id||'')===String(d.id));return subs.find(s=>s.title===d.title)}
 function isSubscribed(d){return !!subscriptionOf(d)}
 function sameTitleSubscribed(d){return !subscriptionOf(d)&&(appState.subscriptions||[]).some(s=>s.title===d.title)}

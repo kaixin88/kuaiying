@@ -195,3 +195,4 @@
   .sub-file-row{padding:10px}
   .sub-file-row .sub-file-main b{font-size:13px;word-break:break-all}
 }
+.resource-loading .spinner{display:block;margin:0 auto 12px}

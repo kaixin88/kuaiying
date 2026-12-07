@@ -25,7 +25,7 @@ def cmd_run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="kuaiying", description="快影自动追剧 · NAS 用户端")
+    parser = argparse.ArgumentParser(prog="kuaiying", description="快影自动追剧")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="生成本机默认配置")
     ui = sub.add_parser("ui", help="打开搜索、转存、下载与追剧用户网页")

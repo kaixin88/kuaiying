@@ -124,6 +124,36 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8) -> 
     return kept
 
 
+def build_search_results(items: list[dict], cfg: dict) -> list[dict]:
+    """过滤清晰度、验活，并把可操作片源放进短期缓存。"""
+    items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
+    if cfg.get("verify_links", True):
+        items = verify_candidates(items)
+    else:
+        items = items[:100]
+    result = []
+    now = time.time()
+    with SEARCH_LOCK:
+        expired = [k for k, v in SEARCH_CACHE.items() if now - v[0] > 3600]
+        for key in expired:
+            SEARCH_CACHE.pop(key, None)
+        for candidate in items[:80]:
+            search_id = secrets.token_urlsafe(12)
+            SEARCH_CACHE[search_id] = (now, candidate)
+            result.append({"id": search_id, "title": candidate.get("title"),
+                "raw_title": candidate.get("raw_title"), "quality": candidate.get("quality"),
+                "pan": candidate.get("pan_type"), "share_url": candidate.get("share_url"),
+                "passcode": candidate.get("passcode") or "", "provider": candidate.get("provider"),
+                "coverage_label": core.coverage_label(candidate.get("coverage"),
+                                                      candidate.get("raw_title") or ""),
+                "size_bytes": candidate.get("size_bytes") or 0,
+                "source": candidate.get("source") or "",
+                "source_label": candidate.get("source_label") or "",
+                "file_count": int(candidate.get("file_count") or 0),
+                "checked_at": candidate.get("checked_at") or ""})
+    return result
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Kuaiying/2.0"
 
@@ -219,59 +249,41 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("请输入剧名或影片名")
                 cfg = core.load_config()
                 drives = authorized_drives()
+                douban, douban_error = [], ""
+                try:
+                    douban = core.douban_search(title)
+                except Exception as exc:
+                    douban_error = f"豆瓣搜索暂时不可用：{exc}"
+                core.log_activity(f"网页搜索豆瓣：{title}，{len(douban)} 条")
+                self.json({"title": title, "douban": douban[:20], "results": [],
+                           "douban_error": douban_error, "drives": drives,
+                           "resource_error": "" if drives else "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
+            elif route == "/api/search/resources":
+                title = str(data.get("title") or "").strip()
+                if not title:
+                    raise ValueError("请输入剧名或影片名")
+                cfg = core.load_config()
+                drives = authorized_drives()
                 search_cfg = dict(cfg)
                 search_cfg["source_drives"] = drives
-                douban, douban_error, resource_error = [], "", ""
+                if not drives:
+                    self.json({"ok": True, "title": title, "results": [], "drives": [],
+                               "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
+                    return
+                if not (cfg.get("search_services") or cfg.get("kuaisou_enabled")):
+                    self.json({"ok": True, "title": title, "results": [], "drives": drives,
+                               "resource_error": "还没有配置聚合搜索服务，请到「设置」添加"})
+                    return
                 clean_meta = {}
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    douban_future = pool.submit(core.douban_search, title)
-                    if not drives:
-                        resource_future = None
-                        resource_error = "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"
-                    elif cfg.get("search_services") or cfg.get("kuaisou_enabled"):
-                        resource_future = pool.submit(core.aggregate_search, title, search_cfg, True)
-                    else:
-                        resource_future = None
-                        resource_error = "还没有配置聚合搜索服务，请到「设置」添加"
-                    try:
-                        douban = douban_future.result()
-                    except Exception as exc:
-                        douban_error = f"豆瓣搜索暂时不可用：{exc}"
-                    items = []
-                    if resource_future is not None:
-                        try:
-                            items, clean_meta = resource_future.result()
-                        except Exception as exc:
-                            resource_error = str(exc)
-                items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
-                if cfg.get("verify_links", True):
-                    items = verify_candidates(items)
-                else:
-                    items = items[:100]
-                result = []
-                now = time.time()
-                with SEARCH_LOCK:
-                    expired = [k for k, v in SEARCH_CACHE.items() if now - v[0] > 3600]
-                    for key in expired:
-                        SEARCH_CACHE.pop(key, None)
-                    for candidate in items[:80]:
-                        search_id = secrets.token_urlsafe(12)
-                        SEARCH_CACHE[search_id] = (now, candidate)
-                        result.append({"id": search_id, "title": candidate.get("title"),
-                            "raw_title": candidate.get("raw_title"), "quality": candidate.get("quality"),
-                            "pan": candidate.get("pan_type"), "share_url": candidate.get("share_url"),
-                            "passcode": candidate.get("passcode") or "", "provider": candidate.get("provider"),
-                            "coverage_label": core.coverage_label(candidate.get("coverage"),
-                                                                  candidate.get("raw_title") or ""),
-                            "size_bytes": candidate.get("size_bytes") or 0,
-                            "source": candidate.get("source") or "",
-                            "source_label": candidate.get("source_label") or "",
-                            "file_count": int(candidate.get("file_count") or 0),
-                            "checked_at": candidate.get("checked_at") or ""})
-                core.log_activity(f"网页搜索：{title}，豆瓣 {len(douban)} 条，可用资源 {len(result)} 条")
-                self.json({"title": title, "douban": douban[:20], "results": result,
-                           "douban_error": douban_error, "resource_error": resource_error,
-                           "drives": drives, "clean_meta": clean_meta})
+                try:
+                    items, clean_meta = core.aggregate_search(title, search_cfg, True)
+                    result = build_search_results(items, cfg)
+                    resource_error = ""
+                except Exception as exc:
+                    result, resource_error = [], str(exc)
+                core.log_activity(f"网页搜索资源：{title}，可用 {len(result)} 条")
+                self.json({"ok": True, "title": title, "results": result, "drives": drives,
+                           "resource_error": resource_error, "clean_meta": clean_meta})
             elif route == "/api/jobs":
                 search_id = str(data.get("id") or "")
                 with SEARCH_LOCK:
