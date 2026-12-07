@@ -89,6 +89,7 @@ def main():
     parser.add_argument("--passcode", default="")
     parser.add_argument("--title", default="")
     parser.add_argument("--folder", default="/快影自动追剧")
+    parser.add_argument("--no-share", action="store_true")
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--space", action="store_true")
     args = parser.parse_args()
@@ -134,6 +135,10 @@ def main():
             time.sleep(5)
         if not items:
             print(json.dumps({"ok": False, "error": "saved but empty", "folder": folder}, ensure_ascii=False))
+            return
+        if args.no_share:
+            print(json.dumps({"ok": True, "title": name, "folder": folder, "files": len(items)},
+                             ensure_ascii=False))
             return
         # 分享整个目标文件夹，保留分享根目录下的子目录，避免只传第一层文件。
         share, error = create_share(client, [fid], name)

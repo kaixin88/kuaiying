@@ -81,7 +81,7 @@ nas/
 
 | 页面 | 内容 |
 | --- | --- |
-| 我的追剧（首页） | 追剧进度（更新至 N 集 / 全 N 集 / 全集）、下载与转存任务（进度条 + 集数标签）、我的网盘分享、运行记录 |
+| 我的追剧（首页） | 追剧进度（更新至 N 集 / 全 N 集 / 全集）、下载与转存任务（进度条 + 集数标签）、运行记录 |
 | 搜剧 | 顶部搜索框；豆瓣影片列表（不可点，右侧「＋追剧」）；可用资源列表（整卡可点开原分享，右侧「转存 / 下载到 NAS」） |
 
 设置是独立的「设置」页，放搜索服务、清晰度、默认网盘/下载目录/清理、自动追剧参数和三个网盘授权；搜索页点资源按钮不再弹目录/网盘选择，直接用设置里的默认值。改 UI 时保持我的追剧（首页）、搜剧、设置三个页面，不要再拆回五页。
@@ -117,8 +117,8 @@ nas/
 | 表 | 用途 | 关键字段 |
 | --- | --- | --- |
 | `subscriptions` | 追剧清单 | `title` 唯一、`qualities_json`、`target_drive`、`last_run_at`、`douban_id`/`cover`/`meta`（老库启动时自动 `ALTER TABLE` 补列） |
-| `resources` | 追剧搜到的片源 | `subscription_id` + `signature` 唯一、`pan_type`、`share_url`、`passcode`、`quality`、`coverage_json`、`availability`(active/dead)、`last_checked_at` |
-| `own_shares` | 追剧产生的自有分享 | `resource_id` 唯一、`drive`、`share_url`、`passcode`、`folder` |
+| `resources` | 追剧搜到的片源 | `subscription_id` + `signature` 唯一、`pan_type`、`share_url`、`passcode`、`quality`、`coverage_json`、`availability`(active/dead)、`last_checked_at`、`transferred_at`（已转存时间，用于去重） |
+| `own_shares` | 历史自有分享记录，只读兼容；新版本不再写入、不再展示 | `resource_id` 唯一、`drive`、`share_url`、`passcode`、`folder` |
 | `activity` | 运行记录 | 保留最近 300 条 |
 | `transfer_jobs` | 网页一次性任务 | 见下 |
 
@@ -134,7 +134,7 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 - `status`：`queued`、`transferring`、`downloading`、`cleaning`、`completed`、`error`。
 - `cleanup_status`：`not_requested`、`pending`、`done`、`failed`。
 - `progress` 0–100；下载时封顶 99，完成才置 100。
-- `own_url` 非空且 `cleanup_status != 'done'` 的任务会出现在「我的网盘分享」；清理成功后临时分享消失，任务记录仍保留。
+- 转存和下载只落盘到目标网盘，不再生成分享；`own_url` 为历史字段，新任务不再写入。
 
 ### 3.3 运行数据
 
@@ -182,7 +182,7 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 执行顺序与保护：
 
-1. `save_to_drive()` 转存并建自有分享；失败抛异常，任务直接 `error`。
+1. `save_to_drive()` 只转存到网盘（固定传 `--no-share`，不再建分享）；失败抛异常，任务直接 `error`。
 2. 纯转存到此结束，`completed`。
 3. 下载动作解析本地根目录，`download_remote()` 下载并逐文件核对大小。
 4. 结果为空或目录不存在 → 抛错，**网盘文件保留**。
@@ -198,7 +198,7 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 1. 取 `enabled=1` 的追剧，优先跑从未运行过的。
 2. 每部剧 `run_subscription()`：合并全局配置与剧级 `qualities_json` / `target_drive`；搜索 → `store_resources()` 落库并验活（`verify_links`）。
-3. 按清晰度逐个处理：候选按「覆盖集数、文件大小」倒序，每个清晰度只成功转存第一条，已有 `own_shares` 的跳过。
+3. 按清晰度逐个处理：候选按「覆盖集数、文件大小」倒序，每个清晰度只成功转存第一条，已有 `transferred_at` 的跳过。
 4. 单条转存失败只记活动日志，继续下一条；整部剧异常记"本轮失败"。
 5. 最后 `verify_round()` 抽 `verify_sample` 条 6 小时内未检查的 active 资源验活，失效标 `dead`，**不删除任何网盘文件**。
 
@@ -324,7 +324,7 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 按调用链依次改，缺一处就会出现"能授权不能转存"或"能下载不能清理"：
 
 1. `core.py`：`DRIVES`、`DRIVE_NAMES`、`PAN_HOSTS`；如需默认来源再改 `DEFAULT_CONFIG`。
-2. 新建 `xxx_share.py`：实现 `--probe/--url/--title/--folder/--passcode`，stdout 最后一行输出 JSON，成功含 `share_url`、`passcode`、`folder`。
+2. 新建 `xxx_share.py`：实现 `--probe/--url/--title/--folder/--passcode/--no-share`，stdout 最后一行输出 JSON，成功含 `folder`、`files`；`--no-share` 时不需要分享字段。
 3. `core.save_to_drive()`：加入脚本映射与参数差异（光鸭用 `--code`）。
 4. `downloads.py`：实现 `_download_xxx`、`_cleanup_xxx`，并在 `download_remote` / `cleanup_remote` 注册；无删除能力就明确抛错。
 5. `jobs.start_job()`：若无清理能力，加入与光鸭相同的拒绝分支。
@@ -336,7 +336,7 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 
 ### 8.2 新增清晰度
 
-`core.QUALITY_RANK` → `quality_of()` 识别规则 → `DEFAULT_CONFIG` 默认值（如需要）→ `static/index.html` 勾选项 → 测试。注意 `quality` 在任务、资源、分享里都是字符串，历史数据不需要迁移。
+`core.QUALITY_RANK` → `quality_of()` 识别规则 → `DEFAULT_CONFIG` 默认值（如需要）→ `static/index.html` 勾选项 → 测试。注意 `quality` 在任务、资源里都是字符串，历史数据不需要迁移。
 
 ### 8.3 修改 `transfer_jobs` 表结构
 
@@ -379,8 +379,8 @@ Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同�
 
 | 文件 | 覆盖 |
 | --- | --- |
-| `test_core.py`（5） | 三网盘解析与清晰度、集数标签（更新至/全 N 集/全集/全 N 季、年份区间不误判）、追剧落库与自有分享、非法配置归一化、多服务补全 |
-| `test_web_jobs.py`（6） | 页面/鉴权/搜索（含豆瓣字段）/目录/设置、转存结果契约、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝 |
+| `test_core.py`（5） | 三网盘解析与清晰度、集数标签（更新至/全 N 集/全集/全 N 季、年份区间不误判）、追剧落库与转存去重标记、非法配置归一化、多服务补全 |
+| `test_web_jobs.py`（6） | 页面/鉴权/搜索（含豆瓣字段）/目录/设置、转存不建分享、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝 |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 

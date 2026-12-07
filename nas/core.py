@@ -173,7 +173,7 @@ def db_connect() -> sqlite3.Connection:
       signature TEXT NOT NULL, pan_type TEXT NOT NULL, share_url TEXT NOT NULL,
       passcode TEXT NOT NULL DEFAULT '', raw_title TEXT NOT NULL DEFAULT '', quality TEXT,
       coverage_json TEXT NOT NULL DEFAULT '[]', availability TEXT NOT NULL DEFAULT 'active',
-      last_checked_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_checked_at TEXT, transferred_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE(subscription_id,signature),
       FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
     );
@@ -203,6 +203,12 @@ def db_connect() -> sqlite3.Connection:
     for name in ("douban_id", "cover", "meta"):
         if name not in columns:
             db.execute(f"ALTER TABLE subscriptions ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    resource_columns = {r["name"] for r in db.execute("PRAGMA table_info(resources)")}
+    if "transferred_at" not in resource_columns:
+        db.execute("ALTER TABLE resources ADD COLUMN transferred_at TEXT")
+    db.execute("""UPDATE resources SET transferred_at=(SELECT o.created_at FROM own_shares o
+      WHERE o.resource_id=resources.id) WHERE transferred_at IS NULL
+      AND EXISTS (SELECT 1 FROM own_shares o WHERE o.resource_id=resources.id)""")
     db.commit()
     return db
 
@@ -252,9 +258,7 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
 def list_subscriptions() -> list[dict]:
     db = db_connect()
     rows = db.execute("""SELECT s.*,
-      (SELECT COUNT(*) FROM resources r WHERE r.subscription_id=s.id AND r.availability='active') resources,
-      (SELECT COUNT(*) FROM own_shares o JOIN resources r ON r.id=o.resource_id
-       WHERE r.subscription_id=s.id) own_shares
+      (SELECT COUNT(*) FROM resources r WHERE r.subscription_id=s.id AND r.availability='active') resources
       FROM subscriptions s ORDER BY s.id DESC""").fetchall()
     out = []
     for row in rows:
@@ -276,16 +280,6 @@ def list_subscriptions() -> list[dict]:
             f"更新至 {end} 集" if end else "")
         out.append(item)
     return out
-
-
-def list_shares(subscription_id: int | None = None) -> list[dict]:
-    db = db_connect()
-    where = "WHERE s.id=?" if subscription_id is not None else ""
-    params = (subscription_id,) if subscription_id is not None else ()
-    rows = db.execute(f"""SELECT o.*,s.title,r.quality,r.raw_title FROM own_shares o
-      JOIN resources r ON r.id=o.resource_id JOIN subscriptions s ON s.id=r.subscription_id
-      {where} ORDER BY o.id DESC LIMIT 300""", params).fetchall()
-    return [dict(r) for r in rows]
 
 
 def create_transfer_job(candidate: dict, title: str, action: str, target_drive: str,
@@ -327,14 +321,6 @@ def list_transfer_jobs(limit: int = 60) -> list[dict]:
         item["episode_label"] = coverage_label(coverage_of(item.get("raw_title") or item.get("title") or ""),
                                               item.get("raw_title") or "")
     return rows
-
-
-def list_manual_shares() -> list[dict]:
-    db = db_connect()
-    rows = db.execute("""SELECT id,title,quality,target_drive drive,own_url share_url,own_passcode passcode,
-      remote_folder folder,created_at,cleanup_status FROM transfer_jobs
-      WHERE own_url!='' AND cleanup_status!='done' ORDER BY id DESC LIMIT 300""").fetchall()
-    return [dict(r) for r in rows]
 
 
 def remove_subscription(sub_id: int) -> None:
@@ -611,7 +597,7 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     scripts = {"quark": "qshare.py", "guangya": "gy_share.py", "baidu": "baidu_share.py"}
     cmd = [sys.executable, str(BASE_DIR / scripts[drive]), "--url", candidate["share_url"],
            "--title", title + (" " + candidate["quality"] if candidate.get("quality") else ""),
-           "--folder", cfg.get("save_root") or "/快影自动追剧"]
+           "--folder", cfg.get("save_root") or "/快影自动追剧", "--no-share"]
     passcode = candidate.get("passcode") or ""
     if passcode:
         cmd += ["--passcode" if drive != "guangya" else "--code", passcode]
@@ -623,12 +609,8 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
         result = {"ok": False, "error": (proc.stdout + proc.stderr)[-1500:]}
     if not result.get("ok"):
         raise RuntimeError(str(result.get("error") or result.get("stage") or result)[:800])
-    share = result.get("share") or {}
-    url = result.get("share_url") or share.get("url")
-    if not url:
-        raise RuntimeError("网盘已转存，但没有返回分享链接：" + str(result)[:500])
-    return {"drive": drive, "share_url": url,
-            "passcode": result.get("passcode") or share.get("code") or "",
+    return {"drive": drive, "share_url": "",
+            "passcode": "",
             "folder": result.get("folder") or cfg.get("save_root") or ""}
 
 
@@ -684,17 +666,14 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         for item in choices:
             resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
                                   (int(row["id"]), item["signature"])).fetchone()
-            if not resource or db.execute("SELECT 1 FROM own_shares WHERE resource_id=?", (resource["id"],)).fetchone():
+            if not resource or resource["transferred_at"]:
                 continue
             try:
-                share = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
-                db.execute("""INSERT INTO own_shares(resource_id,drive,share_url,passcode,folder) VALUES (?,?,?,?,?)
-                  ON CONFLICT(resource_id) DO UPDATE SET share_url=excluded.share_url,passcode=excluded.passcode,
-                  folder=excluded.folder,created_at=CURRENT_TIMESTAMP""",
-                  (resource["id"], share["drive"], share["share_url"], share["passcode"], share["folder"]))
+                transfer = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
+                db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
-                record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[share['drive']]}并建立分享")
+                record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[transfer['drive']]}")
                 break
             except Exception as exc:
                 failed += 1

@@ -56,16 +56,10 @@ def state_payload() -> dict:
         download_root = str(core.download_root_path(cfg))
     except OSError:
         download_root = cfg.get("download_root") or "downloads"
-    manual = core.list_manual_shares()
-    for item in manual:
-        item["kind"] = "manual"
-    subscriptions = core.list_shares()
-    for item in subscriptions:
-        item["kind"] = "subscription"
     return {"config": cfg, "resolved_download_root": download_root,
             "auth": {drive: {"ok": auth.configured(drive)} for drive in core.DRIVES},
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
-            "shares": manual + subscriptions, "jobs": core.list_transfer_jobs(),
+            "jobs": core.list_transfer_jobs(),
             "activity": core.list_activity()}
 
 

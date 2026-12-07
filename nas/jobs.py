@@ -58,20 +58,18 @@ def run_job(job_id: int) -> None:
     remote_cfg = dict(cfg)
     remote_cfg["save_root"] = remote_root
     try:
-        own = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
-        if not own.get("share_url"):
-            raise RuntimeError("网盘已转存，但没有返回分享链接")
-        core.update_transfer_job(job_id, own_url=own.get("share_url") or "", own_passcode=own.get("passcode") or "",
-            remote_folder=own.get("folder") or "", progress=8, message="网盘转存完成")
+        transfer = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
+        core.update_transfer_job(job_id, own_url="", own_passcode="",
+            remote_folder=transfer.get("folder") or "", progress=8, message="网盘转存完成")
         if job["action"] == "transfer":
-            core.update_transfer_job(job_id, status="completed", progress=100, message="已转存，可在下方打开自有分享")
+            core.update_transfer_job(job_id, status="completed", progress=100, message="已转存到网盘")
             core.log_activity(f"网页转存成功：{job['title']}")
             return
         root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         core.update_transfer_job(job_id, download_root=str(root), status="downloading", progress=5,
             message="转存完成，开始下载到 NAS")
-        local = downloads.download_remote(job["target_drive"], own["folder"], root,
+        local = downloads.download_remote(job["target_drive"], transfer["folder"], root,
                                           f"{job['title']} {job.get('quality') or ''}".strip(),
                                           lambda d, t, c: _progress(job_id, d, t, c))
         if not local.get("files") or not Path(local["path"]).is_dir():
@@ -81,7 +79,7 @@ def run_job(job_id: int) -> None:
         cleanup_ok = None
         cleanup_message = "网盘转存已保留"
         if cleanup:
-            cleanup_ok, cleanup_message = _cleanup(job_id, job["target_drive"], own["folder"])
+            cleanup_ok, cleanup_message = _cleanup(job_id, job["target_drive"], transfer["folder"])
             core.update_transfer_job(job_id, cleanup_status="done" if cleanup_ok else "failed")
         message = f"下载完成：{local['files']} 个文件。{cleanup_message}"
         core.update_transfer_job(job_id, status="completed", progress=100, error="" if cleanup_ok is not False else cleanup_message,

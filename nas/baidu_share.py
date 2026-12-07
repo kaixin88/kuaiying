@@ -124,6 +124,7 @@ def main():
     parser.add_argument("--title", default="")
     parser.add_argument("--dir", default="")
     parser.add_argument("--folder", default="/快影自动追剧")
+    parser.add_argument("--no-share", action="store_true")
     args = parser.parse_args()
     try:
         client = Baidu(cookie_str())
@@ -156,6 +157,10 @@ def main():
         own_ids = [f.get("fs_id") for f in own if f.get("fs_id")]
         if not own_ids:
             raise RuntimeError("转存后未在目标目录读到文件")
+        if args.no_share:
+            print(json.dumps({"ok": True, "files": len(own_ids), "title": args.title, "folder": to_dir},
+                             ensure_ascii=False))
+            return
         share = create_share(client, own_ids, period=0)
         if share.get("errno") != 0 or not share.get("link"):
             print(json.dumps({"ok": False, "stage": "share", "error": "百度建分享失败", "resp": share},

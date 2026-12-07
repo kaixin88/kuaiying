@@ -9,8 +9,7 @@ import time
 
 import auth
 from core import (DRIVES, DRIVE_NAMES, add_subscription, aggregate_search, auth_env, init_config,
-                  list_subscriptions, load_config, remove_subscription, run_once, save_to_drive, quality_of,
-                  list_shares)
+                  list_subscriptions, load_config, remove_subscription, run_once, save_to_drive, quality_of)
 
 
 def cmd_run(args):
@@ -47,8 +46,6 @@ def main():
     add.add_argument("--qualities", help="如 2160p,1080p；默认沿用全局设置")
     add.add_argument("--drive", choices=DRIVES, help="本剧接收转存的网盘")
     sub.add_parser("list", help="查看本机追剧清单")
-    shares = sub.add_parser("shares", help="查看已生成的自有分享")
-    shares.add_argument("--id", type=int, help="只看某个追剧编号")
     remove = sub.add_parser("remove", help="移除追剧，不删除网盘文件")
     remove.add_argument("id", type=int)
     search = sub.add_parser("search", help="立即从聚合服务搜索，不转存")
@@ -88,14 +85,7 @@ def main():
         if not rows:
             print("还没有追剧。使用 add 添加，或运行 ui 在浏览器中操作。")
         for row in rows:
-            print(f"{row['id']:>3}  {row['title']}  片源 {row['resources']}  自有分享 {row['own_shares']}  最近 {row['last_run_at'] or '-'}")
-    elif args.command == "shares":
-        rows = list_shares(args.id)
-        if not rows:
-            print("还没有自有分享")
-        for row in rows:
-            print(f"[{row['title']} {row.get('quality') or ''} · {DRIVE_NAMES.get(row['drive'], row['drive'])}]\n"
-                  f"  {row['share_url']}  提取码：{row['passcode'] or '无'}")
+            print(f"{row['id']:>3}  {row['title']}  片源 {row['resources']}  最近 {row['last_run_at'] or '-'}")
     elif args.command == "remove":
         remove_subscription(args.id)
     elif args.command == "search":

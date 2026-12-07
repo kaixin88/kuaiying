@@ -3,7 +3,7 @@ const PAN={quark:{name:'夸克',short:'夸'},guangya:{name:'光鸭',short:'光'}
 const STATUS={queued:'排队中',transferring:'转存中',downloading:'下载中',cleaning:'清理中',completed:'已完成',error:'失败'};
 let KEY=new URLSearchParams(location.search).get('key')||localStorage.getItem('kuaiying_key')||'';
 if(new URLSearchParams(location.search).get('key')){localStorage.setItem('kuaiying_key',KEY);history.replaceState({},'',location.pathname+location.hash)}
-let appState={config:{},auth:{},jobs:[],shares:[],subscriptions:[],activity:[]};
+let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
 let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',panFilter='all',taskFilter='all',activeTab='search',
     authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null;
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -19,7 +19,6 @@ async function api(path,options={}){
 }
 function bytes(n){n=Number(n||0);if(!n)return'';const units=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i>1?1:0)+' '+units[i]}
 function timeText(value){if(!value)return'';const d=new Date(String(value).replace(' ','T')+'Z');return isNaN(d)?value:d.toLocaleString()}
-async function copyText(text){try{await navigator.clipboard.writeText(text)}catch(e){const t=document.createElement('textarea');t.value=text;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove()}toast('已复制')}
 function switchTab(tab){activeTab=tab;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+tab));document.querySelectorAll('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));location.hash=tab;if(tab==='tasks')refreshJobs();window.scrollTo({top:0,behavior:'smooth'})}
 document.querySelectorAll('.nav-item').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 function authorized(pan){return !!appState.auth?.[pan]?.ok}
@@ -45,7 +44,7 @@ function renderAuth(){
   document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>openAuth(b.dataset.auth));
 }
 function renderActivity(){$('activity').innerHTML=appState.activity?.length?appState.activity.map(x=>`<div class="activity-row"><time>${esc(timeText(x.created_at))}</time>${esc(x.message)}</div>`).join(''):'<div class="empty">还没有运行记录</div>'}
-function renderAll(){renderSetup();renderSettings();renderAuth();renderSubs();renderJobs();renderShares();renderActivity();renderDouban();renderResults()}
+function renderAll(){renderSetup();renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults()}
 async function loadState(){const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll()}
 $('loginForm').onsubmit=async e=>{e.preventDefault();KEY=$('loginKey').value.trim();localStorage.setItem('kuaiying_key',KEY);$('loginError').textContent='';try{await loadState()}catch(err){$('loginError').textContent=err.message}};
 
@@ -103,7 +102,7 @@ async function quickAction(id,action,button){
   button.disabled=true;const old=button.textContent;button.textContent='提交中…';
   try{
     await api('/api/jobs',{method:'POST',body:{id,title:searchTitle||undefined,action}});
-    toast(action==='download'?'已开始下载，去「任务」看进度':'已开始转存，完成后在「任务」里复制分享');
+    toast(action==='download'?'已开始下载，去「我的追剧」看进度':'已开始转存，去「我的追剧」看进度');
     button.textContent='已提交';setTimeout(()=>{button.disabled=false;button.textContent=old},2500);
     await refreshJobs();updateBadge();
   }catch(err){toast(err.message,true);button.disabled=false;button.textContent=old}
@@ -116,8 +115,7 @@ function renderJobs(){
   $('jobs').innerHTML=items.length?items.map(j=>{
     const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=Math.max(0,Math.min(100,j.progress||0));
     const meta=[j.quality||'清晰度未知',j.episode_label,`${PAN[j.source_pan]?.name||esc(j.source_pan)} → ${PAN[j.target_drive]?.name||esc(j.target_drive)}`,j.action==='download'?'下载到 NAS':'转存',timeText(j.created_at)].filter(Boolean).join(' · ');
-    return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.own_url&&j.cleanup_status!=='done'?`<button class="text-btn" data-copy="${esc(j.own_url)}">复制分享</button><a class="text-btn" href="${esc(j.own_url)}" target="_blank" rel="noopener noreferrer">打开分享</a>`:''}${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有任务</b><p>去「搜剧」找资源，点转存或下载后就能看到进度。</p></div>';
-  $('jobs').querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>copyText(b.dataset.copy));
+    return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有任务</b><p>去「搜剧」找资源，点转存或下载后就能看到进度。</p></div>';
   $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async()=>{try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(e){toast(e.message,true)}});
 }
 async function refreshJobs(){try{const d=await api('/api/jobs');appState.jobs=d.jobs||[];renderJobs()}catch(e){}}
@@ -129,13 +127,9 @@ function renderSubs(){
     const cover=s.cover?`<img class="sub-cover" src="${esc(s.cover)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('broken')">`:'<span class="sub-cover placeholder">影</span>';
     const label=s.episode_label||'等待首次检查';
     const cls=s.episode_full?'full':'';
-    return `<article class="sub-row">${cover}<div class="sub-info"><div class="sub-title"><h3>${esc(s.title)}</h3><span class="tag episode ${cls}">${esc(label)}</span></div><p>已找到 ${s.resources||0} 条可用资源 · ${s.own_shares||0} 个网盘分享</p><p class="muted">上次检查：${esc(timeText(s.last_run_at)||'尚未检查')}</p></div><div class="sub-actions"><button class="text-btn" data-sub-search="${esc(s.title)}">找片</button><button class="text-btn danger" data-remove-sub="${s.id}">移除</button></div></article>`}).join(''):'<div class="empty"><b>还没有追剧</b><p>在「搜剧」的豆瓣影片右侧点「＋ 追剧」，后台会按你的设置持续查找。</p></div>';
+    return `<article class="sub-row">${cover}<div class="sub-info"><div class="sub-title"><h3>${esc(s.title)}</h3><span class="tag episode ${cls}">${esc(label)}</span></div><p>已找到 ${s.resources||0} 条可用资源</p><p class="muted">上次检查：${esc(timeText(s.last_run_at)||'尚未检查')}</p></div><div class="sub-actions"><button class="text-btn" data-sub-search="${esc(s.title)}">找片</button><button class="text-btn danger" data-remove-sub="${s.id}">移除</button></div></article>`}).join(''):'<div class="empty"><b>还没有追剧</b><p>在「搜剧」的豆瓣影片右侧点「＋ 追剧」，后台会按你的设置持续查找。</p></div>';
   $('subs').querySelectorAll('[data-remove-sub]').forEach(b=>b.onclick=async()=>{try{await api('/api/subscriptions',{method:'POST',body:{action:'remove',id:b.dataset.removeSub}});await loadState();toast('已移除追剧，网盘文件未删除')}catch(e){toast(e.message,true)}});
   $('subs').querySelectorAll('[data-sub-search]').forEach(b=>b.onclick=()=>{switchTab('search');$('q').value=b.dataset.subSearch;$('searchForm').requestSubmit()});
-}
-function renderShares(){
-  const items=appState.shares||[];$('shares').innerHTML=items.length?items.map(s=>`<article class="share-item"><span class="pan-logo ${esc(s.drive)}">${PAN[s.drive]?.short||'盘'}</span><div><b>${esc(s.title)}</b><small>${esc(s.quality||'')} · ${PAN[s.drive]?.name||esc(s.drive)}${s.passcode?' · 提取码 '+esc(s.passcode):''}</small></div><button class="text-btn" data-share-copy="${esc(s.share_url+(s.passcode?' 提取码：'+s.passcode:''))}">复制</button><a href="${esc(s.share_url)}" target="_blank" rel="noopener noreferrer">打开</a></article>`).join(''):'<div class="empty"><b>还没有自有分享</b><p>转存或追剧成功后会出现在这里。</p></div>';
-  $('shares').querySelectorAll('[data-share-copy]').forEach(b=>b.onclick=()=>copyText(b.dataset.shareCopy));
 }
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;

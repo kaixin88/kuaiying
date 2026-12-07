@@ -147,6 +147,7 @@ def main():
     parser.add_argument("--title", default="")
     parser.add_argument("--code", default=None)
     parser.add_argument("--folder", default="/快影自动追剧")
+    parser.add_argument("--no-share", action="store_true")
     args = parser.parse_args()
     if args.probe:
         _, items = run_ops([{"id": "r", "type": "account_rights"}], scene="account_rights", wait=5)
@@ -160,7 +161,8 @@ def main():
         print(json.dumps({"ok": False, "error": "need --url"}, ensure_ascii=False))
         return
     try:
-        folder = ensure_path(args.folder + "/" + (args.title or "未命名"))
+        target_path = args.folder.rstrip("/") + "/" + (args.title or "未命名")
+        folder = ensure_path(target_path)
         op = {"id": "save", "type": "save_share", "share_url": args.url, "target_parent_id": folder}
         if args.code:
             op["code"] = args.code
@@ -177,6 +179,9 @@ def main():
         if not ids:
             print(json.dumps({"ok": False, "stage": "list_empty"}, ensure_ascii=False))
             return
+        if args.no_share:
+            print(json.dumps({"ok": True, "files": len(ids), "folder": target_path}, ensure_ascii=False))
+            return
         result, items = run_ops([{"id": "share", "type": "create_share", "remote_ids": ids[:100],
                                   "title": args.title or None, "validity_seconds": 0}], scene="share", wait=240)
         share = None
@@ -184,7 +189,7 @@ def main():
             value = item.get("result") or {}
             if value.get("shareUrl"):
                 share = {"url": value.get("shareUrl"), "title": value.get("title"), "code": value.get("code")}
-        print(json.dumps({"ok": bool(share), "share": share, "files": len(ids), "folder": args.folder,
+        print(json.dumps({"ok": bool(share), "share": share, "files": len(ids), "folder": target_path,
                           "resp": None if share else result}, ensure_ascii=False))
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

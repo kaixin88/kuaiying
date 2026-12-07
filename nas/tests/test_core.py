@@ -72,13 +72,16 @@ class CoreTests(unittest.TestCase):
         cfg["verify_links"] = False
         with mock.patch.object(core, "aggregate_search", return_value=candidates), \
              mock.patch.object(core, "save_to_drive", side_effect=lambda drive, item, title, cfg: {
-                 "drive": drive, "share_url": "https://own.example/" + item["quality"],
-                 "passcode": "", "folder": "/快影自动追剧"}):
+                 "drive": drive, "share_url": "", "passcode": "", "folder": "/快影自动追剧"}):
             result = core.run_subscription(row, cfg)
         self.assertEqual(result["saved"], 2)
-        self.assertEqual(len(core.list_shares()), 2)
+        transferred = core.db_connect().execute(
+            "SELECT COUNT(*) FROM resources WHERE subscription_id=? AND transferred_at IS NOT NULL",
+            (sub_id,)).fetchone()[0]
+        self.assertEqual(transferred, 2)
         core.remove_subscription(sub_id)
-        self.assertEqual(core.list_shares(), [])
+        self.assertEqual(core.db_connect().execute(
+            "SELECT COUNT(*) FROM resources WHERE subscription_id=?", (sub_id,)).fetchone()[0], 0)
 
     def test_coverage_label_speaks_plainly(self):
         self.assertEqual(core.coverage_label(core.coverage_of("测试剧 1080p 更新至24集"), "测试剧 1080p 更新至24集"),

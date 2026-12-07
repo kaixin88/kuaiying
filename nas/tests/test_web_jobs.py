@@ -157,11 +157,11 @@ class JobTests(unittest.TestCase):
         self.assertEqual(result["cleanup_status"], "done")
         self.assertTrue(Path(result["local_path"]).is_dir())
 
-    def test_job_accepts_real_save_result_without_ok_flag(self):
-        """core.save_to_drive 成功时只返回分享字段，不带 ok；任务不能因此误判失败。"""
+    def test_transfer_completes_without_share(self):
+        """转存只落盘到网盘，不再生成分享；任务按转存结果正常完成。"""
         job_id = self.make_job(cleanup=False)
         def save(drive, candidate, title, cfg):
-            return {"drive": "quark", "share_url": "https://own.invalid/s/2", "passcode": "abcd",
+            return {"drive": "quark", "share_url": "", "passcode": "",
                     "folder": f"{cfg['save_root']}/{title}"}
         def download(drive, folder, root, title, progress):
             target = root / "测试剧 1080p"
@@ -173,7 +173,8 @@ class JobTests(unittest.TestCase):
             jobs.run_job(job_id)
         result = core.get_transfer_job(job_id)
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["own_url"], "https://own.invalid/s/2")
+        self.assertEqual(result["own_url"], "")
+        self.assertTrue(result["remote_folder"].endswith("测试剧 · 下载 1"))
 
     def test_failed_download_never_cleans_cloud(self):
         job_id = self.make_job()

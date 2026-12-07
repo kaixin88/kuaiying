@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207f">
+<link rel="stylesheet" href="/static/style.css?v=20261207i">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -60,7 +60,7 @@
   </div>
 </section>
 <section id="page-tasks" class="page active">
-  <div class="page-title"><div><h1>我的追剧</h1><p>追剧进度、下载任务和分享都在这。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
+  <div class="page-title"><div><h1>我的追剧</h1><p>追剧进度和下载任务都在这。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
   <section class="panel">
     <div class="section-head"><div><h2>下载与转存</h2><p>按进度显示，下载完成后可在这里找到本地文件。</p></div></div>
     <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
@@ -69,10 +69,6 @@
   <section class="panel">
     <div class="section-head"><div><h2>追剧进度</h2><p>显示已更新到第几集；已经收全的显示全集。</p></div></div>
     <div id="subs" class="sub-list"></div>
-  </section>
-  <section class="panel">
-    <div class="section-head"><div><h2>我的网盘分享</h2><p>转存和追剧生成的自有分享。</p></div></div>
-    <div id="shares" class="share-list"></div>
   </section>
   <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
 </section>
@@ -94,9 +90,9 @@
         <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
         <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
       </section>
-      <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与分享有效性抽查。</p></div></div>
+      <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与资源有效性抽查。</p></div></div>
         <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
-        <label>每轮复核分享数量</label><input id="settingVerify" type="number" min="1" value="40">
+        <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
         <div class="notice compact">清晰度、已授权网盘和保存位置均使用上面的个人设置。</div>
       </section>
     </div>
@@ -122,11 +118,5 @@
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207f"></script>
+<script src="/static/app.js?v=20261207i"></script>
 </body></html>
-
-
-
-
-
-
