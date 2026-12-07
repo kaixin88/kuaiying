@@ -392,6 +392,12 @@ def coverage_of(text: str) -> list[dict]:
     upto = re.search(r"更新(?:至|到)\s*(?:第\s*)?(\d{1,3})\s*(?:集|话)", text)
     if upto:
         return [{"season": season, "start": 1, "end": int(upto.group(1))}]
+    upto = re.search(r"更(?:新)?(?:至|到)?\s*(?:第\s*)?(\d{1,3})\s*(?:集|话)", text)
+    if upto:
+        return [{"season": season, "start": 1, "end": int(upto.group(1))}]
+    upto = re.search(r"更(?:新)?(?:至|到)?\s*(\d{1,3})(?=\s*(?:[】\]\)]|$))", text)
+    if upto:
+        return [{"season": season, "start": 1, "end": int(upto.group(1))}]
     ranges = []
     for m in re.finditer(r"(?:s(\d{1,2})\s*)?(?:e|p)\s*(\d{1,3})\s*[-~至]\s*(?:s\d{1,2}\s*)?(?:e|p)\s*(\d{1,3})", text, re.I):
         a, b = int(m.group(2)), int(m.group(3))
@@ -417,6 +423,38 @@ def coverage_of(text: str) -> list[dict]:
 
 def coverage_end(item: dict) -> int:
     return max([int(x.get("end") or 0) for x in item.get("coverage") or []] or [0])
+
+
+def _transferred_coverages(db: sqlite3.Connection, sub_id: int) -> dict[str, dict[int, int]]:
+    """按清晰度记住已经转存到的最大集数，避免同一批集数被不同分享反复转存。"""
+    result: dict[str, dict[int, int]] = {}
+    rows = db.execute("""SELECT quality,coverage_json FROM resources
+      WHERE subscription_id=? AND transferred_at IS NOT NULL""", (sub_id,)).fetchall()
+    for row in rows:
+        quality = row["quality"] or ""
+        try:
+            coverage = json.loads(row["coverage_json"] or "[]")
+        except json.JSONDecodeError:
+            continue
+        for part in coverage:
+            season = int(part.get("season") or 0)
+            end = int(part.get("end") or 0)
+            by_quality = result.setdefault(quality, {})
+            by_quality[season] = max(by_quality.get(season, 0), end)
+    return result
+
+
+def _already_covered(item: dict, owned: dict[int, int]) -> bool:
+    """候选片源的集数范围是否已完整转存过；连集数都解析不出来时，已转过一次就保守跳过。"""
+    coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
+    if not coverage:
+        # 没有集数信息时，只要这一清晰度已经成功转过一次，就不再冒险重复转存。
+        return bool(owned)
+    for part in coverage:
+        season = int(part.get("season") or 0)
+        if int(part.get("end") or 0) > owned.get(season, 0):
+            return False
+    return True
 
 
 def coverage_label(coverage: list[dict] | None, title: str = "") -> str:
@@ -716,10 +754,18 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     candidates = aggregate_search(title, sub_cfg)
     active = store_resources(db, int(row["id"]), candidates, bool(cfg.get("verify_links", True)))
     saved, failed = 0, 0
+    covered = _transferred_coverages(db, int(row["id"]))
+    skipped = 0
     for quality in sub_cfg["qualities"]:
         choices = [r for r in active if r.get("quality") == quality]
-        choices.sort(key=lambda r: (coverage_end(r), r.get("size_bytes") or 0), reverse=True)
-        for item in choices:
+        if not choices:
+            continue
+        fresh = [r for r in choices if not _already_covered(r, covered.get(quality, {}))]
+        skipped += len(choices) - len(fresh)
+        if not fresh:
+            continue
+        fresh.sort(key=lambda r: (coverage_end(r), r.get("size_bytes") or 0), reverse=True)
+        for item in fresh:
             resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
                                   (int(row["id"]), item["signature"])).fetchone()
             if not resource or resource["transferred_at"]:
@@ -729,11 +775,24 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                 db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
+                effective = item.get("coverage") or coverage_of(item.get("raw_title") or "")
+                for part in effective:
+                    season = int(part.get("season") or 0)
+                    end = int(part.get("end") or 0)
+                    by_quality = covered.setdefault(quality, {})
+                    by_quality[season] = max(by_quality.get(season, 0), end)
                 record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[transfer['drive']]}")
                 break
             except Exception as exc:
                 failed += 1
                 record_activity(db, f"{title} {quality}：转存失败：{exc}")
+    if not saved and not failed:
+        if not active:
+            record_activity(db, f"{title}：本轮没有找到可用片源")
+        elif skipped:
+            record_activity(db, f"{title}：已是最新，现有片源都已转存过")
+        else:
+            record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
     db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
     db.commit()
     return {"title": title, "found": len(candidates), "active": len(active), "saved": saved, "failed": failed}
@@ -755,7 +814,68 @@ def verify_round(cfg: dict) -> int:
     return changed
 
 
+_local_run_lock = threading.Lock()
+
+
+def _acquire_run_lock():
+    """同一时间只允许一轮巡检；后台周期和网页即时触发共用此锁。"""
+    if os.name == "posix":
+        import fcntl
+        lock_path = DATA_DIR / "run.lock"
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        return ("flock", fd)
+    if not _local_run_lock.acquire(blocking=False):
+        return None
+    return ("thread", None)
+
+
+def _release_run_lock(handle) -> None:
+    if not handle:
+        return
+    kind, fd = handle
+    if kind == "flock":
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    else:
+        _local_run_lock.release()
+
+
+def trigger_run_now() -> bool:
+    """网页添加追剧后立即在后台跑一轮，不阻塞接口返回。"""
+    def worker():
+        try:
+            run_once()
+        except Exception as exc:
+            try:
+                log_activity(f"即时巡检失败：{exc}")
+            except Exception:
+                log(f"即时巡检失败：{exc}")
+
+    threading.Thread(target=worker, name="kuaiying-run-now", daemon=True).start()
+    return True
+
+
 def run_once() -> list[dict]:
+    lock = _acquire_run_lock()
+    if lock is None:
+        log("已有巡检在运行，本次触发跳过")
+        return []
+    try:
+        return _run_once_unlocked()
+    finally:
+        _release_run_lock(lock)
+
+
+def _run_once_unlocked() -> list[dict]:
     cfg = load_config()
     db = db_connect()
     try:

@@ -105,7 +105,7 @@ function renderDouban(error=''){
 }
 async function followDouban(index,button){
   const d=doubanResults[index];if(!d)return;button.disabled=true;button.textContent='正在添加…';
-  try{await api('/api/subscriptions',{method:'POST',body:{title:d.title,douban_id:d.id,cover:d.cover,meta:d.subtitle}});toast('已加入追剧，后台会自动找片源');await loadState()}
+  try{const res=await api('/api/subscriptions',{method:'POST',body:{title:d.title,douban_id:d.id,cover:d.cover,meta:d.subtitle}});toast(res.run_now?'已加入追剧，正在立即检查片源…':'已加入追剧，后台会自动找片源');await loadState();if(res.run_now)[4000,12000,30000].forEach(ms=>setTimeout(()=>loadState().catch(()=>{}),ms))}
   catch(err){toast(err.message,true);button.disabled=false;button.textContent='＋ 追剧'}
 }
 function buildFilters(){

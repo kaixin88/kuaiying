@@ -355,13 +355,15 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/subscriptions":
                 if data.get("action") == "remove":
                     core.remove_subscription(int(data["id"]))
+                    self.json({"ok": True, "run_now": False})
                 else:
                     title = str(data.get("title") or "").strip()
                     if not title:
                         raise ValueError("剧名不能为空")
-                    core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
-                                          cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""))
-                self.json({"ok": True})
+                    sub_id = core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
+                                                   cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""))
+                    core.trigger_run_now()
+                    self.json({"ok": True, "id": sub_id, "run_now": True})
             elif route == "/api/auth/logout":
                 pan = str(data.get("pan") or "")
                 if not data.get("confirm"):

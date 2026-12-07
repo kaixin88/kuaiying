@@ -83,6 +83,28 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(core.db_connect().execute(
             "SELECT COUNT(*) FROM resources WHERE subscription_id=?", (sub_id,)).fetchone()[0], 0)
 
+    def test_same_coverage_is_not_transferred_twice(self):
+        sub_id = core.add_subscription("测试剧", ["2160p", "1080p"], "quark")
+        row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        first = [
+            {"signature": "quark:a", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/a",
+             "passcode": "", "raw_title": "测试剧 2160p 更至10集", "quality": "2160p",
+             "coverage": [{"season": 1, "start": 1, "end": 10}]},
+            {"signature": "quark:b", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/b",
+             "passcode": "", "raw_title": "测试剧 2160p 更新至10集", "quality": "2160p",
+             "coverage": [{"season": 1, "start": 1, "end": 10}]},
+        ]
+        cfg = core.load_config()
+        cfg["verify_links"] = False
+        transfer = mock.Mock(return_value={"drive": "quark", "share_url": "", "passcode": "", "folder": "/快影自动追剧"})
+        with mock.patch.object(core, "aggregate_search", return_value=first), \
+             mock.patch.object(core, "save_to_drive", transfer):
+            self.assertEqual(core.run_subscription(row, cfg)["saved"], 1)
+            self.assertEqual(core.run_subscription(row, cfg)["saved"], 0)
+        self.assertEqual(transfer.call_count, 1)
+        latest = core.recent_activity(1)[0]["message"]
+        self.assertIn("已是最新", latest)
+
     def test_coverage_label_speaks_plainly(self):
         self.assertEqual(core.coverage_label(core.coverage_of("测试剧 1080p 更新至24集"), "测试剧 1080p 更新至24集"),
                          "更新至 24 集")
@@ -92,6 +114,9 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(core.coverage_of("庆余年 全2季 2019-2024 4K"), [])
         self.assertEqual(core.coverage_label(core.coverage_of("庆余年 全2季 2019-2024 4K"), "庆余年 全2季 2019-2024 4K"),
                          "全 2 季")
+        self.assertEqual(core.coverage_of("【此刻的生活2026】【4K+1080】【更12】"),
+                         [{"season": 1, "start": 1, "end": 12}])
+        self.assertEqual(core.coverage_of("更4K 高码率"), [])
 
     def test_invalid_configs_are_normalized(self):
         core.save_config({"source_drives": ["quark", "bad"], "target_drive": "bad", "qualities": ["bad"]})

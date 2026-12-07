@@ -28,7 +28,7 @@
 | 进程 | 启动命令 | 职责 |
 | --- | --- | --- |
 | 网页服务 | `kuaiying.py ui --host 0.0.0.0 --port 8765` | 静态页面 + JSON API；搜索、任务、设置、授权、目录浏览 |
-| 自动追剧 | `kuaiying.py run --daemon` | 按 `interval_minutes` 循环执行 `core.run_once()` |
+| 自动追剧 | `kuaiying.py run --daemon` | 按 `interval_minutes` 循环执行 `core.run_once()`；网页添加追剧后另起线程立即跑一轮，`data/run.lock` 保证后台与即时触发不并发 |
 | 一次性命令 | `kuaiying.py search/save/add/list/...` | 排障和脚本化，非日常入口 |
 
 调用关系：

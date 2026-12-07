@@ -119,6 +119,16 @@ class WebTests(unittest.TestCase):
         self.assertTrue(saved_blank["ok"])
         self.assertTrue(core.load_config()["ai_api_key"])
 
+    def test_add_subscription_triggers_immediate_run(self):
+        with mock.patch.object(core, "trigger_run_now") as trigger:
+            _, created = self.request("/api/subscriptions", "POST", {
+                "title": "此刻的生活", "douban_id": "36029371", "cover": "", "meta": ""})
+        self.assertTrue(created["ok"])
+        self.assertTrue(created["run_now"])
+        trigger.assert_called_once_with()
+        rows = core.list_subscriptions()
+        self.assertEqual(rows[0]["title"], "此刻的生活")
+
     def test_search_skips_when_no_drive_authorized(self):
         self.assertTrue(core.AUTH_FILE.exists())
         core.AUTH_FILE.unlink()
