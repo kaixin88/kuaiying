@@ -258,6 +258,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"title": title, "douban": douban[:20], "results": [],
                            "douban_error": douban_error, "drives": drives,
                            "resource_error": "" if drives else "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
+            elif route == "/api/search/resources/fast":
+                title = str(data.get("title") or "").strip()
+                if not title:
+                    raise ValueError("请输入剧名或影片名")
+                cfg = core.load_config()
+                drives = authorized_drives()
+                if not drives:
+                    self.json({"ok": True, "title": title, "results": [], "drives": [],
+                               "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
+                    return
+                search_cfg = dict(cfg)
+                search_cfg["source_drives"] = drives
+                try:
+                    items = [x for x in core.fast_search(title, search_cfg) if x.get("trusted")]
+                    result = build_search_results(items, cfg)
+                    resource_error = ""
+                except Exception as exc:
+                    result, resource_error = [], str(exc)
+                self.json({"ok": True, "title": title, "results": result, "drives": drives,
+                           "resource_error": resource_error})
             elif route == "/api/search/resources":
                 title = str(data.get("title") or "").strip()
                 if not title:
@@ -276,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 clean_meta = {}
                 try:
-                    items, clean_meta = core.aggregate_search(title, search_cfg, True)
+                    items, clean_meta = core.aggregate_search(title, search_cfg, True, include_fast=False)
                     result = build_search_results(items, cfg)
                     resource_error = ""
                 except Exception as exc:

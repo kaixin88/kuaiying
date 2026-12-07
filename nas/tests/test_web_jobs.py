@@ -87,16 +87,21 @@ class WebTests(unittest.TestCase):
         _, state = self.request("/api/state")
         self.assertEqual(state["config"]["source_drives"], ["quark", "guangya", "baidu"])
         candidate = {"title": "测试剧", "raw_title": "测试剧 1080p 全集", "quality": "1080p",
-                     "pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc", "passcode": ""}
+                     "pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc", "passcode": "",
+                     "trusted": True}
         with mock.patch.object(core, "aggregate_search", return_value=([candidate], {})) as aggregate, \
+             mock.patch.object(core, "fast_search", return_value=[candidate]), \
              mock.patch.object(core, "douban_search", return_value=[]), \
              mock.patch.object(web.jobs, "start_job", return_value={"id": 1, "status": "queued"}):
             _, douban_result = self.request("/api/search", "POST", {"title": "测试剧"})
             self.assertEqual(douban_result["results"], [])
             self.assertIn("douban", douban_result)
             aggregate.assert_not_called()
+            _, quick = self.request("/api/search/resources/fast", "POST", {"title": "测试剧"})
+            self.assertEqual(quick["results"][0]["quality"], "1080p")
             _, result = self.request("/api/search/resources", "POST", {"title": "测试剧"})
             self.assertEqual(result["results"][0]["quality"], "1080p")
+            self.assertFalse(aggregate.call_args.kwargs.get("include_fast", True))
             self.assertEqual(result["drives"], ["quark"])
             _, created = self.request("/api/jobs", "POST", {"id": result["results"][0]["id"],
                 "title": "测试剧", "action": "download", "drive": "quark", "cleanup": True})

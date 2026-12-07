@@ -92,24 +92,58 @@ $('searchForm').onsubmit=async e=>{
     renderDouban(data.douban_error||'');
     $('resultArea').classList.remove('hidden');$('searchLoading').classList.add('hidden');$('searchBtn').disabled=false;
     buildFilters();renderResourceLoading();
-    try{
-      const res=await api('/api/search/resources',{method:'POST',body:{title}});
+    let fastDone=false,fullDone=false,fullNote='';
+    const fastReq=api('/api/search/resources/fast',{method:'POST',body:{title}}).then(quick=>{
       if(seq!==searchSeq)return;
-      searchResults=res.results||[];searchDrives=res.drives||searchDrives;searchCleanMeta=res.clean_meta||{};
-      buildFilters();renderResults(res.resource_error||'');
-    }catch(err){
+      fastDone=true;
+      if(quick.drives)searchDrives=quick.drives;
+      if((quick.results||[]).length){
+        searchResults=mergeResourceResults(quick.results,searchResults);buildFilters();
+        if(fullDone)fullNote='';
+        renderResults(fullDone?fullNote:`已找到 ${quick.results.length} 条片源，正在补全更多…`);
+      }else if(fullDone&&!searchResults.length)renderResults(fullNote);
+    }).catch(()=>{
       if(seq!==searchSeq)return;
-      searchResults=[];buildFilters();renderResults(err.message||'网盘资源搜索失败');
-    }
+      fastDone=true;
+      if(fullDone&&!searchResults.length)renderResults(fullNote||'网盘资源搜索失败');
+    });
+    const fullReq=api('/api/search/resources',{method:'POST',body:{title}}).then(res=>{
+      if(seq!==searchSeq)return;
+      fullDone=true;searchDrives=res.drives||searchDrives;searchCleanMeta=res.clean_meta||{};
+      if((res.results||[]).length){
+        searchResults=mergeResourceResults(searchResults,res.results);buildFilters();
+        fullNote=res.resource_error||'';renderResults(fullNote);
+      }else if(searchResults.length){
+        fullNote=res.resource_error||'网盘资源补全失败，先展示已找到的片源';renderResults(fullNote);
+      }else{
+        fullNote=res.resource_error||'聚合结果暂时为空，正在尝试直连片源…';
+        if(fastDone){buildFilters();renderResults(fullNote)}
+        else renderResourceLoading(fullNote);
+      }
+    }).catch(err=>{
+      if(seq!==searchSeq)return;
+      fullDone=true;
+      if(searchResults.length){fullNote='网盘资源补全失败，先展示已找到的片源';renderResults(fullNote)}
+      else{fullNote=err.message||'网盘资源搜索失败';if(fastDone){buildFilters();renderResults(fullNote)}else renderResourceLoading(fullNote)}
+    });
+    await Promise.allSettled([fastReq,fullReq]);
   }catch(err){
     if(seq!==searchSeq)return;
     toast(err.message,true);$('searchLoading').classList.add('hidden');$('welcome').classList.remove('hidden');$('searchBtn').disabled=false;
   }
 };
-function renderResourceLoading(){
-  $('resultCount').textContent='豆瓣结果已返回，正在查找网盘资源…';
+function renderResourceLoading(message='豆瓣结果已返回，正在查找网盘资源…'){
+  $('resultCount').textContent=message;
   $('results').innerHTML='<div class="empty resource-loading"><span class="spinner"></span><b>正在查找网盘资源</b><p>豆瓣影片已经可以看了，片源会随后显示。</p></div>';
   $('noFiltered').classList.add('hidden');$('resourceEmpty').classList.add('hidden');
+}
+function mergeResourceResults(){
+  const seen=new Set(),out=[],rank={'2160p':0,'1080p':1,'720p':2};
+  for(const group of arguments)for(const item of group||[]){
+    const key=[item.pan||'',item.share_url||'',item.coverage_label||''].join('|');
+    if(seen.has(key))continue;seen.add(key);out.push(item);
+  }
+  out.sort((a,b)=>(rank[a.quality]??9)-(rank[b.quality]??9));return out;
 }
 function subscriptionOf(d){const subs=appState.subscriptions||[];if(d.id)return subs.find(s=>String(s.douban_id||'')===String(d.id));return subs.find(s=>s.title===d.title)}
 function isSubscribed(d){return !!subscriptionOf(d)}

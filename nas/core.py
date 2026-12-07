@@ -767,7 +767,22 @@ def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]
     return list(best.values())
 
 
-def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: str = ""):
+def fast_search(title: str, cfg: dict, douban_id: str = "") -> list[dict]:
+    """只取内部片源 Provider 的快速结果，先让页面有片可看；Pansou 由后续请求补全。"""
+    if not cfg.get("kuaisou_enabled", True):
+        return []
+    import kuaisou
+    rows = []
+    for row in kuaisou.search(title, douban_id, cfg):
+        if row["pan_type"] in cfg["source_drives"] and row.get("quality") in cfg["qualities"]:
+            rows.append(row)
+    rows = dedupe_candidates(rows, str(cfg.get("target_drive") or ""))
+    rows.sort(key=candidate_sort_key)
+    return rows
+
+
+def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: str = "",
+                     include_fast: bool = True):
     """先查内部片源 Provider，再查 Pansou 聚合；失败或空结果自动降级。
 
     确定性去重永远先跑；可选 AI 清洗只在配置了接口后做软过滤。
@@ -776,7 +791,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
     errors = []
     kuaisou_count = 0
     kuaisou_error = ""
-    if cfg.get("kuaisou_enabled", True):
+    if include_fast and cfg.get("kuaisou_enabled", True):
         try:
             import kuaisou
             for row in kuaisou.search(title, douban_id, cfg):
@@ -796,12 +811,12 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                     found.setdefault(row["signature"], row)
             available = {r.get("quality") for r in found.values() if r["pan_type"] in cfg["source_drives"]}
             # 快搜开启时始终补查 Pansou，避免快搜只有一两条就提前截断。
-            if not cfg.get("kuaisou_enabled", True) and found and set(cfg["qualities"]).issubset(available):
+            if not (include_fast and cfg.get("kuaisou_enabled", True)) and found and set(cfg["qualities"]).issubset(available):
                 break
         except Exception as exc:  # 单服务失败不阻断后续服务
             errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
             continue
-    if not services and not cfg.get("kuaisou_enabled", True):
+    if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
         raise RuntimeError("请先在设置中添加至少一个聚合搜索服务")
     if not found and errors:
         log("部分聚合服务不可用：" + "；".join(errors))
