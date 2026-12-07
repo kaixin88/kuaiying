@@ -19,7 +19,7 @@ def _candidate(source="pansou:meitizy", quality="2160p", size=100, coverage=None
         "coverage": coverage or [{"season": 1, "start": 1, "end": 6}],
         "size_bytes": size,
         "source": source,
-        "source_label": "快搜优选" if source == "kuaisou" else "Pansou · meitizy",
+        "source_label": "快搜" if source == "kuaisou" else "Pansou · meitizy",
     }
 
 
@@ -38,7 +38,7 @@ class KuaiSouTests(unittest.TestCase):
         }
         row = kuaisou.normalize_resource(item, resource)
         self.assertEqual(row["source"], "kuaisou")
-        self.assertEqual(row["source_label"], "快搜优选")
+        self.assertEqual(row["source_label"], "快搜")
         self.assertEqual(row["quality"], "2160p")
         self.assertEqual(row["coverage"][0]["end"], 18)
         self.assertEqual(row["file_count"], 16)
@@ -71,7 +71,6 @@ class KuaiSouTests(unittest.TestCase):
         q = _candidate("kuaisou", "1080p", 50)
         p = _candidate("pansou:meitizy", "2160p", 100)
         self.assertLess(core.candidate_sort_key(p), core.candidate_sort_key(q))
-        self.assertLess(core.candidate_sort_key(q, True), core.candidate_sort_key(p, True))
 
     def test_dedupe_prefers_kuaisou_for_same_quality(self):
         ks = _candidate("kuaisou", "2160p", 10)
@@ -84,8 +83,7 @@ class KuaiSouTests(unittest.TestCase):
         return {
             "source_drives": ["quark"], "target_drive": "quark",
             "qualities": ["2160p", "1080p"], "search_services": ["http://pansou"],
-            "kuaisou_enabled": True, "kuaisou_first": True,
-            "kuaisou_strict_priority": False, "ai_clean_enabled": False,
+            "kuaisou_enabled": True, "ai_clean_enabled": False,
             "request_timeout": 10,
         }
 

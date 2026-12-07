@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207aa">
+<link rel="stylesheet" href="/static/style.css?v=20261207ab">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -91,8 +91,6 @@
               <label>需要的清晰度</label><div class="check-row">
                 <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
               </div>
-              <label class="switch-line"><span><b>快搜优选</b><small>优先使用影视快搜的 2160p / 1080p 片源；同清晰度排在最前，Pansou 继续兜底</small></span><input id="settingKuaiSou" type="checkbox" role="switch"></label>
-              <label class="switch-line"><span><b>快搜严格置顶</b><small>开启后，快搜资源排在所有其它来源前面；关闭时仍先按清晰度排序</small></span><input id="settingKuaiSouStrict" type="checkbox" role="switch"></label>
             </section>
             <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
               <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
@@ -165,5 +163,5 @@
   <div class="modal-actions"><button id="cleanSubBtn" class="soft" type="button">清洗重复集</button><button class="primary" type="button" data-close="subDialog">关闭</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207aa"></script>
+<script src="/static/app.js?v=20261207ab"></script>
 </body></html>

@@ -30,16 +30,13 @@ SOURCE_KUAISOU = "kuaisou"
 
 
 def source_priority(item: dict) -> int:
-    """快搜优选排在其它聚合来源前面；同清晰度内生效。"""
+    """同清晰度内，快搜源排在其它聚合来源前面。"""
     return 0 if str(item.get("source") or "") == SOURCE_KUAISOU else 1
 
 
-def candidate_sort_key(item: dict, strict_kuaisou: bool = False) -> tuple:
+def candidate_sort_key(item: dict) -> tuple:
     quality = QUALITY_RANK.get(item.get("quality") or "", 9)
-    source = source_priority(item)
-    if strict_kuaisou:
-        return (source, quality, -coverage_end(item), -(item.get("size_bytes") or 0))
-    return (quality, source, -coverage_end(item), -(item.get("size_bytes") or 0))
+    return (quality, source_priority(item), -coverage_end(item), -(item.get("size_bytes") or 0))
 
 
 def pansou_source(raw: str) -> tuple[str, str]:
@@ -58,8 +55,6 @@ DEFAULT_CONFIG = {
     "kuaisou_base_url": "https://kuaisou.us.ci",
     "kuaisou_timeout": 20,
     "kuaisou_cache_seconds": 600,
-    "kuaisou_first": True,
-    "kuaisou_strict_priority": False,
     "kuaisou_max_items": 3,
     "save_root": "/快影自动追剧",
     "interval_minutes": 60,
@@ -126,8 +121,6 @@ def load_config() -> dict:
     cfg["ai_min_candidates"] = max(1, int(cfg.get("ai_min_candidates") or 3))
     cfg["ai_timeout"] = max(10, int(cfg.get("ai_timeout") or 30))
     cfg["kuaisou_enabled"] = bool(cfg.get("kuaisou_enabled", True))
-    cfg["kuaisou_first"] = bool(cfg.get("kuaisou_first", True))
-    cfg["kuaisou_strict_priority"] = bool(cfg.get("kuaisou_strict_priority", False))
     cfg["kuaisou_base_url"] = str(cfg.get("kuaisou_base_url") or "https://kuaisou.us.ci").rstrip("/")
     cfg["kuaisou_timeout"] = max(8, int(cfg.get("kuaisou_timeout") or 20))
     cfg["kuaisou_cache_seconds"] = max(30, int(cfg.get("kuaisou_cache_seconds") or 600))
@@ -775,7 +768,7 @@ def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]
 
 
 def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: str = ""):
-    """快搜优选先查，再查 Pansou 聚合；失败或空结果自动降级。
+    """先查内部片源 Provider，再查 Pansou 聚合；失败或空结果自动降级。
 
     确定性去重永远先跑；可选 AI 清洗只在配置了接口后做软过滤。
     """
@@ -792,8 +785,8 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                     kuaisou_count += 1
         except Exception as exc:
             kuaisou_error = str(exc)
-            errors.append(f"快搜优选: {exc}")
-            log(f"快搜优选不可用，回退 Pansou：{exc}")
+            errors.append(f"快搜源: {exc}")
+            log(f"快搜源不可用，回退 Pansou：{exc}")
     services = cfg.get("search_services") or []
     for service in services:
         try:
@@ -823,7 +816,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                    "dropped": 0, "error": ""}}
     merged, ai_meta = ai.clean_candidates(title, merged, cfg)
     meta["ai"] = ai_meta
-    merged.sort(key=lambda x: candidate_sort_key(x, bool(cfg.get("kuaisou_strict_priority"))))
+    merged.sort(key=candidate_sort_key)
     return (merged, meta) if with_meta else merged
 
 
@@ -929,7 +922,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         pool.extend([r for r in active if r.get("quality") == quality])
     skipped = len(pool) - len([r for r in pool if not _already_covered(r, owned)])
     pool = [r for r in pool if not _already_covered(r, owned)]
-    pool.sort(key=lambda r: candidate_sort_key(r, bool(cfg.get("kuaisou_strict_priority"))))
+    pool.sort(key=candidate_sort_key)
     for item in pool:
         quality = item.get("quality") or ""
         resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",

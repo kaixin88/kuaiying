@@ -1,4 +1,4 @@
-"""快搜（kuaisou.us.ci）优选片源 Provider。
+"""内部影视片源 Provider。
 
 快搜不是 Pansou 的频道，接口也不是 Pansou 的 /api/search：
   1. GET /v1/catalog/search?kw=剧名  取豆瓣条目
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 import core
 
 SOURCE = "kuaisou"
-SOURCE_LABEL = "快搜优选"
+SOURCE_LABEL = "快搜"
 _CACHE: dict[str, tuple[float, object]] = {}
 _LOCK = threading.Lock()
 

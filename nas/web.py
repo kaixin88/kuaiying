@@ -60,6 +60,10 @@ def public_config(cfg: dict) -> dict:
     value["ai_api_key"] = ""
     value["ai_api_key_set"] = bool(key)
     value["ai_ready"] = ai.configured(cfg)
+    value["search_ready"] = bool(cfg.get("search_services") or cfg.get("kuaisou_enabled"))
+    for name in list(value):
+        if name.startswith("kuaisou_"):
+            value.pop(name, None)
     return value
 
 
@@ -84,8 +88,7 @@ def state_payload() -> dict:
             "activity": core.list_activity()}
 
 
-def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
-                      strict_kuaisou: bool = False) -> list[dict]:
+def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8) -> list[dict]:
     """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。"""
     now = time.time()
     items = items[:limit]
@@ -117,7 +120,7 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
         for future in as_completed(futures):
             if future.result():
                 kept.append(futures[future])
-    kept.sort(key=lambda x: core.candidate_sort_key(x, strict_kuaisou))
+    kept.sort(key=core.candidate_sort_key)
     return kept
 
 
@@ -242,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
                             resource_error = str(exc)
                 items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
                 if cfg.get("verify_links", True):
-                    items = verify_candidates(items, strict_kuaisou=bool(cfg.get("kuaisou_strict_priority")))
+                    items = verify_candidates(items)
                 else:
                     items = items[:100]
                 result = []
@@ -315,8 +318,7 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
                            "download_root", "cleanup_after_download", "interval_minutes", "verify_sample",
                            "auto_clean_partials", "partial_min_age_hours", "ai_base_url", "ai_model",
-                           "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout",
-                           "kuaisou_enabled", "kuaisou_strict_priority"}
+                           "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
                 for key in allowed:
                     if key not in data:
                         continue
@@ -325,8 +327,7 @@ class Handler(BaseHTTPRequestHandler):
                         value = value if isinstance(value, list) else []
                     elif key == "search_services":
                         value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
-                    elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled",
-                                 "kuaisou_enabled", "kuaisou_strict_priority"):
+                    elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
                         value = bool(value)
                     elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",
                                  "ai_min_candidates", "ai_timeout"):
