@@ -19,6 +19,7 @@ import auth
 import baidu_auth
 import core
 import jobs
+import library
 import maintenance
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -176,6 +177,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route == "/api/state":
                 self.json(state_payload())
+            elif route == "/api/subscription":
+                sub_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
+                if not sub_id:
+                    raise ValueError("缺少追剧编号")
+                data = library.detail(sub_id, refresh=True)
+                summary = next((x for x in core.list_subscriptions() if int(x["id"]) == sub_id), {})
+                self.json({"ok": True, "subscription": summary or data["subscription"],
+                           "files": data["files"], "summary": data["summary"]})
             elif route == "/api/jobs":
                 self.json({"jobs": core.list_transfer_jobs()})
             elif route == "/api/fs":
@@ -361,9 +370,17 @@ class Handler(BaseHTTPRequestHandler):
                     if not title:
                         raise ValueError("剧名不能为空")
                     sub_id = core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
-                                                   cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""))
+                                                   cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""),
+                                                   episode_total=core.douban_episode_total(str(data.get("douban_id") or "")))
                     core.trigger_run_now()
                     self.json({"ok": True, "id": sub_id, "run_now": True})
+            elif route == "/api/subscription/clean":
+                sub_id = int(data.get("id") or 0)
+                if not sub_id:
+                    raise ValueError("缺少追剧编号")
+                if not data.get("confirm"):
+                    raise ValueError("请确认后再清理重复集")
+                self.json({"ok": True, "result": library.clean(sub_id)})
             elif route == "/api/auth/logout":
                 pan = str(data.get("pan") or "")
                 if not data.get("confirm"):

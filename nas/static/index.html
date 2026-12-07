@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207s">
+<link rel="stylesheet" href="/static/style.css?v=20261207w">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -60,15 +60,15 @@
   </div>
 </section>
 <section id="page-tasks" class="page active">
-  <div class="page-title"><div><h1>我的追剧</h1><p>追剧进度和下载任务都在这。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
+  <div class="page-title"><div><h1>我的追剧</h1><p>每部剧收了多少集、存在网盘还是 NAS 本地，一眼看清。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
   <section class="panel">
-    <div class="section-head"><div><h2>下载与转存</h2><p>按进度显示，下载完成后可在这里找到本地文件。</p></div></div>
-    <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
-    <div id="jobs" class="job-list"></div>
+    <div class="section-head"><div><h2>追剧进度</h2><p>点卡片查看网盘端和本地的文件列表；同一集只保留一份。</p></div></div>
+    <div id="subs" class="sub-grid"></div>
   </section>
   <section class="panel">
-    <div class="section-head"><div><h2>追剧进度</h2><p>显示已更新到第几集；已经收全的显示全集。</p></div></div>
-    <div id="subs" class="sub-list"></div>
+    <div class="section-head"><div><h2>下载与转存</h2><p>手动下载和自动追剧的转存记录都在这里。</p></div></div>
+    <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
+    <div id="jobs" class="job-list"></div>
   </section>
   <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
 </section>
@@ -153,6 +153,15 @@
  <div class="fs-toolbar"><button id="fsUp" class="soft" type="button">↑ 上一级</button><input id="fsNewName" placeholder="新文件夹名称"><button id="fsMkdir" class="soft" type="button">新建</button></div>
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
+<dialog id="subDialog" class="modal sub-modal">
+  <button type="button" class="modal-close" data-close="subDialog">×</button>
+  <h2 id="subDialogTitle">追剧详情</h2>
+  <p id="subDialogMeta" class="muted"></p>
+  <div id="subSummary" class="sub-summary"></div>
+  <div class="segmented sub-file-tabs"><button class="active" data-file-location="all">全部文件</button><button data-file-location="cloud">网盘端 <span id="cloudFileCount">0</span></button><button data-file-location="local">本地 <span id="localFileCount">0</span></button></div>
+  <div id="subFiles" class="sub-files"></div>
+  <div class="modal-actions"><button id="cleanSubBtn" class="soft" type="button">清洗重复集</button><button class="primary" type="button" data-close="subDialog">关闭</button></div>
+</dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207s"></script>
+<script src="/static/app.js?v=20261207w"></script>
 </body></html>

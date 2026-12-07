@@ -120,7 +120,8 @@ class WebTests(unittest.TestCase):
         self.assertTrue(core.load_config()["ai_api_key"])
 
     def test_add_subscription_triggers_immediate_run(self):
-        with mock.patch.object(core, "trigger_run_now") as trigger:
+        with mock.patch.object(core, "trigger_run_now") as trigger, \
+             mock.patch.object(core, "douban_episode_total", return_value=30):
             _, created = self.request("/api/subscriptions", "POST", {
                 "title": "此刻的生活", "douban_id": "36029371", "cover": "", "meta": ""})
         self.assertTrue(created["ok"])

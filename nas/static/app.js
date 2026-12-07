@@ -150,24 +150,90 @@ function renderJobs(){
   updateBadge();
   const items=jobs.filter(x=>taskFilter==='all'||(taskFilter==='active'?active.includes(x):x.status===taskFilter));
   $('jobs').innerHTML=items.length?items.map(j=>{
-    const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=Math.max(0,Math.min(100,j.progress||0));
-    const meta=[j.quality||'清晰度未知',j.episode_label,`${PAN[j.source_pan]?.name||esc(j.source_pan)} → ${PAN[j.target_drive]?.name||esc(j.target_drive)}`,j.action==='download'?'下载到 NAS':'转存',timeText(j.created_at)].filter(Boolean).join(' · ');
-    return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有任务</b><p>去「搜剧」找资源，点转存或下载后就能看到进度。</p></div>';
+    const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=j.status==='completed'?100:Math.max(0,Math.min(100,j.progress||0));
+    const flow=j.action==='download'?`${PAN[j.source_pan]?.name||esc(j.source_pan)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
+    const meta=[j.quality,j.episode_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.created_at)].filter(Boolean).join(' · ');
+    return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
   $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async()=>{try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(e){toast(e.message,true)}});
 }
 async function refreshJobs(){try{const d=await api('/api/jobs');appState.jobs=d.jobs||[];renderJobs()}catch(e){}}
 $('refreshJobs').onclick=refreshJobs;
 $('taskFilters').querySelectorAll('button').forEach(b=>b.onclick=()=>{taskFilter=b.dataset.status;$('taskFilters').querySelectorAll('button').forEach(x=>x.classList.toggle('active',x===b));renderJobs()});
+let subDetail=null, subFileLocation='all';
+
+function episodeText(file){
+  if(!file.episode) return '正片';
+  return `第 ${String(file.episode).padStart(2,'0')} 集`;
+}
+
 function renderSubs(){
   const subs=appState.subscriptions||[];
+  $('subs').classList.toggle('single',subs.length===1);
   $('subs').innerHTML=subs.length?subs.map(s=>{
     const cover=s.cover?`<img class="sub-cover" src="${esc(s.cover)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('broken')">`:'<span class="sub-cover placeholder">影</span>';
-    const label=s.episode_label||'等待首次检查';
-    const cls=s.episode_full?'full':'';
-    return `<article class="sub-row">${cover}<div class="sub-info"><div class="sub-title"><h3>${esc(s.title)}</h3><span class="tag episode ${cls}">${esc(label)}</span></div><p>已找到 ${s.resources||0} 条可用资源</p><p class="muted">上次检查：${esc(timeText(s.last_run_at)||'尚未检查')}</p></div><div class="sub-actions"><button class="text-btn" data-sub-search="${esc(s.title)}">找片</button><button class="text-btn danger" data-remove-sub="${s.id}">移除</button></div></article>`}).join(''):'<div class="empty"><b>还没有追剧</b><p>在「搜剧」的豆瓣影片右侧点「＋ 追剧」，后台会按你的设置持续查找。</p></div>';
-  $('subs').querySelectorAll('[data-remove-sub]').forEach(b=>b.onclick=async()=>{try{await api('/api/subscriptions',{method:'POST',body:{action:'remove',id:b.dataset.removeSub}});await loadState();toast('已移除追剧，网盘文件未删除')}catch(e){toast(e.message,true)}});
-  $('subs').querySelectorAll('[data-sub-search]').forEach(b=>b.onclick=()=>{switchTab('search');$('q').value=b.dataset.subSearch;$('searchForm').requestSubmit()});
+    const total=Number(s.episode_total||0),owned=Number(s.episode_owned||0);
+    const progress=total?Math.min(100,Math.round(owned*100/total)):0;
+    const status=esc(s.status_label||'等待首次检查');
+    return `<article class="sub-card ${s.episode_full?'is-full':''}" data-sub-open="${s.id}">
+      ${cover}
+      <div class="sub-main">
+        <div class="sub-heading"><h3>${esc(s.title)}</h3><span class="status-pill ${s.episode_full?'full':''}">${status}</span></div>
+        <div class="sub-progress"><i style="width:${progress}%"></i></div>
+        <div class="sub-counts"><strong>${owned}</strong>${total?`<span>/ ${total} 集</span>`:'<span> 集已入库</span>'}${total&&owned<total?`<span class="sub-gap">还差 ${total-owned} 集</span>`:''}</div>
+        <div class="sub-storage"><span class="storage-chip cloud">网盘端 ${Number(s.cloud_count||0)} 集</span><span class="storage-chip local">本地 ${Number(s.local_count||0)} 集</span></div>
+        <p class="muted sub-last">上次检查：${esc(timeText(s.last_run_at)||'尚未检查')}</p>
+      </div>
+      <div class="sub-actions"><button class="soft" type="button" data-sub-open="${s.id}">查看文件</button><button class="text-btn" type="button" data-sub-search="${esc(s.title)}">找片</button><button class="text-btn danger" type="button" data-remove-sub="${s.id}">移除</button></div>
+    </article>`}).join(''):'<div class="empty"><b>还没有追剧</b><p>在「搜剧」的豆瓣影片右侧点「＋ 追剧」，后台会按你的设置持续查找。</p></div>';
+  $('subs').querySelectorAll('[data-sub-open]').forEach(el=>el.onclick=e=>{e.stopPropagation();openSub(Number(el.dataset.subOpen))});
+  $('subs').querySelectorAll('[data-remove-sub]').forEach(b=>b.onclick=async e=>{e.stopPropagation();try{await api('/api/subscriptions',{method:'POST',body:{action:'remove',id:b.dataset.removeSub}});await loadState();toast('已移除追剧，网盘文件未删除')}catch(err){toast(err.message,true)}});
+  $('subs').querySelectorAll('[data-sub-search]').forEach(b=>b.onclick=e=>{e.stopPropagation();switchTab('search');$('q').value=b.dataset.subSearch;$('searchForm').requestSubmit()});
 }
+
+async function openSub(id){
+  subDetail=null;subFileLocation='all';
+  document.querySelectorAll('#subDialog [data-file-location]').forEach(x=>x.classList.toggle('active',x.dataset.fileLocation==='all'));
+  $('subDialogTitle').textContent='追剧详情';$('subDialogMeta').textContent='正在读取网盘和本地文件…';
+  $('subSummary').innerHTML='';$('subFiles').innerHTML='<div class="empty"><b>正在整理文件</b><p>NAS 正在扫描网盘端和本地目录。</p></div>';
+  if(!$('subDialog').open)$('subDialog').showModal();
+  try{
+    const data=await api(`/api/subscription?id=${id}`);
+    subDetail=data;renderSubDetail();
+  }catch(err){$('subFiles').innerHTML=`<div class="empty"><b>读取失败</b><p>${esc(err.message)}</p></div>`}
+}
+
+function renderSubDetail(){
+  if(!subDetail)return;
+  const s=subDetail.subscription||{},files=subDetail.files||[];
+  const total=Number(s.episode_total||0),owned=Number(s.episode_owned||0);
+  $('subDialogTitle').textContent=s.title||'追剧详情';
+  $('subDialogMeta').textContent=[s.status_label||'',s.meta||''].filter(Boolean).join(' · ');
+  $('subSummary').innerHTML=`<div><strong>${owned}</strong><span>${total?` / ${total} 集`:' 集已入库'}</span></div><p>网盘端 ${Number(s.cloud_count||0)} 集 · 本地 ${Number(s.local_count||0)} 集<br>同一集只保留一份；下次有新集才再转存，不会重复已收的集。</p>`;
+  $('cloudFileCount').textContent=files.filter(x=>x.location==='cloud').length;
+  $('localFileCount').textContent=files.filter(x=>x.location==='local').length;
+  $('cleanSubBtn').classList.toggle('hidden',Number(subDetail.summary?.duplicates||0)===0);
+  const shown=files.filter(x=>subFileLocation==='all'||x.location===subFileLocation);
+  $('subFiles').innerHTML=shown.length?shown.map(f=>{
+    const ep=episodeText(f),loc=f.location==='cloud'?'网盘端':'本地';
+    return `<div class="sub-file-row"><div class="sub-file-ep">${esc(ep)}</div><div class="sub-file-main"><b>${esc(f.name)}</b><span>${esc(f.path)}</span></div><div class="sub-file-side"><span class="storage-chip ${f.location}">${loc}</span><small>${bytes(f.size_bytes)}</small></div></div>`
+  }).join(''):'<div class="empty"><b>这个位置还没有文件</b><p>有新集转存或下载后，会在这里按集列出。</p></div>';
+}
+
+$('subDialog').addEventListener('click',e=>{if(e.target===$('subDialog'))$('subDialog').close()});
+document.querySelectorAll('#subDialog [data-file-location]').forEach(b=>b.onclick=()=>{
+  subFileLocation=b.dataset.fileLocation;
+  document.querySelectorAll('#subDialog [data-file-location]').forEach(x=>x.classList.toggle('active',x===b));
+  renderSubDetail();
+});
+$('cleanSubBtn').onclick=async()=>{
+  if(!subDetail)return;
+  const id=subDetail.subscription.id;
+  if(!confirm('会保留每集体积最大/清晰度最高的一份，删除网盘端重复文件和空目录，确定继续？'))return;
+  $('cleanSubBtn').disabled=true;$('cleanSubBtn').textContent='清洗中…';
+  try{const data=await api('/api/subscription/clean',{method:'POST',body:{id,confirm:true}});toast(`清理完成：删除 ${data.result.removed.removed||0} 个重复文件`);await openSub(Number(id));await loadState()}
+  catch(err){toast(err.message,true)}
+  finally{$('cleanSubBtn').disabled=false;$('cleanSubBtn').textContent='清洗重复集'}
+};
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
   const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};

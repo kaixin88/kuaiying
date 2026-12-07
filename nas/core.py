@@ -180,7 +180,23 @@ def db_connect() -> sqlite3.Connection:
       id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL UNIQUE,
       enabled INTEGER NOT NULL DEFAULT 1, qualities_json TEXT,
       target_drive TEXT, last_run_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      douban_id TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT ''
+      douban_id TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '',
+      episode_total INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS subscription_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subscription_id INTEGER NOT NULL,
+      location TEXT NOT NULL,
+      drive TEXT NOT NULL DEFAULT '',
+      path TEXT NOT NULL,
+      name TEXT NOT NULL,
+      season INTEGER NOT NULL DEFAULT 1,
+      episode INTEGER NOT NULL DEFAULT 0,
+      quality TEXT NOT NULL DEFAULT '',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(subscription_id,location,path),
+      FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
     );
     CREATE TABLE IF NOT EXISTS resources (
       id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id INTEGER NOT NULL,
@@ -217,6 +233,8 @@ def db_connect() -> sqlite3.Connection:
     for name in ("douban_id", "cover", "meta"):
         if name not in columns:
             db.execute(f"ALTER TABLE subscriptions ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    if "episode_total" not in columns:
+        db.execute("ALTER TABLE subscriptions ADD COLUMN episode_total INTEGER NOT NULL DEFAULT 0")
     resource_columns = {r["name"] for r in db.execute("PRAGMA table_info(resources)")}
     if "transferred_at" not in resource_columns:
         db.execute("ALTER TABLE resources ADD COLUMN transferred_at TEXT")
@@ -252,17 +270,20 @@ def list_resources(limit: int = 300) -> list[dict]:
 
 
 def add_subscription(title: str, qualities: list[str] | None = None, target_drive: str | None = None,
-                     douban_id: str = "", cover: str = "", meta: str = "") -> int:
+                     douban_id: str = "", cover: str = "", meta: str = "",
+                     episode_total: int = 0) -> int:
     title = title.strip()
     if not title:
         raise ValueError("剧名不能为空")
     db = db_connect()
-    cur = db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive,douban_id,cover,meta) "
-                     "VALUES (?,?,?,?,?,?) "
+    cur = db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive,douban_id,cover,meta,episode_total) "
+                     "VALUES (?,?,?,?,?,?,?) "
                      "ON CONFLICT(title) DO UPDATE SET enabled=1,qualities_json=excluded.qualities_json,"
-                     "target_drive=excluded.target_drive,douban_id=excluded.douban_id,cover=excluded.cover,meta=excluded.meta",
+                     "target_drive=excluded.target_drive,douban_id=excluded.douban_id,cover=excluded.cover,"
+                     "meta=excluded.meta,episode_total=CASE WHEN excluded.episode_total>0 "
+                     "THEN excluded.episode_total ELSE subscriptions.episode_total END",
                      (title, json.dumps(qualities, ensure_ascii=False) if qualities else None, target_drive,
-                      douban_id.strip(), cover.strip(), meta.strip()))
+                      douban_id.strip(), cover.strip(), meta.strip(), int(episode_total or 0)))
     db.commit()
     row = db.execute("SELECT id FROM subscriptions WHERE title=?", (title,)).fetchone()
     record_activity(db, f"已添加追剧：{title}")
@@ -277,6 +298,28 @@ def list_subscriptions() -> list[dict]:
     out = []
     for row in rows:
         item = dict(row)
+        total = int(item.get("episode_total") or 0)
+        if not total and item.get("douban_id"):
+            total = douban_episode_total(str(item["douban_id"]))
+            if total:
+                db.execute("UPDATE subscriptions SET episode_total=? WHERE id=?", (total, int(row["id"])))
+                db.commit()
+                item["episode_total"] = total
+        if not total:
+            match = re.search(r"(?:共|全)\s*(\d{1,3})\s*集", str(item.get("meta") or ""))
+            total = int(match.group(1)) if match else 0
+            item["episode_total"] = total
+        keys, cloud_count, local_count = set(), 0, 0
+        for f in db.execute("""SELECT location,season,episode,id FROM subscription_files
+          WHERE subscription_id=?""", (int(row["id"]),)):
+            loc = f["location"]
+            if loc == "cloud":
+                cloud_count += 1
+            elif loc == "local":
+                local_count += 1
+            key = (int(f["season"] or 1), int(f["episode"] or 0)) if f["episode"] else ("file", f["id"])
+            keys.add(key)
+        owned = len(keys)
         labels, end = [], 0
         for r in db.execute("SELECT raw_title,coverage_json FROM resources "
                             "WHERE subscription_id=? AND availability='active' ORDER BY id DESC",
@@ -287,9 +330,28 @@ def list_subscriptions() -> list[dict]:
                 coverage = []
             labels.append(coverage_label(coverage, r["raw_title"] or ""))
             end = max(end, coverage_end({"coverage": coverage}))
-        full = any(x.startswith("全") for x in labels)
+        if not owned:
+            owned = end
+        if total:
+            full = owned >= total
+        else:
+            full = bool(end and end < 999 and owned >= end)
+        if total and owned:
+            status = f"全集 {owned}" if owned >= total else f"追剧中 {owned}/{total}"
+        elif total:
+            status = f"等待首集 · 共 {total} 集"
+        elif owned:
+            status = f"追剧中 · 已收 {owned} 集"
+        else:
+            status = "等待首次检查"
         item["episode_end"] = end
         item["episode_full"] = full
+        item["episode_owned"] = owned
+        item["episode_total"] = total
+        item["status_label"] = status
+        item["progress_pct"] = min(100, round(owned * 100 / total)) if total else 0
+        item["cloud_count"] = cloud_count
+        item["local_count"] = local_count
         item["episode_label"] = (f"全 {end} 集" if end and end < 999 else "全集") if full else (
             f"更新至 {end} 集" if end else "")
         out.append(item)
@@ -425,13 +487,12 @@ def coverage_end(item: dict) -> int:
     return max([int(x.get("end") or 0) for x in item.get("coverage") or []] or [0])
 
 
-def _transferred_coverages(db: sqlite3.Connection, sub_id: int) -> dict[str, dict[int, int]]:
-    """按清晰度记住已经转存到的最大集数，避免同一批集数被不同分享反复转存。"""
-    result: dict[str, dict[int, int]] = {}
-    rows = db.execute("""SELECT quality,coverage_json FROM resources
+def _transferred_coverages(db: sqlite3.Connection, sub_id: int) -> dict[int, int]:
+    """记住已经转存到的最大集数；跨清晰度统一去重，避免同一集存两份。"""
+    result: dict[int, int] = {}
+    rows = db.execute("""SELECT coverage_json FROM resources
       WHERE subscription_id=? AND transferred_at IS NOT NULL""", (sub_id,)).fetchall()
     for row in rows:
-        quality = row["quality"] or ""
         try:
             coverage = json.loads(row["coverage_json"] or "[]")
         except json.JSONDecodeError:
@@ -439,8 +500,7 @@ def _transferred_coverages(db: sqlite3.Connection, sub_id: int) -> dict[str, dic
         for part in coverage:
             season = int(part.get("season") or 0)
             end = int(part.get("end") or 0)
-            by_quality = result.setdefault(quality, {})
-            by_quality[season] = max(by_quality.get(season, 0), end)
+            result[season] = max(result.get(season, 0), end)
     return result
 
 
@@ -576,6 +636,38 @@ def douban_search(title: str, limit: int = 20, ttl: int = 600) -> list[dict]:
     with _DOUBAN_LOCK:
         _DOUBAN_CACHE[key] = (now, out)
     return out
+
+
+_DOUBAN_TOTAL_CACHE: dict[str, tuple[float, int]] = {}
+
+
+def douban_episode_total(douban_id: str) -> int:
+    """豆瓣详情里的总集数；电影或接口失败返回 0。"""
+    douban_id = str(douban_id or "").strip()
+    if not douban_id:
+        return 0
+    now = time.time()
+    hit = _DOUBAN_TOTAL_CACHE.get(douban_id)
+    if hit and now - hit[0] < 6 * 3600:
+        return hit[1]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                      "AppleWebKit/605.1.15 Mobile/15E148",
+        "Referer": "https://m.douban.com/",
+        "Accept": "application/json",
+    }
+    total = 0
+    for kind in ("tv", "movie"):
+        try:
+            data = http_json(f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}?for_mobile=1",
+                             headers=headers, timeout=12)
+            total = int(data.get("episodes_count") or 0)
+        except Exception:
+            continue
+        if total:
+            break
+    _DOUBAN_TOTAL_CACHE[douban_id] = (now, total)
+    return total
 
 
 def search_one(service, title: str, drives: list[str], timeout: int) -> list[dict]:
@@ -755,37 +847,43 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     active = store_resources(db, int(row["id"]), candidates, bool(cfg.get("verify_links", True)))
     saved, failed = 0, 0
     covered = _transferred_coverages(db, int(row["id"]))
-    skipped = 0
+    pool = []
     for quality in sub_cfg["qualities"]:
-        choices = [r for r in active if r.get("quality") == quality]
-        if not choices:
+        pool.extend([r for r in active if r.get("quality") == quality])
+    skipped = len(pool) - len([r for r in pool if not _already_covered(r, covered)])
+    pool = [r for r in pool if not _already_covered(r, covered)]
+    pool.sort(key=lambda r: (QUALITY_RANK.get(r.get("quality") or "", 9), -coverage_end(r),
+                             -(r.get("size_bytes") or 0)))
+    for item in pool:
+        quality = item.get("quality") or ""
+        resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
+                              (int(row["id"]), item["signature"])).fetchone()
+        if not resource or resource["transferred_at"]:
             continue
-        fresh = [r for r in choices if not _already_covered(r, covered.get(quality, {}))]
-        skipped += len(choices) - len(fresh)
-        if not fresh:
-            continue
-        fresh.sort(key=lambda r: (coverage_end(r), r.get("size_bytes") or 0), reverse=True)
-        for item in fresh:
-            resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
-                                  (int(row["id"]), item["signature"])).fetchone()
-            if not resource or resource["transferred_at"]:
-                continue
+        try:
+            transfer = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
+            db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
+            db.commit()
+            saved += 1
+            effective = item.get("coverage") or coverage_of(item.get("raw_title") or "")
+            for part in effective:
+                season = int(part.get("season") or 0)
+                end = int(part.get("end") or 0)
+                covered[season] = max(covered.get(season, 0), end)
+            end = coverage_end(item)
+            job_id = create_transfer_job(item, title, "transfer", sub_cfg["target_drive"], False)
+            update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
+                                message=f"网盘端已入库，更新至 {end} 集" if end else "网盘端已入库")
+            record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[transfer['drive']]}")
             try:
-                transfer = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
-                db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
-                db.commit()
-                saved += 1
-                effective = item.get("coverage") or coverage_of(item.get("raw_title") or "")
-                for part in effective:
-                    season = int(part.get("season") or 0)
-                    end = int(part.get("end") or 0)
-                    by_quality = covered.setdefault(quality, {})
-                    by_quality[season] = max(by_quality.get(season, 0), end)
-                record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[transfer['drive']]}")
-                break
+                import library
+                library.sync(int(row["id"]), cfg, prune=True)
             except Exception as exc:
-                failed += 1
-                record_activity(db, f"{title} {quality}：转存失败：{exc}")
+                log(f"入库扫描失败：{exc}")
+            break
+        except Exception as exc:
+            failed += 1
+            record_activity(db, f"{title} {quality}：转存失败：{exc}")
     if not saved and not failed:
         if not active:
             record_activity(db, f"{title}：本轮没有找到可用片源")

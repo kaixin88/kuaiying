@@ -74,14 +74,26 @@ class CoreTests(unittest.TestCase):
              mock.patch.object(core, "save_to_drive", side_effect=lambda drive, item, title, cfg: {
                  "drive": drive, "share_url": "", "passcode": "", "folder": "/快影自动追剧"}):
             result = core.run_subscription(row, cfg)
-        self.assertEqual(result["saved"], 2)
+        self.assertEqual(result["saved"], 1)
         transferred = core.db_connect().execute(
             "SELECT COUNT(*) FROM resources WHERE subscription_id=? AND transferred_at IS NOT NULL",
             (sub_id,)).fetchone()[0]
-        self.assertEqual(transferred, 2)
+        self.assertEqual(transferred, 1)
         core.remove_subscription(sub_id)
         self.assertEqual(core.db_connect().execute(
             "SELECT COUNT(*) FROM resources WHERE subscription_id=?", (sub_id,)).fetchone()[0], 0)
+
+    def test_status_uses_owned_and_total_episodes(self):
+        sub_id = core.add_subscription("测试剧", ["2160p"], "quark", episode_total=30)
+        db = core.db_connect()
+        db.execute("""INSERT INTO subscription_files(subscription_id,location,drive,path,name,
+          season,episode,quality,size_bytes) VALUES (?,?,?,?,?,?,?,?,?)""",
+          (sub_id, "cloud", "quark", "/a/S01E01.mp4", "S01E01.mp4", 1, 1, "2160p", 100))
+        db.commit()
+        row = next(x for x in core.list_subscriptions() if x["id"] == sub_id)
+        self.assertEqual(row["status_label"], "追剧中 1/30")
+        self.assertEqual(row["progress_pct"], 3)
+        core.remove_subscription(sub_id)
 
     def test_same_coverage_is_not_transferred_twice(self):
         sub_id = core.add_subscription("测试剧", ["2160p", "1080p"], "quark")

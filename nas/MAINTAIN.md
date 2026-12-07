@@ -56,6 +56,7 @@ nas/
 ├── jobs.py              # 网页一次性任务：转存 → 下载 → 清理
 ├── downloads.py         # 三网盘下载、.part 校验、安全清理
 ├── core.py              # 配置、SQLite、豆瓣搜索、聚合搜索、校验、自动追剧
+├── library.py           # 追剧入库文件：扫夸克目录/本地任务、按季集去重、详情与清理
 ├── ai.py                # 可选 AI 片源清洗（OpenAI 兼容接口；未配置不启用）
 ├── maintenance.py       # NAS 下载目录：残留分片清理、同剧同集保大弃小
 ├── auth.py              # 扫码会话、Cookie/密码登录、授权状态
@@ -66,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 32 项自动化测试（含清理、AI 清洗与账号资料）
+├── tests/               # 35 项自动化测试（含清理、AI 清洗与账号资料）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖 + 私有 Node 20
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -209,11 +210,19 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 1. 取 `enabled=1` 的追剧，优先跑从未运行过的。
 2. 每部剧 `run_subscription()`：合并全局配置与剧级 `qualities_json` / `target_drive`；搜索 → `store_resources()` 落库并验活（`verify_links`）。
-3. 按清晰度逐个处理：候选按「覆盖集数、文件大小」倒序，每个清晰度只成功转存第一条，已有 `transferred_at` 的跳过。
+3. 跨清晰度统一去重：候选按「清晰度优先 2160p/remux、覆盖集数、文件大小」排序，一轮最多成功转存一条；已经转存过的季/集范围不会再转，避免同集多份。
 4. 单条转存失败只记活动日志，继续下一条；整部剧异常记"本轮失败"。
-5. 最后 `verify_round()` 抽 `verify_sample` 条 6 小时内未检查的 active 资源验活，失效标 `dead`，**不删除任何网盘文件**。
+5. 转存成功后调用 `library.sync(..., prune=True)`：扫目标网盘目录，按季/集保留一份（优先高清晰度，再比体积），删掉重复视频和空目录，并生成一条已完成任务。
+6. 最后 `verify_round()` 抽 `verify_sample` 条 6 小时内未检查的 active 资源验活，失效标 `dead`，**不删除任何网盘文件**。
 
-注意：`QUALITY_RANK` 只用于校验合法清晰度，**没有参与排序**。如果产品要"优先 2160p"，需要显式改排序键；当前是"每个所选清晰度各取一条"。
+`QUALITY_RANK` 现在参与 `run_subscription()` 排序；清晰度列表是"可接受的最高优先顺序"，不再每个清晰度各存一份。
+
+**追剧入库与详情（`library.py`）**：
+
+- `subscription_files` 存每个实际文件的 `location`（`cloud`/`local`）、网盘、路径、季集、清晰度、大小；`/api/state` 的追剧卡从这张表算已入库集数。
+- 总集数优先取豆瓣详情的 `episodes_count`（存 `subscriptions.episode_total`），取不到才从 `meta` 的「共 N 集」解析；状态按「已入库集数 / 总集数」显示「追剧中 12/30」或「全集 30」。
+- `/api/subscription?id=` 打开详情时实时扫夸克 `/保存目录/剧名 清晰度` 和本地下载目录，返回按集文件列表；网盘端或本地用不同标签。
+- `/api/subscription/clean` 只清理该追剧自己的网盘目录；删除前只处理同季同集重复视频与非视频垃圾，保留清晰度最高/体积最大的一份，不碰其它目录。
 
 ---
 
@@ -316,8 +325,9 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 | GET | `/` | — | `index.html` |
 | GET | `/static/<file>` | — | 仅允许 `static/` 内文件，防目录穿越 |
 | GET | `/api/health` | — | `{ok:true}`，用于探活 |
-| GET | `/api/state` | — | 配置、授权状态、追剧、资源、分享、任务、活动 |
+| GET | `/api/state` | — | 配置、授权状态、追剧（含已收/总集数与网盘/本地集数）、资源、任务、活动 |
 | GET | `/api/jobs` | — | `{jobs:[...]}` |
+| GET | `/api/subscription?id=` | — | 实时扫网盘/本地，返回该追剧按集文件列表 |
 | GET | `/api/fs?path=` | — | 目录列表；缺省为下载根；只列子目录，最多 300 |
 | POST | `/api/search` | `{title}` | `{title, douban:[{id,title,cover,rating,region,genre}], results:[{id,raw_title,quality,pan,share_url,passcode,coverage_label,size_bytes}], douban_error, resource_error, clean_meta}` |
 | POST | `/api/jobs` | `{id,title,action,drive?,cleanup?,download_root?}` | `{ok, job}`；`id` 来自搜索缓存；省略项走设置默认值 |
@@ -327,7 +337,8 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 | POST | `/api/ai/test` | `{}` | 用已保存 AI 配置发测试请求；未启用/未配置报错 |
 | POST | `/api/settings` | 配置子集 | 保存并返回实际下载根；`ai_api_key` 留空不覆盖旧值 |
 | POST | `/api/fs/mkdir` | `{parent,name}` | 新建目录 |
-| POST | `/api/subscriptions` | `{title,douban_id?,cover?,meta?}` 或 `{action:"remove",id}` | 增删追剧；同名片名按 title 覆盖更新海报信息 |
+| POST | `/api/subscriptions` | `{title,douban_id?,cover?,meta?}` 或 `{action:"remove",id}` | 增删追剧；同名片名按 title 覆盖更新海报信息；新增后立即触发一轮并写入豆瓣总集数 |
+| POST | `/api/subscription/clean` | `{id,confirm:true}` | 清理该追剧网盘目录的同季同集重复视频与垃圾文件，每集保留一份 |
 | POST | `/api/auth/cookie` | `{pan,cookie}` | 保存 Cookie |
 | POST | `/api/auth/qr/start` | `{pan}` | `{ok,session_id}` |
 | POST | `/api/auth/qr/check` | `{session_id}` | 会话快照 + `ok` |
@@ -509,7 +520,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 26 项测试，记录基线。
+3. 跑本地 35 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。
