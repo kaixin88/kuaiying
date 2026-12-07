@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧 · NAS 用户端</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207p">
+<link rel="stylesheet" href="/static/style.css?v=20261207r">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -73,15 +73,14 @@
   <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
 </section>
 <section id="page-settings" class="page">
-  <div class="page-title"><div><h1>设置</h1><p>按类别调整，不用在一页里找。</p></div></div>
+  <div class="page-title"><div><h1>设置</h1></div></div>
   <div class="settings-shell">
     <aside class="settings-sidebar" aria-label="设置分类">
-      <div class="settings-nav-title">设置分类</div>
-      <button type="button" class="settings-nav-item active" data-settings-tab="basic"><span class="settings-nav-icon">⌕</span><span class="settings-nav-copy"><b>搜索与下载</b><small>清晰度、转存和保存位置</small></span></button>
-      <button type="button" class="settings-nav-item" data-settings-tab="follow"><span class="settings-nav-icon">↻</span><span class="settings-nav-copy"><b>自动追剧</b><small>后台巡检频率</small></span></button>
-      <button type="button" class="settings-nav-item" data-settings-tab="ai"><span class="settings-nav-icon">✦</span><span class="settings-nav-copy"><b>AI 清洗</b><small>可选，不填不启用</small></span></button>
-      <button type="button" class="settings-nav-item" data-settings-tab="cleanup"><span class="settings-nav-icon">⌫</span><span class="settings-nav-copy"><b>本地清理</b><small>分片与重复集</small></span></button>
-      <button type="button" class="settings-nav-item" data-settings-tab="auth"><span class="settings-nav-icon">◎</span><span class="settings-nav-copy"><b>网盘授权</b><small>夸克、百度、光鸭</small></span></button>
+      <button type="button" class="settings-nav-item active" data-settings-tab="basic"><span class="settings-nav-icon">⌕</span><span class="settings-nav-copy"><b>搜索与下载</b></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="follow"><span class="settings-nav-icon">↻</span><span class="settings-nav-copy"><b>自动追剧</b></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="ai"><span class="settings-nav-icon">✦</span><span class="settings-nav-copy"><b>AI 清洗</b></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="cleanup"><span class="settings-nav-icon">⌫</span><span class="settings-nav-copy"><b>本地清理</b></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="auth"><span class="settings-nav-icon">◎</span><span class="settings-nav-copy"><b>网盘授权</b></span></button>
     </aside>
     <div class="settings-main">
       <form id="settingsForm">
@@ -155,5 +154,5 @@
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207p"></script>
+<script src="/static/app.js?v=20261207r"></script>
 </body></html>
