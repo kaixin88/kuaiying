@@ -88,6 +88,25 @@ PANSOU_URL=http://192.168.1.10:8888 ./install.sh native
 - 本机：改 `nas/config.json`，或在网页「设置」里改清晰度、默认网盘、下载目录和自动追剧间隔。
 - 不把带 `key` 的网址发到公开群，也不要把 8765 端口直接映射到公网。
 
+## 本地智能体接入
+
+安装后可用 `kuaiying.py mcp` 启动一个 **stdio MCP 服务**，供本机安装的 OpenClaw、Octop、Claude Code 等智能体调用。它不新增网络端口，只通过本机网页 API 操作快影；搜索结果、追剧、任务和下载都能作为工具使用。
+
+原生安装：
+
+```bash
+cd /vol1/1000/apps/kuaiying/nas
+.venv/bin/python kuaiying.py mcp
+```
+
+Docker 安装：
+
+```bash
+docker exec -i kuaiying /app/.venv/bin/python kuaiying.py mcp
+```
+
+客户端配置、可用工具和安全边界见 [MCP.md](MCP.md)。
+
 ## 在网页完成准备
 
 打开「设置」：
@@ -166,7 +185,7 @@ http://192.168.1.10:8888/api/search?kw={query}
 
 ## 验证情况
 
-- 本地通过 44 项自动化测试，覆盖聚合搜索、三网盘解析、集数标签、追剧状态、网页搜索（含豆瓣）、目录选择、任务记录、清理保护、分片新鲜度、跨季去重、AI 过滤/降级/缓存和空结果保护。
+- 本地通过 47 项自动化测试，覆盖聚合搜索、三网盘解析、集数标签、追剧状态、网页搜索（含豆瓣）、目录选择、任务记录、清理保护、分片新鲜度、跨季去重、AI 过滤/降级/缓存和空结果保护。
 - Docker Compose 已在飞牛 NAS 实际构建并启动：网页容器健康检查通过，自动追剧容器启动，Pansou 容器可用，`/api/search` 和 `/api/search/resources` 均返回真实结果。
 - 使用真实 Chrome 按手机尺寸验收搜剧页（豆瓣影片 + 可用资源）、任务页、独立设置页与授权区，未发现脚本错误或横向溢出。
 - NAS 实际搜索「古乐风华录」返回豆瓣 1 条、可用资源 43 条，首条为 2160p（16 个文件，更新至 18 集）；「两京十五日」无可用片源时仍由 Pansou 返回 26 集。
@@ -197,6 +216,7 @@ nas/
 ├── core.py              # 配置、SQLite、聚合搜索、校验和自动追剧
 ├── library.py           # 追剧已入库文件：扫网盘/本地、按集去重、详情列表
 ├── ai.py                # 可选 AI 片源清洗（OpenAI 兼容接口）
+├── mcp_server.py        # 本地智能体 MCP stdio 桥
 ├── maintenance.py       # 下载目录残留分片清理与同集去重
 ├── auth.py              # 扫码会话与统一授权
 ├── qshare.py            # 夸克转存与分享

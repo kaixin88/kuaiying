@@ -23,4 +23,4 @@ jobs:
         run: python -m py_compile core.py web.py jobs.py kuaiying.py
       - name: Run tests
         working-directory: nas
-        run: python -m unittest tests.test_core tests.test_kuaisou tests.test_web_jobs tests.test_cleanup_ai tests.test_account
+        run: python -m unittest tests.test_core tests.test_kuaisou tests.test_web_jobs tests.test_cleanup_ai tests.test_account tests.test_mcp

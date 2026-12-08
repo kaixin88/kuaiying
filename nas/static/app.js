@@ -148,15 +148,38 @@ function mergeResourceResults(){
 function subscriptionOf(d){const subs=appState.subscriptions||[];if(d.id)return subs.find(s=>String(s.douban_id||'')===String(d.id));return subs.find(s=>s.title===d.title)}
 function isSubscribed(d){return !!subscriptionOf(d)}
 function sameTitleSubscribed(d){return !subscriptionOf(d)&&(appState.subscriptions||[]).some(s=>s.title===d.title)}
+function titleKey(value){return String(value??'').toLowerCase().replace(/[\s·:：\-—_（）()【】\[\]《》]/g,'')}
+function doubanReliableMatch(title,list){
+  const key=titleKey(title);
+  return (list||[]).some(d=>titleKey(d.title)===key&&(String(d.rating||'').trim()||Number(d.rating_count||0)>0));
+}
+function keywordFollowed(title){return (appState.subscriptions||[]).some(s=>s.title===title)}
 function renderDouban(error=''){
+  const matched=doubanReliableMatch(searchTitle,doubanResults);
+  const keyword=searchTitle&&!matched;
+  const followed=keyword&&keywordFollowed(searchTitle);
+  const keywordCard=keyword?`<article class="douban-card keyword-card">
+    <span class="douban-poster placeholder keyword">词</span>
+    <div class="douban-info"><h3>${esc(searchTitle)}</h3><p class="douban-meta">按关键词直接搜片源</p><p class="keyword-note">豆瓣无该剧</p></div>
+    <div class="keyword-actions"><button class="soft follow-btn ${followed?'followed':''}" data-keyword-follow="1" ${followed?'disabled':''}>${followed?'已追剧':'＋ 追剧'}</button><button class="text-btn" data-keyword-resources="1">看片源 ↓</button></div>
+  </article>`:'';
   $('doubanCount').textContent=doubanResults.length?`${doubanResults.length} 部`:'';
-  $('doubanList').innerHTML=doubanResults.map((d,i)=>{
+  $('doubanList').innerHTML=keywordCard+doubanResults.map((d,i)=>{
     const followed=isSubscribed(d),sameTitle=sameTitleSubscribed(d),meta=[d.year,d.region,d.genre].filter(Boolean).join(' · ')||d.subtitle||'';
     const cover=d.cover?`<img class="douban-poster" src="${esc(d.cover)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('broken')">`:'<span class="douban-poster placeholder">影</span>';
     return `<article class="douban-card">${cover}<div class="douban-info"><h3>${esc(d.title)}</h3><p class="douban-meta">${esc(meta)}</p><p class="douban-rating">${d.rating?`★ ${esc(d.rating)}`:'暂无评分'}${d.rating_count?` <span class="muted">${Number(d.rating_count).toLocaleString()} 人</span>`:''}</p></div><button class="soft follow-btn ${followed?'followed':''}" data-follow="${i}" ${followed||sameTitle?'disabled':''}>${followed?'已追剧':sameTitle?'同名剧已追':'＋ 追剧'}</button></article>`}).join('');
-  $('doubanEmpty').classList.toggle('hidden',!!doubanResults.length);
-  if(!doubanResults.length)$('doubanEmpty').innerHTML=`<b>豆瓣没有匹配的影片</b><p>${esc(error||'换个片名试试，或检查 NAS 是否能访问豆瓣。')}</p>`;
+  $('doubanEmpty').classList.toggle('hidden',!!doubanResults.length||keyword);
+  if(!doubanResults.length&&!keyword)$('doubanEmpty').innerHTML=`<b>豆瓣没有匹配的影片</b><p>${esc(error||'换个片名试试，或检查 NAS 是否能访问豆瓣。')}</p>`;
   $('doubanList').querySelectorAll('[data-follow]').forEach(b=>b.onclick=()=>followDouban(Number(b.dataset.follow),b));
+  const kf=$('doubanList').querySelector('[data-keyword-follow]');
+  if(kf)kf.onclick=()=>followKeyword(kf);
+  const kr=$('doubanList').querySelector('[data-keyword-resources]');
+  if(kr)kr.onclick=()=>$('resourcePanel').scrollIntoView({behavior:'smooth',block:'start'});
+}
+async function followKeyword(button){
+  const title=searchTitle;if(!title)return;button.disabled=true;button.textContent='正在添加…';
+  try{const res=await api('/api/subscriptions',{method:'POST',body:{title,meta:'豆瓣无该剧，按关键词追剧'}});toast(res.run_now?'已加入追剧，后台检查完才会更新集数':'已加入追剧，后台会自动找片源');await loadState()}
+  catch(err){toast(err.message,true);button.disabled=false;button.textContent='＋ 追剧'}
 }
 async function followDouban(index,button){
   const d=doubanResults[index];if(!d)return;button.disabled=true;button.textContent='正在添加…';

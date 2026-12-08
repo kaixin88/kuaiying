@@ -59,6 +59,7 @@ def main():
     run = sub.add_parser("run", help="执行自动追剧")
     run.add_argument("--once", action="store_true", help="只运行一轮（默认）")
     run.add_argument("--daemon", action="store_true", help="按设置间隔持续运行")
+    sub.add_parser("mcp", help="启动本地智能体 MCP 服务（stdio，不开放网络端口）")
     args = parser.parse_args()
 
     if args.command == "init":
@@ -103,6 +104,10 @@ def main():
     elif args.command == "run":
         init_config()
         cmd_run(args)
+    elif args.command == "mcp":
+        init_config()
+        from mcp_server import main as mcp_main
+        mcp_main()
 
 
 if __name__ == "__main__":

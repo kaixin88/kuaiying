@@ -23,6 +23,11 @@
 .douban-rating .muted{font-weight:400}
 .follow-btn{flex:0 0 auto;min-width:92px;padding:9px 14px}
 .follow-btn.followed{background:#eef0f4;color:#8a93a3;box-shadow:none}
+.keyword-card{background:#fbfaff;border:1px dashed #d8d4ff;border-radius:12px;padding:12px;margin-bottom:6px}
+.keyword-card .douban-poster.keyword{background:#f1efff;color:#6b62c9;border:1px dashed #cfc9ff}
+.keyword-note{margin:3px 0 0;color:#b54708;font-size:11px;font-weight:600}
+.keyword-actions{display:flex;flex-direction:column;align-items:stretch;gap:2px;flex:0 0 auto}
+.keyword-actions .text-btn{font-size:11px;padding:2px 6px;color:#6b7280}
 .result-card{padding:0;align-items:stretch;overflow:hidden}
 .result-main{display:flex;align-items:center;gap:15px;flex:1;min-width:0;padding:14px 18px;text-decoration:none;color:inherit}
 .result-main:hover{background:#fbfbff}
@@ -196,3 +201,14 @@
   .sub-file-row .sub-file-main b{font-size:13px;word-break:break-all}
 }
 .resource-loading .spinner{display:block;margin:0 auto 12px}
+
+/* ---- 2026-12-08 追剧页左右分栏 ---- */
+.tasks-layout{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:16px;align-items:start}
+.tasks-layout>.panel{margin:0}
+.tasks-subs .sub-grid{grid-template-columns:minmax(0,1fr)}
+.tasks-subs .sub-grid.single{grid-template-columns:minmax(0,1fr)}
+.tasks-jobs .job-list{max-height:620px;overflow:auto;padding-right:2px}
+@media(max-width:1000px){
+  .tasks-layout{grid-template-columns:minmax(0,1fr)}
+  .tasks-jobs .job-list{max-height:none;overflow:visible;padding-right:0}
+}

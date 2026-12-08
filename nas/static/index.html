@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="/static/style.css?v=20261207af">
+<link rel="stylesheet" href="/static/style.css?v=20261208a">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -43,7 +43,7 @@
       <div id="doubanList" class="douban-list"></div>
       <div id="doubanEmpty" class="empty hidden"><b>豆瓣没有匹配的影片</b><p>换个片名试试，或检查 NAS 是否能访问豆瓣。</p></div>
     </section>
-    <section class="panel">
+    <section class="panel" id="resourcePanel">
       <div class="section-head"><div><h2>可用资源</h2><p id="resultCount"></p></div></div>
       <div class="filter-bar"><div id="panFilters" class="segmented"><button class="active" data-pan="all">全部来源</button></div>
         <select id="filterQuality"><option value="all">全部清晰度</option></select>
@@ -61,15 +61,17 @@
 </section>
 <section id="page-tasks" class="page active">
   <div class="page-title"><div><h1>我的追剧</h1><p>每部剧收了多少集、存在网盘还是 NAS 本地，一眼看清。</p></div><button id="refreshJobs" class="soft">刷新</button></div>
-  <section class="panel">
+  <div class="tasks-layout">
+  <section class="panel tasks-subs">
     <div class="section-head"><div><h2>追剧进度</h2><p>点卡片查看网盘端和本地的文件列表；同一集只保留一份。</p></div></div>
     <div id="subs" class="sub-grid"></div>
   </section>
-  <section class="panel">
+  <section class="panel tasks-jobs">
     <div class="section-head"><div><h2>下载与转存</h2><p>手动下载和自动追剧的转存记录都在这里。</p></div></div>
     <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
     <div id="jobs" class="job-list"></div>
   </section>
+  </div>
   <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
 </section>
 <section id="page-settings" class="page">
@@ -163,5 +165,5 @@
   <div class="modal-actions"><button id="cleanSubBtn" class="soft" type="button">清洗重复集</button><button class="primary" type="button" data-close="subDialog">关闭</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261207af"></script>
+<script src="/static/app.js?v=20261208a"></script>
 </body></html>
