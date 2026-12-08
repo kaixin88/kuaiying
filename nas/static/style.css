@@ -247,3 +247,7 @@
 @media(max-width:1000px){
   .search-layout{grid-template-columns:minmax(0,1fr)}
 }
+
+/* ---- 2026-12-08 搜剧追剧提示 ---- */
+.follow-tip{max-width:780px;margin:14px auto 0;padding:9px 14px;border-radius:10px;background:#f1f0ff;color:#5149d9;font-size:12.5px;line-height:1.6;text-align:center}
+@media(max-width:620px){.follow-tip{font-size:12px;text-align:left}}

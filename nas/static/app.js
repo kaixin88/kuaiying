@@ -32,8 +32,17 @@ function switchSettingsTab(tab){
 }
 document.querySelectorAll('[data-settings-tab]').forEach(b=>b.onclick=()=>switchSettingsTab(b.dataset.settingsTab));
 function authorized(pan){return !!appState.auth?.[pan]?.ok}
+function updateFollowTip(cfg){
+  const tip=$('followTip');if(!tip)return;
+  const mins=Math.max(1,Number(cfg.interval_minutes||60));
+  const freq=mins%1440===0?`${mins/1440} 天`:mins%60===0?`${mins/60} 小时`:`${mins} 分钟`;
+  const saveMode=cfg.subscription_save_mode||'cloud';
+  const action=saveMode==='local'?'有新集就更新并下载到 NAS':'有新集就转存到网盘；选「NAS 本地」会自动下载';
+  tip.textContent=`点击「＋追剧」后，后台会每 ${freq} 巡检一次，${action}。频率可在「设置 → 自动追剧」调整${mins<1440?'，也可以改为每日巡检。':''}`;
+}
 function renderSetup(){
   const hint=$('setupHint'),cfg=appState.config||{};
+  updateFollowTip(cfg);
   if(cfg.search_ready===false){hint.innerHTML='NAS 本机搜索服务未就绪，暂时只能搜豆瓣影片。';hint.classList.remove('hidden');return}
   const authed=Object.keys(PAN).filter(authorized);
   if(!authed.length){hint.innerHTML='豆瓣影片可以搜，但还没有授权任何网盘，资源搜索不会返回结果。<button class="soft" id="hintAuth">去授权</button>';hint.classList.remove('hidden');$('hintAuth').onclick=()=>{switchTab('settings');switchSettingsTab('auth')};return}
