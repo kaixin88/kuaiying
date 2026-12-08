@@ -3,7 +3,7 @@
     "KuaiyingAuto.Application": {
       "title": "快影自动追剧",
       "icon": "images/icon_{0}.png",
-      "type": "iframe",
+      "type": "url",
       "protocol": "",
       "gatewayPrefix": "/app/KuaiyingAuto",
       "gatewaySocket": "app.sock",
