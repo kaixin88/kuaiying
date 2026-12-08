@@ -240,3 +240,10 @@
 .mcp-result details{margin-top:10px}
 .mcp-result summary{cursor:pointer;color:var(--primary);font-size:12px;font-weight:600}
 .save-mode-row label{min-width:130px}
+
+/* ---- 2026-12-08 搜剧页左右分栏 ---- */
+.search-layout{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:16px;align-items:start}
+.search-layout>.panel{margin:0}
+@media(max-width:1000px){
+  .search-layout{grid-template-columns:minmax(0,1fr)}
+}
