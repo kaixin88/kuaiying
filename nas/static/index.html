@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="/static/style.css?v=20261208a">
+<link rel="stylesheet" href="/static/style.css?v=20261208b">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -99,16 +99,22 @@
               <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
               <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
               <small id="resolvedDownloadRoot" class="field-help"></small>
+              <div class="storage-helper">
+                <div class="storage-helper-head"><b>多盘 NAS 找不到目录？</b><button id="detectStorageBtn" type="button" class="text-btn">检测可用磁盘</button></div>
+                <div id="storageRoots" class="storage-roots hidden"></div>
+                <p id="storageHint" class="field-help">Docker 只能选择已挂载到 /downloads 的目录；要换到别的盘，需要先在 compose.yaml 里改挂载。</p>
+                <div id="storageCommandBox" class="storage-command hidden"><code id="storageCommand"></code><button id="copyStorageCmd" type="button" class="text-btn">复制授权命令</button></div>
+              </div>
               <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
               <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
             </section>
           </div>
         </div>
         <div class="settings-pane" data-settings-pane="follow">
-          <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率与资源有效性抽查。</p></div></div>
+          <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率、资源有效性抽查与保存方式。</p></div></div>
             <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
             <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
-            <div class="notice compact">清晰度、已授权网盘和保存位置均使用「搜索与下载」里的个人设置。</div>
+            <div class="notice compact"><b>自动追剧默认只转存到网盘，不会自动下载到 NAS。</b><br>保存位置由「搜索与下载 → 接收转存的网盘 / 网盘保存目录」决定。要下载到本地，请在搜索结果里点「下载到 NAS」，目录在「搜索与下载 → NAS 下载目录」。</div>
           </section>
         </div>
         <div class="settings-pane" data-settings-pane="ai">
@@ -165,5 +171,5 @@
   <div class="modal-actions"><button id="cleanSubBtn" class="soft" type="button">清洗重复集</button><button class="primary" type="button" data-close="subDialog">关闭</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261208a"></script>
+<script src="/static/app.js?v=20261208b"></script>
 </body></html>

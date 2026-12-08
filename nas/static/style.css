@@ -212,3 +212,16 @@
   .tasks-layout{grid-template-columns:minmax(0,1fr)}
   .tasks-jobs .job-list{max-height:none;overflow:visible;padding-right:0}
 }
+
+/* ---- 2026-12-08 多盘 NAS 目录提示 ---- */
+.storage-helper{margin-top:13px;padding:12px 13px;border:1px solid #e8ebf3;border-radius:11px;background:#fafbff}
+.storage-helper-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px}
+.storage-roots{display:flex;flex-wrap:wrap;gap:7px;margin-top:9px}
+.storage-root{display:flex;flex-direction:column;align-items:flex-start;gap:2px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:7px 10px;max-width:100%;text-align:left}
+.storage-root:hover{border-color:#cbc7ff;background:#f7f6ff}
+.storage-root span{font-size:12px;word-break:break-all}
+.storage-root small{font-size:10px;color:var(--green)}
+.storage-root.readonly small{color:var(--orange)}
+.storage-command{display:flex;align-items:flex-start;gap:8px;margin-top:9px;background:#f4f5f9;border-radius:8px;padding:9px 10px}
+.storage-command code{flex:1;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.6;color:#475467}
+.storage-command .text-btn{flex:0 0 auto;font-size:12px}

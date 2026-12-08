@@ -5,7 +5,7 @@ let KEY=new URLSearchParams(location.search).get('key')||localStorage.getItem('k
 if(new URLSearchParams(location.search).get('key')){localStorage.setItem('kuaiying_key',KEY);history.replaceState({},'',location.pathname+location.hash)}
 let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
 let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',searchSeq=0,
-    authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,
+    authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,storageInfo=null,
     settingsTab=localStorage.getItem('kuaiying_settings_tab')||'basic';
 if(!['basic','follow','ai','cleanup','auth'].includes(settingsTab))settingsTab='basic';
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -51,6 +51,35 @@ function renderSettings(){
   $('settingAiKey').value='';$('settingAiKey').placeholder=c.ai_api_key_set?'已保存，留空不修改':'未保存';
   $('aiKeyState').textContent=c.ai_api_key_set?(c.ai_ready?`已启用，模型 ${c.ai_model||''}；Key 保存在本机，留空保存不会覆盖。`:'Key 已保存但 AI 清洗未启用；留空保存不会覆盖。'):'还没有保存 API Key。';
   $('aiTestMsg').textContent='';
+  if(storageInfo)renderStorage();
+}
+function storageCommand(path){
+  const info=storageInfo||{},uid=info.uid||1000,gid=info.gid||1000;
+  const target=path||'/vol2/影视';
+  return `sudo chown -R ${uid}:${gid} '${target}'\nsudo chmod -R u+rwX,g+rwX '${target}'`;
+}
+function renderStorage(){
+  if(!storageInfo)return;
+  const info=storageInfo,roots=info.roots||[],target=$('settingDownloadRoot').value.trim()||appState.resolved_download_root||'';
+  $('storageRoots').innerHTML=roots.length?roots.map(r=>`<button type="button" class="storage-root ${r.writable?'writable':'readonly'}" data-storage-path="${esc(r.path)}"><span>${esc(r.path)}</span><small>${r.writable?'可写':'无写权限'}</small></button>`).join(''):'<div class="field-help">没有发现可列出的目录。</div>';
+  $('storageRoots').classList.remove('hidden');
+  $('storageHint').textContent=info.docker
+    ?'当前是 Docker：容器只能看到 /data 和 /downloads。要保存到别的盘，请在宿主机把目标目录挂到 /downloads，例如把 compose.yaml 的 "./downloads:/downloads" 改成 "/vol2/影视:/downloads"，再重启容器。'
+    :`当前以 UID ${info.uid} 运行。下载目录必须让这个账号有写权限；只授权目标目录，不要直接 chmod 777 整块盘。`;
+  $('storageCommand').textContent=storageCommand(target);
+  $('storageCommandBox').classList.remove('hidden');
+  $('storageRoots').querySelectorAll('[data-storage-path]').forEach(b=>b.onclick=()=>{
+    $('settingDownloadRoot').value=b.dataset.storagePath;
+    $('storageCommand').textContent=storageCommand(b.dataset.storagePath);
+    $('resolvedDownloadRoot').textContent='实际保存到：'+b.dataset.storagePath;
+    toast('已填入目录，保存设置后生效');
+  });
+}
+async function detectStorage(){
+  const b=$('detectStorageBtn');if(!b)return;b.disabled=true;b.textContent='检测中…';
+  try{storageInfo=await api('/api/storage');renderStorage();toast('已列出当前可见目录')}
+  catch(err){toast(err.message,true)}
+  finally{b.disabled=false;b.textContent='检测可用磁盘'}
 }
 function renderAuth(){
   $('authList').innerHTML=Object.keys(PAN).map(pan=>{
@@ -320,6 +349,12 @@ $('settingsForm').onsubmit=async e=>{
   try{await api('/api/settings',{method:'POST',body});$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));
+$('detectStorageBtn').onclick=detectStorage;
+$('copyStorageCmd').onclick=async()=>{
+  const cmd=$('storageCommand').textContent||'';
+  try{await navigator.clipboard.writeText(cmd);toast('授权命令已复制')}
+  catch(e){toast('复制失败，请手动选中命令',true)}
+};
 function renderCleanup(scan){
   if(!scan){$('cleanupResult').textContent='还没有扫描。';return}
   const bits=[`<b>${scan.partial_count}</b> 个残留分片（${bytes(scan.partial_bytes)}）`,`<b>${scan.duplicate_groups}</b> 组重复集（可释放 ${bytes(scan.reclaim_bytes)}）`];

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import os
 import secrets
 import threading
 import time
@@ -154,6 +155,51 @@ def build_search_results(items: list[dict], cfg: dict) -> list[dict]:
     return result
 
 
+def storage_overview() -> dict:
+    """列出当前进程能看到、且可能用于下载的目录；不执行任何授权。"""
+    docker = Path("/.dockerenv").exists()
+    roots, seen = [], set()
+
+    def add(path: str) -> None:
+        try:
+            p = Path(path).expanduser().resolve()
+            if str(p) in seen or not p.is_dir():
+                return
+            seen.add(str(p))
+            roots.append({"path": str(p), "writable": os.access(str(p), os.W_OK)})
+        except OSError:
+            return
+
+    if os.name == "nt":
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            add(f"{letter}:\\")
+    else:
+        try:
+            for line in Path("/proc/mounts").read_text(encoding="utf-8").splitlines():
+                fields = line.split()
+                if len(fields) < 3:
+                    continue
+                mount, fstype = fields[1], fields[2]
+                if fstype in {"proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2",
+                              "overlay", "squashfs", "tmpfs", "ramfs", "autofs", "securityfs",
+                              "debugfs", "tracefs", "pstore", "bpf", "configfs", "fusectl",
+                              "mqueue", "hugetlbfs"}:
+                    continue
+                if mount == "/" or mount.startswith(("/proc", "/sys", "/dev", "/run", "/snap", "/boot",
+                                     "/usr", "/var/lib", "/var/run", "/etc")):
+                    continue
+                if mount.count("/") > 3:
+                    continue
+                add(mount)
+        except OSError:
+            pass
+    add(str(core.download_root_path()))
+    add(str(core.DATA_DIR))
+    roots = sorted(roots, key=lambda x: (not x["writable"], x["path"].count("/"), x["path"]))
+    return {"docker": docker, "uid": getattr(os, "getuid", lambda: 1000)(),
+            "gid": getattr(os, "getgid", lambda: 1000)(), "roots": roots[:30]}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Kuaiying/2.0"
 
@@ -222,6 +268,8 @@ class Handler(BaseHTTPRequestHandler):
                            "files": data["files"], "summary": data["summary"]})
             elif route == "/api/jobs":
                 self.json({"jobs": core.list_transfer_jobs()})
+            elif route == "/api/storage":
+                self.json(storage_overview())
             elif route == "/api/fs":
                 requested = parse_qs(parsed.query).get("path", [""])[0]
                 path = Path(requested).expanduser() if requested else core.download_root_path()
