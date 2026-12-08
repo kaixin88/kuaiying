@@ -12,6 +12,8 @@ import uuid
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
+DATA_DIR = Path(os.environ.get("KUAIYING_DATA_DIR") or HOME_DIR / "data").expanduser()
 CLI = BASE_DIR / "vendor" / "guangyapan" / "bin" / "guangyapan.mjs"
 LOCAL_NODE = BASE_DIR / ".runtime" / "node" / "bin" / "node"
 
@@ -30,8 +32,8 @@ def resolve_node() -> str:
 
 
 NODE = resolve_node()
-PROFILE = BASE_DIR / "data" / "auth" / "guangya-profile"
-STATE_ROOT = BASE_DIR / "data" / "auth" / "guangya-state"
+PROFILE = DATA_DIR / "auth" / "guangya-profile"
+STATE_ROOT = DATA_DIR / "auth" / "guangya-state"
 TERMINAL = ("SUCCEEDED", "PARTIAL", "FAILED", "STOPPED")
 
 

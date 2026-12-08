@@ -39,39 +39,65 @@
 | 百度 | 支持 | 支持，逐文件下载并核对大小 | 支持 |
 | 光鸭 | 支持 | 支持，使用仓库自带官方客户端 | 当前客户端不支持删除普通转存文件，网页会禁用此选项 |
 
-## 第一次使用
+## 快速开始
 
-### 1. 安装
+### Docker / NAS（推荐）
+
+一条命令拉取项目并启动网页、自动追剧后台和内置 Pansou：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kaixin88/kuaiying/main/install.sh -o /tmp/kuaiying-install.sh
+bash /tmp/kuaiying-install.sh
+```
+
+也可以先克隆再执行：
+
+```bash
+git clone https://github.com/kaixin88/kuaiying.git
+cd kuaiying
+./install.sh docker
+```
+
+安装脚本会自动生成 `.env`，按当前用户 UID/GID 运行容器，数据保存在 `./data`，本地下载目录为 `./downloads`。首次构建需要下载 Python/Node 基础镜像和 Pansou 镜像，完成后终端会打印带访问密钥的网址。
+
+如果已经有自己的 Pansou，可在 `.env` 里把 `PANSOU_URL` 改成对应地址，例如 `http://192.168.1.10:8888`。
+
+### 不用 Docker 的 Linux/NAS
 
 需要 Python 3.10+。光鸭客户端已随仓库提供；系统没有可用的 Node.js 20+ 时，安装脚本会准备项目私有副本，不修改系统 Node。
 
 ```bash
 git clone https://github.com/kaixin88/kuaiying.git
-cd kuaiying/nas
-chmod +x install.sh
-./install.sh
+cd kuaiying
+./install.sh native
 ```
 
-安装完成后启动网页服务：
+脚本会创建虚拟环境、初始化配置，并在可用时安装 `systemd --user` 的网页和自动追剧服务。没有 systemd 的环境会打印手动启动命令。
+
+如果本机没有 Pansou，可先启动一个，或用环境变量指定现有服务：
 
 ```bash
-.venv/bin/python kuaiying.py ui --host 0.0.0.0 --port 8765
+PANSOU_URL=http://192.168.1.10:8888 ./install.sh native
 ```
 
-终端会输出一条带随机 `key` 的完整网址。将地址中的 `127.0.0.1` 换成 NAS 的局域网地址，在手机或电脑浏览器打开。
+安装完成后，终端会输出一条带随机 `key` 的完整网址。将地址中的 `127.0.0.1` 换成 NAS 的局域网地址，在手机或电脑浏览器打开。
 
-仓库也提供 `systemd/kuaiying-ui.service` 和 `kuaiying-agent.service` 样例，可分别用于网页与自动追剧后台运行。安装前把示例中的 `/opt/kuaiying/nas` 改成实际目录。
+### 配置方式
 
-### 2. 在网页完成准备
+- Docker：改 `.env` 后执行 `docker compose up -d`。常用项是端口 `KUAIYING_PORT`、时区、PUID/PGID、Pansou 插件和外部 `PANSOU_URL`。
+- 本机：改 `nas/config.json`，或在网页「设置」里改清晰度、默认网盘、下载目录和自动追剧间隔。
+- 不把带 `key` 的网址发到公开群，也不要把 8765 端口直接映射到公网。
+
+## 在网页完成准备
 
 打开「设置」：
 
 1. **授权要用的网盘**：推荐扫码，按页面提示在手机上确认。只有已授权的网盘会参与资源搜索。
-2. **确认真实需要的清晰度**：资源搜索服务由 NAS 本机提供，设置页不再暴露服务地址。
+2. **确认清晰度**：默认 2160p 和 1080p。Docker 方式已自动配置内置 Pansou；本机方式会自动探测，也可在 `nas/config.json` 里改 `search_services`。
 
 清晰度默认选择 2160p 和 1080p，可以按自己的账号权限调整。资源搜索范围自动等于已授权网盘，不再单独勾选来源。
 
-### 3. 直接搜索
+### 直接搜索
 
 回到「搜剧」，输入片名：
 
@@ -140,7 +166,8 @@ http://192.168.1.10:8888/api/search?kw={query}
 
 ## 验证情况
 
-- 本地与 NAS 均通过 25 项自动化测试，覆盖聚合搜索、三网盘解析、集数标签、追剧状态、网页搜索（含豆瓣）、目录选择、任务记录、清理保护、分片新鲜度、跨季去重、AI 过滤/降级/缓存和空结果保护。
+- 本地通过 44 项自动化测试，覆盖聚合搜索、三网盘解析、集数标签、追剧状态、网页搜索（含豆瓣）、目录选择、任务记录、清理保护、分片新鲜度、跨季去重、AI 过滤/降级/缓存和空结果保护。
+- Docker Compose 已在飞牛 NAS 实际构建并启动：网页容器健康检查通过，自动追剧容器启动，Pansou 容器可用，`/api/search` 和 `/api/search/resources` 均返回真实结果。
 - 使用真实 Chrome 按手机尺寸验收搜剧页（豆瓣影片 + 可用资源）、任务页、独立设置页与授权区，未发现脚本错误或横向溢出。
 - NAS 实际搜索「古乐风华录」返回豆瓣 1 条、可用资源 43 条，首条为 2160p（16 个文件，更新至 18 集）；「两京十五日」无可用片源时仍由 Pansou 返回 26 集。
 - NAS 已用本机 OpenAI 兼容接口完成真实端到端测试：连接测试约 1.6 秒；对「庆余年」112 条本地去重结果，AI 剔除 54 条小说/有声书/短剧等非影视资源，全部 2160p 和 1080p 版本均保留。
@@ -151,9 +178,17 @@ http://192.168.1.10:8888/api/search?kw={query}
 
 面向后续维护者（包括 AI）的边界、模块职责、数据模型、网盘适配契约、网页 API、安全不变量、测试与部署说明，见 [nas/MAINTAIN.md](nas/MAINTAIN.md)。
 
+## 许可
+
+本项目原创代码采用 MIT License，见 [LICENSE](LICENSE)。`nas/vendor/guangyapan/` 等第三方组件不适用 MIT，权利归原始提供方，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ## 主要文件
 
 ```text
+install.sh               # 一键安装入口：优先 Docker，否则本机 systemd
+compose.yaml             # 网页、自动追剧、Pansou 三服务编排
+Dockerfile               # 应用镜像
+.env.example             # Docker 端口、UID/GID、插件和镜像源配置
 nas/
 ├── web.py               # 网页服务与 API
 ├── static/              # 我的追剧、搜剧、设置三个页面

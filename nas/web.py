@@ -24,7 +24,7 @@ import maintenance
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC = BASE_DIR / "static"
-TOKEN_FILE = BASE_DIR / "data" / "ui-token.txt"
+TOKEN_FILE = core.DATA_DIR / "ui-token.txt"
 SEARCH_CACHE = {}
 SEARCH_LOCK = threading.Lock()
 VERIFY_CACHE = {}
@@ -390,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
                 if cfg.get("download_root"):
                     root = Path(cfg["download_root"]).expanduser()
                     if not root.is_absolute():
-                        root = BASE_DIR / root
+                        root = core.HOME_DIR / root
                     root.mkdir(parents=True, exist_ok=True)
                 core.save_config(cfg)
                 self.json({"ok": True, "resolved_download_root": str(core.download_root_path(cfg))})

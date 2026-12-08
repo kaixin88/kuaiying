@@ -19,8 +19,9 @@ import ai
 import maintenance
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-CONFIG_FILE = BASE_DIR / "config.json"
+HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
+CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
+DATA_DIR = Path(os.environ.get("KUAIYING_DATA_DIR") or HOME_DIR / "data").expanduser()
 DB_FILE = DATA_DIR / "kuaiying.db"
 AUTH_FILE = DATA_DIR / "auth" / "cookies.json"
 DRIVES = ("quark", "guangya", "baidu")
@@ -111,6 +112,22 @@ def load_config() -> dict:
                 cfg.update(user)
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"config.json 无法读取：{exc}") from exc
+    services_env = os.environ.get("KUAIYING_SEARCH_SERVICES")
+    if services_env is not None:
+        raw = services_env.strip()
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                cfg["search_services"] = parsed if isinstance(parsed, list) else []
+            except json.JSONDecodeError:
+                cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
+        else:
+            cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
+    if os.environ.get("KUAIYING_DOWNLOAD_ROOT"):
+        cfg["download_root"] = os.environ["KUAIYING_DOWNLOAD_ROOT"].strip()
+    if os.environ.get("KUAIYING_KUAISOU_ENABLED") is not None:
+        cfg["kuaisou_enabled"] = os.environ["KUAIYING_KUAISOU_ENABLED"].strip().lower() in (
+            "1", "true", "yes", "on")
     cfg["source_drives"] = [x for x in cfg.get("source_drives", []) if x in DRIVES] or list(DRIVES)
     if cfg.get("target_drive") not in DRIVES:
         cfg["target_drive"] = "quark"
@@ -137,7 +154,7 @@ def download_root_path(cfg: dict | None = None) -> Path:
     value = str((cfg or load_config()).get("download_root") or "downloads").strip()
     path = Path(value).expanduser()
     if not path.is_absolute():
-        path = BASE_DIR / path
+        path = HOME_DIR / path
     path.mkdir(parents=True, exist_ok=True)
     return path.resolve()
 

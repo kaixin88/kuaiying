@@ -1,0 +1,59 @@
+name: kuaiying
+
+x-kuaiying-base: &kuaiying-base
+  image: kuaiying:local
+  restart: unless-stopped
+  stop_grace_period: 30s
+  user: "${PUID:-1000}:${PGID:-1000}"
+  environment:
+    TZ: "${TZ:-Asia/Shanghai}"
+    KUAIYING_HOME: /data
+    KUAIYING_DATA_DIR: /data
+    KUAIYING_CONFIG_FILE: /data/config.json
+    KUAIYING_SEARCH_SERVICES: "${PANSOU_URL:-http://pansou:8888}"
+    KUAIYING_DOWNLOAD_ROOT: /downloads
+
+services:
+  kuaiying:
+    <<: *kuaiying-base
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+    container_name: kuaiying
+    command: ["/app/.venv/bin/python", "kuaiying.py", "ui", "--host", "0.0.0.0", "--port", "8765"]
+    ports:
+      - "${KUAIYING_BIND:-0.0.0.0}:${KUAIYING_PORT:-8765}:8765"
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads
+    depends_on:
+      - pansou
+
+  kuaiying-agent:
+    <<: *kuaiying-base
+    container_name: kuaiying-agent
+    command: ["sh", "-c", "/app/.venv/bin/python kuaiying.py init && exec /app/.venv/bin/python kuaiying.py run --daemon"]
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads
+    depends_on:
+      kuaiying:
+        condition: service_healthy
+
+  pansou:
+    image: ghcr.io/fish2018/pansou:latest
+    container_name: kuaiying-pansou
+    restart: unless-stopped
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      ENABLED_PLUGINS: "${PANSOU_PLUGINS:-labi,zhizhen,shandian,duoduo,muou,wanou,xiaokupan,yingso}"
+      CHANNELS: "${PANSOU_CHANNELS:-tgsearchers7}"
+      CACHE_ENABLED: "true"
+      CACHE_PATH: /app/cache
+    volumes:
+      - pansou-cache:/app/cache
+
+volumes:
+  pansou-cache:

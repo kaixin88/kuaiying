@@ -1,5 +1,5 @@
 [Unit]
-Description=KuaiYing NAS user web
+Description=KuaiYing web
 After=network-online.target
 
 [Service]

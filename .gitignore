@@ -1,11 +1,14 @@
 # 本机密钥与运行数据
 agent.json
 config.json
+.env
+.env.local
 data/
+downloads/
+compose.override.yaml
 *.log
 __pycache__/
 *.pyc
 .venv/
 .runtime/
-downloads/
 .DS_Store

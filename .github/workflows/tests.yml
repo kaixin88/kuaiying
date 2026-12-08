@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: nas/requirements.txt
+      - name: Install dependencies
+        run: pip install -r nas/requirements.txt
+      - name: Compile
+        working-directory: nas
+        run: python -m py_compile core.py web.py jobs.py kuaiying.py
+      - name: Run tests
+        working-directory: nas
+        run: python -m unittest tests.test_core tests.test_kuaisou tests.test_web_jobs tests.test_cleanup_ai tests.test_account

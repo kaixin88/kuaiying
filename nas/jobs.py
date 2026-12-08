@@ -101,7 +101,7 @@ def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: boo
     if action == "download":
         root = Path(download_root).expanduser() if download_root else core.download_root_path()
         if not root.is_absolute():
-            root = core.BASE_DIR / root
+            root = core.HOME_DIR / root
         root.mkdir(parents=True, exist_ok=True)
         download_root = str(root.resolve())
     else:
