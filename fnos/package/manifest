@@ -1,5 +1,5 @@
 appname = KuaiyingAuto
-version = 1.0.0
+version = 1.0.1
 display_name = 快影自动追剧-影视助手
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：搜豆瓣和多网盘资源，校验后转存或下载；点「追剧」后定时巡检，有新集自动更新。
 source = thirdparty
@@ -11,7 +11,8 @@ distributor_url = https://github.com/kaixin88/kuaiying
 os_min_version = 1.2.0
 desktop_uidir = ui
 desktop_applaunchname = KuaiyingAuto.Application
-install_dep_apps = python312:nodejs_v22
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
+changelog = 移除固定运行时依赖，自动检测 NAS 已有的 Python 与 Node，避免重复安装环境。
+

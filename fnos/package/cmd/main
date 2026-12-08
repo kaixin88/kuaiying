@@ -18,6 +18,7 @@ export HOME="${TRIM_PKGHOME:-${DATA_ROOT}}"
 export TMPDIR="${TRIM_PKGTMP:-/tmp}"
 export PYTHONPATH="${CODE_DIR}:${APP_DIR}/pylib"
 export PYTHONUNBUFFERED=1
+PYTHON_BIN=""
 
 mkdir -p "${DATA_ROOT}/data" "${TRIM_PKGTMP:-/tmp}"
 touch "$LOG_FILE"
@@ -30,6 +31,18 @@ fail() {
     echo "$*" >> "$LOG_FILE"
     echo "$*" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
     exit 1
+}
+
+python_bin() {
+    if [ -x /usr/bin/python3 ]; then
+        echo /usr/bin/python3
+    elif command -v python3 >/dev/null 2>&1; then
+        command -v python3
+    elif [ -x /var/apps/python312/target/bin/python3 ]; then
+        echo /var/apps/python312/target/bin/python3
+    else
+        echo ""
+    fi
 }
 
 node_bin() {
@@ -45,8 +58,9 @@ node_bin() {
 }
 
 prepare_env() {
-    if ! command -v python3 >/dev/null 2>&1; then
-        fail "缺少 Python 运行时，请确认应用依赖 python312 已安装。"
+    PYTHON_BIN="$(python_bin)"
+    if [ -z "$PYTHON_BIN" ]; then
+        fail "缺少 Python 3。请安装 Python 3.8+，应用会自动使用 NAS 已有运行时。"
     fi
     if [ ! -d "$CODE_DIR" ]; then
         fail "应用运行文件不完整，请重新安装。"
@@ -62,7 +76,7 @@ prepare_env() {
 
     if [ ! -s "$TOKEN_FILE" ]; then
         mkdir -p "$(dirname "$TOKEN_FILE")"
-        python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$TOKEN_FILE" 2>/dev/null \
+        "$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(32))' > "$TOKEN_FILE" 2>/dev/null \
             || fail "无法生成网页访问密钥。"
         chmod 600 "$TOKEN_FILE"
     fi
@@ -77,6 +91,8 @@ prepare_env() {
     if [ -n "$NODE_BIN" ]; then
         export PATH="$(dirname "$NODE_BIN"):${PATH}"
     fi
+    log "Python 运行时：${PYTHON_BIN} ($("$PYTHON_BIN" -V 2>&1))"
+    log "Node 运行时：${NODE_BIN:-未找到（光鸭授权不可用，其他网盘不受影响）}"
     log "下载目录：$DOWNLOAD_ROOT"
 }
 
@@ -119,17 +135,17 @@ start_app() {
     cd "$CODE_DIR" || fail "无法进入应用目录。"
 
     log "启动网页服务：127.0.0.1:${UI_PORT}"
-    python3 kuaiying.py ui --host 127.0.0.1 --port "$UI_PORT" >> "$LOG_FILE" 2>&1 &
+    "$PYTHON_BIN" kuaiying.py ui --host 127.0.0.1 --port "$UI_PORT" >> "$LOG_FILE" 2>&1 &
     echo $! > "$WEB_PID"
 
     log "启动统一网关：${SOCKET_PATH}"
     SOCKET_PATH="$SOCKET_PATH" GATEWAY_PREFIX="$GATEWAY_PREFIX" \
         UPSTREAM_HOST=127.0.0.1 UPSTREAM_PORT="$UI_PORT" UI_TOKEN_FILE="$TOKEN_FILE" \
-        python3 gateway.py >> "$LOG_FILE" 2>&1 &
+        "$PYTHON_BIN" gateway.py >> "$LOG_FILE" 2>&1 &
     echo $! > "$GATEWAY_PID"
 
     log "启动自动追剧后台"
-    python3 kuaiying.py run --daemon >> "$LOG_FILE" 2>&1 &
+    "$PYTHON_BIN" kuaiying.py run --daemon >> "$LOG_FILE" 2>&1 &
     echo $! > "$AGENT_PID"
 
     sleep 3
