@@ -2,6 +2,8 @@
 
 快影提供一个 **stdio MCP 服务**，供本机安装的 OpenClaw、Octop、Claude Code 等智能体调用。它不监听新端口，不把网页 API 暴露到外网；MCP 进程和快影网页通过本机回环地址通信。
 
+**不需要单独安装 MCP。** 安装快影后，`kuaiying.py mcp` 已经随程序提供；网页「设置 → AI 操控」可以直接生成提示词和 MCP 配置。
+
 ## 启动方式
 
 原生安装：
@@ -14,7 +16,8 @@ cd /vol1/1000/apps/kuaiying/nas
 Docker 安装：
 
 ```bash
-docker exec -i kuaiying /app/.venv/bin/python kuaiying.py mcp
+docker exec -i -e KUAIYING_DATA_DIR=/data \
+  kuaiying /app/.venv/bin/python kuaiying.py mcp
 ```
 
 MCP 默认连接 `http://127.0.0.1:8765`，读取本机 `data/ui-token.txt`。如果快影跑在其他地址，设置：
@@ -51,7 +54,8 @@ Docker 安装示例：
   "mcpServers": {
     "kuaiying": {
       "command": "docker",
-      "args": ["exec", "-i", "kuaiying", "/app/.venv/bin/python", "kuaiying.py", "mcp"]
+      "args": ["exec", "-i", "-e", "KUAIYING_DATA_DIR=/data", "kuaiying",
+               "/app/.venv/bin/python", "kuaiying.py", "mcp"]
     }
   }
 }
@@ -65,6 +69,9 @@ Docker 安装示例：
 - `list_subscriptions`：查看追剧清单、进度和最近任务
 - `add_subscription`：按剧名加入追剧
 - `list_jobs`：查看转存、下载和清理任务
+- `get_settings`：读取当前设置、默认保存位置和下载目录
+- `list_storage`：查看当前可见的磁盘/目录以及是否可写
+- `update_settings`：修改目录、默认保存位置、网盘和追剧间隔；写操作，执行前应先让用户确认
 - `download_resource`：把搜索结果转存或下载到 NAS；写操作，执行前应先让用户确认
 
 ## 安全边界

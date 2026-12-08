@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import secrets
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -200,6 +201,42 @@ def storage_overview() -> dict:
             "gid": getattr(os, "getgid", lambda: 1000)(), "roots": roots[:30]}
 
 
+def mcp_config(base_url: str, token: str) -> dict:
+    """给网页生成可直接粘给本地 AI 的 stdio MCP 配置，不新增网络端口。"""
+    docker = Path("/.dockerenv").exists()
+    script = str(BASE_DIR / "kuaiying.py")
+    if docker:
+        command, args = "docker", ["exec", "-i", "-e", "KUAIYING_DATA_DIR=/data", "kuaiying",
+                                   sys.executable, script, "mcp"]
+        install = "快影已内置 MCP，无需单独安装；Docker 容器名按 compose.yaml 默认是 kuaiying。"
+    else:
+        command, args = sys.executable, [script, "mcp"]
+        install = "快影已内置 MCP，无需单独 pip/npm 安装；直接在本机 AI 里添加下面的 MCP 配置。"
+    config = {"mcpServers": {"kuaiying": {
+        "command": command, "args": args,
+        "env": {"KUAIYING_BASE_URL": base_url, "KUAIYING_KEY": token},
+    }}}
+    config_text = json.dumps(config, ensure_ascii=False, indent=2)
+    prompt = f"""你是快影的本地操作助手。快影是一个装在 NAS 上的影视搜索、网盘转存和追剧工具。
+
+请使用名为 kuaiying 的本地 MCP 服务操作它，不要直接改它的数据库或下载目录。{install}
+
+MCP 配置：
+```json
+{config_text}
+```
+
+可用工具：
+- get_settings：先看当前设置
+- list_storage：查看当前可写的磁盘/目录
+- update_settings：修改设置，例如 download_root、save_root、target_drive、subscription_save_mode
+- search / add_subscription / list_subscriptions / list_jobs / download_resource
+
+规则：改设置前先 get_settings；改目录前先 list_storage；修改后把变更和当前值告诉用户。不要擅自删除文件或把网页密钥发到公开群。"""
+    return {"docker": docker, "install": install, "base_url": base_url, "key": token,
+            "config": config_text, "prompt": prompt}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Kuaiying/2.0"
 
@@ -270,6 +307,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"jobs": core.list_transfer_jobs()})
             elif route == "/api/storage":
                 self.json(storage_overview())
+            elif route == "/api/mcp/config":
+                port = int(self.server.server_address[1])
+                self.json(mcp_config(f"http://127.0.0.1:{port}", ui_token()))
             elif route == "/api/fs":
                 requested = parse_qs(parsed.query).get("path", [""])[0]
                 path = Path(requested).expanduser() if requested else core.download_root_path()
@@ -396,7 +436,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/settings":
                 cfg = core.load_config()
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
-                           "download_root", "cleanup_after_download", "interval_minutes", "verify_sample",
+                           "download_root", "cleanup_after_download", "subscription_save_mode",
+                           "interval_minutes", "verify_sample",
                            "auto_clean_partials", "partial_min_age_hours", "ai_base_url", "ai_model",
                            "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
                 for key in allowed:
@@ -423,6 +464,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("接收转存的网盘不正确")
                 if not cfg["qualities"]:
                     raise ValueError("至少选择一个清晰度")
+                if cfg.get("subscription_save_mode") not in ("cloud", "local"):
+                    raise ValueError("追剧默认保存位置不正确")
                 base = str(cfg.get("ai_base_url") or "").strip().rstrip("/")
                 if base and not base.startswith(("http://", "https://")):
                     raise ValueError("AI 接口地址必须以 http:// 或 https:// 开头")

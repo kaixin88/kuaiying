@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="/static/style.css?v=20261208b">
+<link rel="stylesheet" href="/static/style.css?v=20261208c">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -81,6 +81,7 @@
       <button type="button" class="settings-nav-item active" data-settings-tab="basic"><span class="settings-nav-icon">⌕</span><span class="settings-nav-copy"><b>搜索与下载</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="follow"><span class="settings-nav-icon">↻</span><span class="settings-nav-copy"><b>自动追剧</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="ai"><span class="settings-nav-icon">✦</span><span class="settings-nav-copy"><b>AI 清洗</b></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="aiControl"><span class="settings-nav-icon">⌘</span><span class="settings-nav-copy"><b>AI 操控</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="cleanup"><span class="settings-nav-icon">⌫</span><span class="settings-nav-copy"><b>本地清理</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="auth"><span class="settings-nav-icon">◎</span><span class="settings-nav-copy"><b>网盘授权</b></span></button>
     </aside>
@@ -95,6 +96,12 @@
               </div>
             </section>
             <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
+              <label>自动追剧默认保存位置</label>
+              <div class="check-row save-mode-row">
+                <label><input type="radio" name="submode" value="cloud"> 云端网盘</label>
+                <label><input type="radio" name="submode" value="local"> NAS 本地</label>
+              </div>
+              <small class="field-help">云端：只转存到下面的网盘目录；本地：先转存到网盘，再自动下载到 NAS 下载目录。手动「下载到 NAS」不受这个开关限制。</small>
               <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
               <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
               <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
@@ -114,7 +121,7 @@
           <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率、资源有效性抽查与保存方式。</p></div></div>
             <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="1" value="60">
             <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
-            <div class="notice compact"><b>自动追剧默认只转存到网盘，不会自动下载到 NAS。</b><br>保存位置由「搜索与下载 → 接收转存的网盘 / 网盘保存目录」决定。要下载到本地，请在搜索结果里点「下载到 NAS」，目录在「搜索与下载 → NAS 下载目录」。</div>
+            <div class="notice compact"><b>自动追剧按「搜索与下载 → 自动追剧默认保存位置」执行。</b><br>选云端：只转存到网盘；选本地：转存后再自动下载到「NAS 下载目录」。手动「下载到 NAS」不受影响。</div>
           </section>
         </div>
         <div class="settings-pane" data-settings-pane="ai">
@@ -126,6 +133,20 @@
             <small id="aiKeyState" class="field-help"></small>
             <div class="cleanup-actions"><button id="testAiBtn" type="button" class="soft">测试连接</button><span id="aiTestMsg" class="field-help"></span></div>
             <div class="notice compact">只发送片名、清晰度、集数、大小、网盘类型；不会发送分享链接、提取码或文件内容。AI 不可用时自动退回本地规则。</div>
+          </section>
+        </div>
+        <div class="settings-pane" data-settings-pane="aiControl">
+          <section class="settings-card"><div class="card-title"><span>⌘</span><div><h2>AI 操控（本地智能体）</h2><p>内置 MCP，不需要单独安装；只在本机运行，不开放新端口。</p></div></div>
+            <div class="notice compact"><b>不需要单独安装 MCP。</b>快影已经内置 `kuaiying.py mcp`，通过 stdio 与本机 OpenClaw、Octop、Claude Code 等智能体通信；只访问本机网页 API，不会把网页密钥发到外网。</div>
+            <div class="mcp-actions"><button id="genMcpBtn" type="button" class="primary">启用 AI 操控 / 生成提示词</button></div>
+            <div id="mcpResult" class="mcp-result hidden">
+              <div id="mcpMeta" class="mcp-meta"></div>
+              <label>发给 AI 智能体的提示词</label>
+              <textarea id="mcpPrompt" class="mcp-prompt" readonly></textarea>
+              <div class="mcp-actions"><button id="copyMcpPrompt" type="button" class="soft">复制提示词</button><button id="copyMcpConfig" type="button" class="soft">复制 MCP 配置</button></div>
+              <details><summary>单独查看 MCP 配置 JSON</summary><textarea id="mcpConfig" class="mcp-prompt" readonly></textarea></details>
+            </div>
+            <div class="notice compact">把提示词直接发给本机 AI，它就能读取和修改快影设置、切换追剧保存位置、选择下载目录、添加追剧。修改目录前让它先调用 `list_storage`，不要让它直接改 NAS 文件权限。</div>
           </section>
         </div>
         <div class="settings-pane" data-settings-pane="cleanup">
@@ -171,5 +192,5 @@
   <div class="modal-actions"><button id="cleanSubBtn" class="soft" type="button">清洗重复集</button><button class="primary" type="button" data-close="subDialog">关闭</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js?v=20261208b"></script>
+<script src="/static/app.js?v=20261208c"></script>
 </body></html>

@@ -24,7 +24,7 @@ function timeText(value){if(!value)return'';const d=new Date(String(value).repla
 function switchTab(tab){activeTab=tab;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+tab));document.querySelectorAll('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));location.hash=tab;if(tab==='settings')switchSettingsTab(settingsTab);if(tab==='tasks')refreshJobs();window.scrollTo({top:0,behavior:'smooth'})}
 document.querySelectorAll('.nav-item').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 function switchSettingsTab(tab){
-  if(!['basic','follow','ai','cleanup','auth'].includes(tab))tab='basic';
+  if(!['basic','follow','ai','aiControl','cleanup','auth'].includes(tab))tab='basic';
   settingsTab=tab;localStorage.setItem('kuaiying_settings_tab',tab);
   document.querySelectorAll('[data-settings-tab]').forEach(x=>x.classList.toggle('active',x.dataset.settingsTab===tab));
   document.querySelectorAll('[data-settings-pane]').forEach(x=>x.classList.toggle('active',x.dataset.settingsPane===tab));
@@ -43,6 +43,8 @@ function renderSetup(){
 function renderSettings(){
   const c=appState.config||{};
   document.querySelectorAll('[name=quality]').forEach(x=>x.checked=(c.qualities||[]).includes(x.value));
+  const saveMode=c.subscription_save_mode||'cloud';
+  document.querySelectorAll('[name=submode]').forEach(x=>x.checked=x.value===saveMode);
   $('settingTarget').value=c.target_drive||'quark';$('settingSaveRoot').value=c.save_root||'/快影自动追剧';
   $('settingDownloadRoot').value=c.download_root||'downloads';$('resolvedDownloadRoot').textContent='实际保存到：'+(appState.resolved_download_root||'');
   $('settingCleanup').checked=!!c.cleanup_after_download;$('settingInterval').value=c.interval_minutes||60;$('settingVerify').value=c.verify_sample||40;
@@ -80,6 +82,21 @@ async function detectStorage(){
   try{storageInfo=await api('/api/storage');renderStorage();toast('已列出当前可见目录')}
   catch(err){toast(err.message,true)}
   finally{b.disabled=false;b.textContent='检测可用磁盘'}
+}
+async function generateMcp(){
+  const b=$('genMcpBtn');b.disabled=true;b.textContent='生成中…';
+  try{
+    const d=await api('/api/mcp/config');
+    $('mcpMeta').textContent=`${d.install} · 地址 ${d.base_url} · 密钥 ${d.key}`;
+    $('mcpPrompt').value=d.prompt;$('mcpConfig').value=d.config;
+    $('mcpResult').classList.remove('hidden');
+    toast('已生成 AI 接入提示词');
+  }catch(err){toast(err.message,true)}
+  finally{b.disabled=false;b.textContent='启用 AI 操控 / 生成提示词'}
+}
+async function copyText(value,okText){
+  try{await navigator.clipboard.writeText(value||'');toast(okText)}
+  catch(err){toast('复制失败，请手动选中文本',true)}
 }
 function renderAuth(){
   $('authList').innerHTML=Object.keys(PAN).map(pan=>{
@@ -262,7 +279,7 @@ function renderJobs(){
     const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=j.status==='completed'?100:Math.max(0,Math.min(100,j.progress||0));
     const flow=j.action==='download'?`${PAN[j.source_pan]?.name||esc(j.source_pan)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
     const meta=[j.quality,j.status==='completed'?null:j.episode_label,j.source_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
-    return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
+    return `<article class="job-card"><div class="job-top"><div><h3>${esc(j.title)}</h3><div class="job-meta">${esc(meta)}</div></div><div class="job-badges"><span class="place-badge ${j.action==='download'?'local':'cloud'}">${j.action==='download'?'⬇ 本地':'☁ 云端'}</span><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
   $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async()=>{try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(e){toast(e.message,true)}});
 }
 async function refreshJobs(){try{const d=await api('/api/jobs');appState.jobs=d.jobs||[];renderJobs()}catch(e){}}
@@ -345,11 +362,14 @@ $('cleanSubBtn').onclick=async()=>{
 };
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
   try{await api('/api/settings',{method:'POST',body});$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));
 $('detectStorageBtn').onclick=detectStorage;
+$('genMcpBtn').onclick=generateMcp;
+$('copyMcpPrompt').onclick=()=>copyText($('mcpPrompt').value,'提示词已复制');
+$('copyMcpConfig').onclick=()=>copyText($('mcpConfig').value,'MCP 配置已复制');
 $('copyStorageCmd').onclick=async()=>{
   const cmd=$('storageCommand').textContent||'';
   try{await navigator.clipboard.writeText(cmd);toast('授权命令已复制')}

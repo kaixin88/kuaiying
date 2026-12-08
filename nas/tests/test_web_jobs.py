@@ -115,6 +115,14 @@ class WebTests(unittest.TestCase):
             "download_root": str(self.temp.root / "video"), "cleanup_after_download": True})
         self.assertTrue(saved["ok"])
         self.assertTrue((self.temp.root / "video").is_dir())
+        _, saved_mode = self.request("/api/settings", "POST", {"subscription_save_mode": "local"})
+        self.assertTrue(saved_mode["ok"])
+        _, storage = self.request("/api/storage")
+        self.assertIn("roots", storage)
+        self.assertTrue(storage["roots"])
+        _, mcp = self.request("/api/mcp/config")
+        self.assertIn("mcpServers", mcp["config"])
+        self.assertIn("kuaiying", mcp["prompt"])
         _, saved_ai = self.request("/api/settings", "POST", {
             "ai_base_url": "https://api.example.com/v1", "ai_model": "test-model",
             "ai_clean_enabled": True, "ai_api_key": "sk-secret"})

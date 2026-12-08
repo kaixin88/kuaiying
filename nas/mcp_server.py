@@ -25,7 +25,8 @@ def _token() -> str:
     token = (os.environ.get("KUAIYING_KEY") or "").strip()
     if token:
         return token
-    data_dir = Path(os.environ.get("KUAIYING_DATA_DIR") or (Path(__file__).parent / "data"))
+    raw_dir = os.environ.get("KUAIYING_DATA_DIR")
+    data_dir = Path(raw_dir) if raw_dir else (Path("/data") if Path("/data/ui-token.txt").exists() else (Path(__file__).parent / "data"))
     try:
         return (data_dir / "ui-token.txt").read_text(encoding="utf-8").strip()
     except OSError:
@@ -94,6 +95,27 @@ def tool_list_jobs() -> dict:
     return _request("GET", "/api/jobs", timeout=20)
 
 
+def tool_get_settings() -> dict:
+    state = _request("GET", "/api/state", timeout=20)
+    return {"config": state.get("config", {}),
+            "resolved_download_root": state.get("resolved_download_root", "")}
+
+
+def tool_update_settings(settings: dict) -> dict:
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError("settings 不能为空；先调用 get_settings 查看当前配置")
+    allowed = {"target_drive", "save_root", "download_root", "subscription_save_mode",
+               "qualities", "cleanup_after_download", "interval_minutes", "verify_sample"}
+    unknown = sorted(set(settings) - allowed)
+    if unknown:
+        raise ValueError("不支持的设置项：" + ", ".join(unknown))
+    return _request("POST", "/api/settings", settings, timeout=20)
+
+
+def tool_list_storage() -> dict:
+    return _request("GET", "/api/storage", timeout=20)
+
+
 def tool_download_resource(resource_id: str, action: str = "download", title: str = "") -> dict:
     resource_id = str(resource_id or "").strip()
     if not resource_id:
@@ -141,6 +163,42 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "get_settings",
+        "description": "读取快影当前设置，包括默认保存位置、网盘、目录、清晰度和追剧间隔；API Key 只返回是否已保存。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "update_settings",
+        "description": "修改快影设置，例如把 download_root 改到另一块盘、切换 subscription_save_mode、修改 save_root 或清晰度。执行前先调用 get_settings 并向用户确认。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "settings": {
+                    "type": "object",
+                    "description": "要修改的设置项；只传需要改的字段",
+                    "properties": {
+                        "target_drive": {"type": "string", "enum": ["quark", "guangya", "baidu"]},
+                        "save_root": {"type": "string", "description": "网盘保存目录，例如 /快影自动追剧"},
+                        "download_root": {"type": "string", "description": "NAS 下载目录，可先调用 list_storage 查看可写目录"},
+                        "subscription_save_mode": {"type": "string", "enum": ["cloud", "local"], "description": "cloud=只转存网盘；local=转存后下载到 NAS"},
+                        "qualities": {"type": "array", "items": {"type": "string", "enum": ["2160p", "1080p", "720p", "remux"]}},
+                        "cleanup_after_download": {"type": "boolean"},
+                        "interval_minutes": {"type": "integer", "minimum": 5},
+                        "verify_sample": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["settings"],
+        },
+        "annotations": {"destructiveHint": True},
+    },
+    {
+        "name": "list_storage",
+        "description": "列出快影进程当前能看到的磁盘/目录，以及是否可写，用于给 download_root 选路径。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "download_resource",
         "description": "把搜索结果中的某条片源转存到网盘或下载到 NAS。属于写操作，执行前请让用户确认。",
         "inputSchema": {
@@ -178,6 +236,12 @@ def call_tool(name: str, arguments: dict) -> dict:
                                                  arguments.get("douban_id", "")))
         if name == "list_jobs":
             return _result(tool_list_jobs())
+        if name == "get_settings":
+            return _result(tool_get_settings())
+        if name == "update_settings":
+            return _result(tool_update_settings(arguments.get("settings") or {}))
+        if name == "list_storage":
+            return _result(tool_list_storage())
         if name == "download_resource":
             return _result(tool_download_resource(arguments.get("resource_id", ""),
                                                   arguments.get("action", "download"),

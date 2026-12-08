@@ -90,7 +90,7 @@ PANSOU_URL=http://192.168.1.10:8888 ./install.sh native
 
 ### 多盘 NAS：保存到哪、权限怎么给
 
-自动追剧默认只做“转存到网盘”，不会自动下载到 NAS；保存位置由设置页的「接收转存的网盘」和「网盘保存目录」决定。要下载到本地，是在资源卡上点「下载到 NAS」，保存到「NAS 下载目录」。
+自动追剧的默认保存位置可在设置页选择「云端网盘」或「NAS 本地」，默认是云端：只转存到网盘，不会自动下载到 NAS。选「NAS 本地」后，追剧会先转存到网盘，再自动下载到「NAS 下载目录」。手动「下载到 NAS」不受这个开关限制。
 
 多盘 NAS 建议只给目标目录授权，不要直接 `chmod 777` 整块盘：
 
@@ -114,7 +114,9 @@ volumes:
 
 ## 本地智能体接入
 
-安装后可用 `kuaiying.py mcp` 启动一个 **stdio MCP 服务**，供本机安装的 OpenClaw、Octop、Claude Code 等智能体调用。它不新增网络端口，只通过本机网页 API 操作快影；搜索结果、追剧、任务和下载都能作为工具使用。
+安装后可用 `kuaiying.py mcp` 启动一个 **stdio MCP 服务**，供本机安装的 OpenClaw、Octop、Claude Code 等智能体调用。**不需要单独安装 MCP**，它已经随快影提供；不新增网络端口，只通过本机网页 API 操作快影；搜索、追剧、任务、下载，以及读取和修改设置都能作为工具使用。
+
+网页「设置 → AI 操控」可以一键生成提示词和 MCP 配置，里面包含本机地址、网页密钥、安装说明和可用工具，直接复制给本机 AI 即可。`update_settings` 支持改 `download_root`、`save_root`、`subscription_save_mode`、`target_drive` 等；改目录前可先调用 `list_storage` 看哪些目录可写。
 
 原生安装：
 
@@ -126,7 +128,8 @@ cd /vol1/1000/apps/kuaiying/nas
 Docker 安装：
 
 ```bash
-docker exec -i kuaiying /app/.venv/bin/python kuaiying.py mcp
+docker exec -i -e KUAIYING_DATA_DIR=/data \
+  kuaiying /app/.venv/bin/python kuaiying.py mcp
 ```
 
 客户端配置、可用工具和安全边界见 [MCP.md](MCP.md)。
@@ -176,7 +179,8 @@ http://192.168.1.10:8888/api/search?kw={query}
 | 清晰度 | 2160p、1080p、720p、Remux，可多选 |
 | 接收转存的网盘 | 自己的夸克、光鸭或百度网盘 |
 | 网盘保存目录 | 普通转存和自动追剧的网盘保存位置，默认 `/快影自动追剧` |
-| NAS 下载目录 | 本地下载根目录，可用网页目录选择器修改；自动追剧不会自动下载到这里 |
+| 追剧默认保存位置 | `云端网盘` 只转存；`NAS 本地` 转存后自动下载到 NAS |
+| NAS 下载目录 | 本地下载根目录，可用网页目录选择器修改；选「NAS 本地」时追剧也下载到这里 |
 | 下载后清理 | 所有下载任务的默认行为；想临时关闭就改这里再下载 |
 | 巡检间隔 | 自动追剧的定期检查间隔 |
 | 复核数量 | 每轮抽查多少条已转存资源的有效性 |

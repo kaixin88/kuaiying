@@ -59,6 +59,22 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(rows[0]["quality"], "2160p")
         self.assertEqual(rows[0]["coverage"][0]["end"], 10)
 
+    def test_subscription_local_mode_queues_download(self):
+        sub_id = core.add_subscription("测试剧", ["2160p"], "quark")
+        row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        candidates = [{"signature": "quark:a", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/a",
+                       "passcode": "", "raw_title": "测试剧 2160p 全10集", "quality": "2160p",
+                       "coverage": [{"end": 10}]}]
+        cfg = core.load_config()
+        cfg["verify_links"] = False
+        cfg["subscription_save_mode"] = "local"
+        with mock.patch.object(core, "aggregate_search", return_value=candidates), \
+             mock.patch("jobs.start_job", return_value={"id": 99}) as start:
+            result = core.run_subscription(row, cfg)
+        self.assertEqual(result["saved"], 1)
+        self.assertEqual(start.call_args.args[2], "download")
+        core.remove_subscription(sub_id)
+
     def test_subscription_and_local_records(self):
         sub_id = core.add_subscription("测试剧", ["2160p", "1080p"], "quark")
         row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()

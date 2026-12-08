@@ -64,6 +64,7 @@ DEFAULT_CONFIG = {
     "verify_sample": 40,
     "download_root": "downloads",
     "cleanup_after_download": False,
+    "subscription_save_mode": "cloud",
     "auto_clean_partials": True,
     "partial_min_age_hours": 24,
     "ai_base_url": "",
@@ -125,6 +126,8 @@ def load_config() -> dict:
             cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
     if os.environ.get("KUAIYING_DOWNLOAD_ROOT"):
         cfg["download_root"] = os.environ["KUAIYING_DOWNLOAD_ROOT"].strip()
+    if os.environ.get("KUAIYING_SUBSCRIPTION_SAVE_MODE"):
+        cfg["subscription_save_mode"] = os.environ["KUAIYING_SUBSCRIPTION_SAVE_MODE"].strip().lower()
     if os.environ.get("KUAIYING_KUAISOU_ENABLED") is not None:
         cfg["kuaisou_enabled"] = os.environ["KUAIYING_KUAISOU_ENABLED"].strip().lower() in (
             "1", "true", "yes", "on")
@@ -142,6 +145,8 @@ def load_config() -> dict:
     cfg["kuaisou_timeout"] = max(8, int(cfg.get("kuaisou_timeout") or 20))
     cfg["kuaisou_cache_seconds"] = max(30, int(cfg.get("kuaisou_cache_seconds") or 600))
     cfg["kuaisou_max_items"] = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
+    if cfg.get("subscription_save_mode") not in ("cloud", "local"):
+        cfg["subscription_save_mode"] = "cloud"
     return cfg
 
 
@@ -961,6 +966,21 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                               (int(row["id"]), item["signature"])).fetchone()
         if not resource or resource["transferred_at"]:
             continue
+        if sub_cfg.get("subscription_save_mode") == "local":
+            try:
+                import jobs
+                cleanup = bool(cfg.get("cleanup_after_download")) and sub_cfg["target_drive"] != "guangya"
+                job = jobs.start_job(item, title, "download", sub_cfg["target_drive"], cleanup,
+                                     str(cfg.get("download_root") or ""))
+                db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
+                db.commit()
+                saved += 1
+                record_activity(db, f"{title} {quality}：已提交下载到 NAS（任务 #{job['id']}）")
+                break
+            except Exception as exc:
+                failed += 1
+                record_activity(db, f"{title} {quality}：提交本地下载失败：{exc}")
+                continue
         try:
             transfer = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
             db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))

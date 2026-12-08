@@ -13,6 +13,9 @@ class McpTests(unittest.TestCase):
         self.assertIn("search", names)
         self.assertIn("add_subscription", names)
         self.assertIn("download_resource", names)
+        self.assertIn("get_settings", names)
+        self.assertIn("update_settings", names)
+        self.assertIn("list_storage", names)
 
     def test_unknown_method(self):
         response = mcp_server.handle({"jsonrpc": "2.0", "id": 3, "method": "unknown"})
