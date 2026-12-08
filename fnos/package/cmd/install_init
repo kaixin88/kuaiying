@@ -1,0 +1,6 @@
+#!/bin/bash
+# 安装前：检查依赖运行时；具体目录由 main 在首次启动时初始化。
+if ! command -v python3 >/dev/null 2>&1 && [ ! -x /var/apps/python312/target/bin/python3 ]; then
+    echo "缺少 Python 运行时（python312），请确认应用依赖可以安装。" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+fi
+exit 0

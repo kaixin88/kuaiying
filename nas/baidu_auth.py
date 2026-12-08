@@ -18,10 +18,11 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Sa
 
 def qr_data_uri(payload: str) -> str:
     import qrcode
-    image = qrcode.make(payload)
+    import qrcode.image.svg
+    image = qrcode.make(payload, image_factory=qrcode.image.svg.SvgPathImage)
     buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    image.save(buf)
+    return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def jsonp(text: str) -> dict:

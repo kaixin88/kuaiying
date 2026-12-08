@@ -1,0 +1,4 @@
+#!/bin/bash
+mkdir -p "${TRIM_PKGVAR}/data" "${TRIM_PKGTMP:-/tmp}" 2>/dev/null || true
+touch "${TRIM_PKGVAR}/kuaiying.log" 2>/dev/null || true
+exit 0

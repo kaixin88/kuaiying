@@ -7,4 +7,8 @@
 *.service text eol=lf
 Dockerfile text eol=lf
 .env.example text eol=lf
+fnos/package/cmd/** text eol=lf
+*.fpk binary
+*.PNG binary
+*.png binary
 nas/vendor/** -text

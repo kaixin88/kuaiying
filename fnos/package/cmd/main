@@ -1,0 +1,161 @@
+#!/bin/bash
+# 快影自动追剧 · 飞牛 fnOS 生命周期脚本
+
+APP_DIR="${TRIM_APPDEST}"
+CODE_DIR="${APP_DIR}/kuaiying"
+DATA_ROOT="${TRIM_PKGVAR}"
+LOG_FILE="${DATA_ROOT}/kuaiying.log"
+SOCKET_PATH="${APP_DIR}/app.sock"
+TOKEN_FILE="${DATA_ROOT}/data/ui-token.txt"
+WEB_PID="${DATA_ROOT}/web.pid"
+GATEWAY_PID="${DATA_ROOT}/gateway.pid"
+AGENT_PID="${DATA_ROOT}/agent.pid"
+UI_PORT="${KUAIYING_UI_PORT:-18765}"
+GATEWAY_PREFIX="/app/KuaiyingAuto"
+
+export PATH="/var/apps/python312/target/bin:/var/apps/nodejs_v22/target/bin:/var/apps/nodejs_v24/target/bin:${PATH}"
+export HOME="${TRIM_PKGHOME:-${DATA_ROOT}}"
+export TMPDIR="${TRIM_PKGTMP:-/tmp}"
+export PYTHONPATH="${CODE_DIR}:${APP_DIR}/pylib"
+export PYTHONUNBUFFERED=1
+
+mkdir -p "${DATA_ROOT}/data" "${TRIM_PKGTMP:-/tmp}"
+touch "$LOG_FILE"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG_FILE"
+}
+
+fail() {
+    echo "$*" >> "$LOG_FILE"
+    echo "$*" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    exit 1
+}
+
+node_bin() {
+    if command -v node >/dev/null 2>&1; then
+        command -v node
+    elif [ -x /var/apps/nodejs_v24/target/bin/node ]; then
+        echo /var/apps/nodejs_v24/target/bin/node
+    elif [ -x /var/apps/nodejs_v22/target/bin/node ]; then
+        echo /var/apps/nodejs_v22/target/bin/node
+    else
+        echo ""
+    fi
+}
+
+prepare_env() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        fail "缺少 Python 运行时，请确认应用依赖 python312 已安装。"
+    fi
+    if [ ! -d "$CODE_DIR" ]; then
+        fail "应用运行文件不完整，请重新安装。"
+    fi
+
+    SHARE_ROOT="${TRIM_DATA_SHARE_PATHS%%:*}"
+    if [ -n "$SHARE_ROOT" ] && [ -d "$SHARE_ROOT" ]; then
+        DOWNLOAD_ROOT="$SHARE_ROOT"
+    else
+        DOWNLOAD_ROOT="${DATA_ROOT}/downloads"
+        mkdir -p "$DOWNLOAD_ROOT"
+    fi
+
+    if [ ! -s "$TOKEN_FILE" ]; then
+        mkdir -p "$(dirname "$TOKEN_FILE")"
+        python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$TOKEN_FILE" 2>/dev/null \
+            || fail "无法生成网页访问密钥。"
+        chmod 600 "$TOKEN_FILE"
+    fi
+
+    export KUAIYING_HOME="$DATA_ROOT"
+    export KUAIYING_DATA_DIR="${DATA_ROOT}/data"
+    export KUAIYING_CONFIG_FILE="${DATA_ROOT}/config.json"
+    export KUAIYING_DOWNLOAD_ROOT="$DOWNLOAD_ROOT"
+    export KUAIYING_UI_TOKEN="$(cat "$TOKEN_FILE")"
+    export KUAIYING_UI_PORT="$UI_PORT"
+    NODE_BIN="$(node_bin)"
+    if [ -n "$NODE_BIN" ]; then
+        export PATH="$(dirname "$NODE_BIN"):${PATH}"
+    fi
+    log "下载目录：$DOWNLOAD_ROOT"
+}
+
+check_pid() {
+    [ -f "$1" ] || return 1
+    local pid
+    pid="$(head -n 1 "$1" | tr -d '[:space:]')"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+status_app() {
+    check_pid "$WEB_PID" && check_pid "$GATEWAY_PID" && check_pid "$AGENT_PID" && [ -S "$SOCKET_PATH" ]
+}
+
+stop_app() {
+    for pidfile in "$WEB_PID" "$GATEWAY_PID" "$AGENT_PID"; do
+        if [ -f "$pidfile" ]; then
+            pid="$(head -n 1 "$pidfile" | tr -d '[:space:]')"
+            [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+    sleep 1
+    for pidfile in "$WEB_PID" "$GATEWAY_PID" "$AGENT_PID"; do
+        if [ -f "$pidfile" ]; then
+            pid="$(head -n 1 "$pidfile" | tr -d '[:space:]')"
+            [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pidfile"
+    done
+    rm -f "$SOCKET_PATH"
+}
+
+start_app() {
+    if status_app; then
+        return 0
+    fi
+    stop_app
+    prepare_env
+
+    cd "$CODE_DIR" || fail "无法进入应用目录。"
+
+    log "启动网页服务：127.0.0.1:${UI_PORT}"
+    python3 kuaiying.py ui --host 127.0.0.1 --port "$UI_PORT" >> "$LOG_FILE" 2>&1 &
+    echo $! > "$WEB_PID"
+
+    log "启动统一网关：${SOCKET_PATH}"
+    SOCKET_PATH="$SOCKET_PATH" GATEWAY_PREFIX="$GATEWAY_PREFIX" \
+        UPSTREAM_HOST=127.0.0.1 UPSTREAM_PORT="$UI_PORT" UI_TOKEN_FILE="$TOKEN_FILE" \
+        python3 gateway.py >> "$LOG_FILE" 2>&1 &
+    echo $! > "$GATEWAY_PID"
+
+    log "启动自动追剧后台"
+    python3 kuaiying.py run --daemon >> "$LOG_FILE" 2>&1 &
+    echo $! > "$AGENT_PID"
+
+    sleep 3
+    if status_app; then
+        log "快影启动完成。"
+        return 0
+    fi
+    log "启动失败，最近日志："
+    tail -n 30 "$LOG_FILE" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true
+    stop_app
+    exit 1
+}
+
+case "$1" in
+    start)
+        start_app
+        ;;
+    stop)
+        stop_app
+        ;;
+    status)
+        if status_app; then exit 0; fi
+        exit 3
+        ;;
+    *)
+        echo "Unknown command: $1" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+        exit 1
+        ;;
+esac

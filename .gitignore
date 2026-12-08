@@ -11,4 +11,8 @@ __pycache__/
 *.pyc
 .venv/
 .runtime/
+# 飞牛本地打包工具、暂存目录与产物
+.fnos/
+fnos/build/
+dist/
 .DS_Store

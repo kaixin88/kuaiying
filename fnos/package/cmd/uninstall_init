@@ -1,0 +1,12 @@
+#!/bin/bash
+# 卸载前尽量停掉后台进程，不删除用户的追剧数据和下载文件。
+APP_DIR="${TRIM_APPDEST}"
+for pidfile in "${TRIM_PKGVAR}/web.pid" "${TRIM_PKGVAR}/gateway.pid" "${TRIM_PKGVAR}/agent.pid"; do
+    if [ -f "$pidfile" ]; then
+        pid="$(head -n 1 "$pidfile" | tr -d '[:space:]')"
+        [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+        rm -f "$pidfile"
+    fi
+done
+rm -f "${APP_DIR}/app.sock"
+exit 0

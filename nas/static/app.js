@@ -10,10 +10,12 @@ let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchClean
 if(!['basic','follow','ai','cleanup','auth'].includes(settingsTab))settingsTab='basic';
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(message,error=false){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').className='toast'+(error?' error':'');toastTimer=setTimeout(()=>$('toast').classList.add('hidden'),error?6500:3500)}
+const API_BASE=(location.pathname.match(/^\/app\/[^/]+/)||[''])[0];
+const GATEWAY=API_BASE!=='';
 async function api(path,options={}){
   const headers={...(options.headers||{}),Authorization:'Bearer '+KEY};
   if(options.body&&typeof options.body!=='string'){headers['Content-Type']='application/json';options.body=JSON.stringify(options.body)}
-  const response=await fetch(path,{...options,headers});
+  const response=await fetch(API_BASE+path,{...options,headers});
   let data={};try{data=await response.json()}catch(e){}
   if(response.status===401){$('login').classList.remove('hidden');throw new Error(data.error||'需要访问密钥')}
   if(!response.ok||data.error)throw new Error(data.error||('请求失败 '+response.status));
@@ -438,9 +440,9 @@ document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{const d=$(b.
 async function openFs(target){fsTarget=target;$('fsDialog').showModal();await loadFs(target.value||'')}
 async function loadFs(path){try{const data=await api('/api/fs'+(path?'?path='+encodeURIComponent(path):''));fsPath=data.path;$('fsCurrent').textContent=fsPath;$('fsUp').disabled=!data.parent;$('fsUp').dataset.parent=data.parent||'';$('fsDirs').innerHTML=data.directories.length?data.directories.map(d=>`<button type="button" class="fs-entry" data-path="${esc(d.path)}"><span>▰</span>${esc(d.name)}</button>`).join(''):'<div class="empty">当前目录没有子文件夹</div>';$('fsDirs').querySelectorAll('[data-path]').forEach(b=>b.onclick=()=>loadFs(b.dataset.path))}catch(e){toast(e.message,true);if(path)loadFs('')}}
 $('fsUp').onclick=()=>loadFs($('fsUp').dataset.parent);$('fsSelect').onclick=()=>{if(fsTarget)fsTarget.value=fsPath;$('fsDialog').close()};$('fsMkdir').onclick=async()=>{const name=$('fsNewName').value.trim();if(!name)return;try{await api('/api/fs/mkdir',{method:'POST',body:{parent:fsPath,name}});$('fsNewName').value='';await loadFs(fsPath)}catch(e){toast(e.message,true)}};
-setInterval(()=>{if(KEY&&(activeTab==='tasks'||(appState.jobs||[]).some(x=>['queued','transferring','downloading','cleaning'].includes(x.status))))refreshJobs()},2000);
-setInterval(()=>{if(KEY&&!document.querySelector('dialog[open]'))loadState().catch(()=>{})},20000);
+setInterval(()=>{if((KEY||GATEWAY)&&(activeTab==='tasks'||(appState.jobs||[]).some(x=>['queued','transferring','downloading','cleaning'].includes(x.status))))refreshJobs()},2000);
+setInterval(()=>{if((KEY||GATEWAY)&&!document.querySelector('dialog[open]'))loadState().catch(()=>{})},20000);
 activeTab=location.hash.slice(1);if(!['search','tasks','settings'].includes(activeTab))activeTab='tasks';switchTab(activeTab);
-if(KEY)loadState().catch(e=>{$('loginError').textContent=e.message});else $('login').classList.remove('hidden');
+if(KEY||GATEWAY)loadState().catch(e=>{$('loginError').textContent=e.message});else $('login').classList.remove('hidden');
 
 

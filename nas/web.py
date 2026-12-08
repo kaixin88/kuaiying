@@ -34,6 +34,9 @@ VERIFY_LOCK = threading.Lock()
 
 
 def ui_token() -> str:
+    env_token = os.environ.get("KUAIYING_UI_TOKEN", "").strip()
+    if len(env_token) >= 32:
+        return env_token
     if TOKEN_FILE.exists():
         value = TOKEN_FILE.read_text(encoding="utf-8").strip()
         if len(value) >= 32:
