@@ -128,6 +128,63 @@ def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: boo
     return core.get_transfer_job(job_id)
 
 
+def run_fetch(job_id: int) -> None:
+    """把已经在网盘里的文件（或目录）下载到 NAS，不重新转存。"""
+    job = core.get_transfer_job(job_id)
+    if not job:
+        return
+    if core.job_canceled(job_id):
+        return
+    cfg = core.load_config()
+    os.environ.update(core.auth_env())
+    try:
+        root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        core.update_transfer_job(job_id, download_root=str(root), status="downloading", progress=3,
+            message="正在从网盘下载到 NAS")
+        local = downloads.download_any(job["target_drive"], job["source_url"],
+                                       str(job.get("quality") or "") or "file", root, job["title"],
+                                       lambda d, t, c: _progress(job_id, d, t, c))
+        core.update_transfer_job(job_id, local_path=local["path"], status="completed", progress=100,
+            downloaded_bytes=local.get("bytes") or 0,
+            message=f"已下载到 NAS：{local['files']} 个文件")
+        core.log_activity(f"已从网盘下载到 NAS：{job['title']}，{local['files']} 个文件")
+        if job.get("subscription_id"):
+            try:
+                import library
+                library.sync(int(job["subscription_id"]), cfg, prune=False)
+            except Exception as exc:
+                core.log(f"下载后入库扫描失败：{exc}")
+    except Exception as exc:
+        core.update_transfer_job(job_id, status="error", error=str(exc), message=str(exc))
+        core.log_activity(f"从网盘下载失败：{job['title']}，{exc}")
+
+
+def start_fetch(drive: str, remote_path: str, mode: str, title: str, download_root: str = "",
+                subscription_id: int | None = None) -> dict:
+    """用户点「下载」时创建的任务：直接从网盘已有文件下载，不再转存分享。"""
+    if drive not in core.DRIVES:
+        raise ValueError("未知网盘")
+    remote_path = str(remote_path or "").strip()
+    if not remote_path:
+        raise ValueError("缺少网盘文件路径")
+    mode = "folder" if mode == "folder" else "file"
+    root = Path(download_root).expanduser() if download_root else core.download_root_path()
+    if not root.is_absolute():
+        root = core.HOME_DIR / root
+    root.mkdir(parents=True, exist_ok=True)
+    candidate = {"pan_type": drive, "share_url": remote_path, "raw_title": title, "quality": mode}
+    duplicate = core.find_duplicate_job(title, remote_path, "fetch", include_completed=False)
+    if duplicate:
+        duplicate = dict(duplicate)
+        duplicate["duplicate"] = True
+        return duplicate
+    job_id = core.create_transfer_job(candidate, title, "fetch", drive, False, str(root.resolve()),
+                                      subscription_id=subscription_id)
+    threading.Thread(target=run_fetch, args=(job_id,), daemon=True).start()
+    return core.get_transfer_job(job_id)
+
+
 def retry_cleanup(job_id: int) -> dict:
     job = core.get_transfer_job(job_id)
     if not job or job.get("status") != "completed" or not job.get("local_path"):

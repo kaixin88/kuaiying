@@ -440,6 +440,26 @@ class Handler(BaseHTTPRequestHandler):
                 job = jobs.start_job(candidate, str(data.get("title") or candidate["title"]), action,
                     drive, cleanup, str(data.get("download_root") or ""))
                 self.json({"ok": True, "job": job, "duplicate": bool(job.get("duplicate"))})
+            elif route == "/api/files/download":
+                drive = str(data.get("drive") or "").strip()
+                path = str(data.get("path") or "").strip()
+                title = str(data.get("title") or "").strip() or Path(path).stem
+                mode = "folder" if str(data.get("mode") or "") == "folder" else "file"
+                if not path:
+                    raise ValueError("缺少网盘文件路径")
+                sub_id = int(data.get("subscription_id") or 0) or None
+                job = jobs.start_fetch(drive, path, mode, title, str(data.get("download_root") or ""), sub_id)
+                self.json({"ok": True, "job": job, "duplicate": bool(job.get("duplicate"))})
+            elif route.startswith("/api/jobs/") and route.endswith("/download"):
+                job_id = int(route.split("/")[3])
+                job = core.get_transfer_job(job_id)
+                if not job:
+                    raise ValueError("任务不存在")
+                if not job.get("remote_folder"):
+                    raise ValueError("这个任务还没有网盘目录，无法再从网盘下载")
+                self.json({"ok": True, "job": jobs.start_fetch(
+                    str(job["target_drive"]), str(job["remote_folder"]), "folder", str(job["title"]),
+                    str(job.get("download_root") or ""), job.get("subscription_id"))})
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
                 job_id = int(route.split("/")[3])
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})

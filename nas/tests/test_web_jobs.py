@@ -76,6 +76,19 @@ class WebTests(unittest.TestCase):
             raw = response.read()
             return response.status, json.loads(raw) if "json" in response.headers.get("Content-Type", "") else raw.decode()
 
+    def test_cloud_file_and_job_download_routes(self):
+        with mock.patch.object(web.jobs, "start_fetch", return_value={"id": 7, "action": "fetch"}) as fetch:
+            _, data = self.request("/api/files/download", "POST", {
+                "drive": "quark", "path": "/快影自动追剧/测试剧/01.mp4", "title": "测试剧",
+                "mode": "file", "subscription_id": 3})
+        self.assertTrue(data["ok"])
+        self.assertEqual(fetch.call_args.args[:4],
+                         ("quark", "/快影自动追剧/测试剧/01.mp4", "file", "测试剧"))
+        job_id = core.create_transfer_job({"pan_type": "quark", "share_url": "https://pan.quark.cn/s/x"},
+                                          "测试剧", "transfer", "quark", False)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.request(f"/api/jobs/{job_id}/download", "POST", {})
+
     def test_settings_target_drive_narrows_source(self):
         self.assertEqual(core.load_config()["source_drives"], ["quark"])
         self.request("/api/settings", "POST", {"target_drive": "baidu"})

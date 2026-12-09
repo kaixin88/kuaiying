@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261209e">
+<link rel="stylesheet" href="static/style.css?v=20261209f">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -73,7 +73,7 @@
     <div id="jobs" class="job-list"></div>
   </section>
   </div>
-  <details class="activity-card"><summary>查看运行记录</summary><div id="activity" class="activity-list"></div></details>
+  <details class="activity-card" open><summary>运行记录</summary><div id="activity" class="activity-list"></div></details>
 </section>
 <section id="page-settings" class="page">
   <div class="page-title"><div><h1>设置</h1></div></div>
@@ -184,6 +184,13 @@
  <div class="fs-toolbar"><button id="fsUp" class="soft" type="button">↑ 上一级</button><input id="fsNewName" placeholder="新文件夹名称"><button id="fsMkdir" class="soft" type="button">新建</button></div>
  <div id="fsDirs" class="fs-list"></div><div class="modal-actions"><button id="fsSelect" class="primary" type="button">选择当前目录</button></div>
 </dialog>
+<dialog id="jobDialog" class="modal">
+  <button type="button" class="modal-close" data-close="jobDialog">×</button>
+  <h2 id="jobDialogTitle">任务详情</h2>
+  <p id="jobDialogMeta" class="muted"></p>
+  <div id="jobDialogBody" class="job-detail"></div>
+  <div class="modal-actions"><button id="jobDownloadBtn" class="primary hidden" type="button">下载到 NAS</button><button class="soft" type="button" data-close="jobDialog">关闭</button></div>
+</dialog>
 <dialog id="subDialog" class="modal sub-modal">
   <button type="button" class="modal-close" data-close="subDialog">×</button>
   <h2 id="subDialogTitle">追剧详情</h2>
@@ -210,5 +217,5 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261209e"></script>
+<script src="static/app.js?v=20261209f"></script>
 </body></html>

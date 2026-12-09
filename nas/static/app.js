@@ -353,18 +353,50 @@ function renderJobs(){
   const items=jobs.filter(x=>taskFilter==='all'||(taskFilter==='active'?active.includes(x):x.status===taskFilter));
   $('jobs').innerHTML=items.length?items.map(j=>{
     const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=j.status==='completed'?100:Math.max(0,Math.min(100,j.progress||0));
-    const flow=j.action==='download'?`${PAN[j.source_pan]?.name||esc(j.source_pan)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
-    const meta=[j.quality,j.status==='completed'?null:j.episode_label,j.source_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
-    return `<article class="job-card"><div class="job-top"><div><div class="job-headline"><h3>${esc(j.title)}</h3><span class="place-badge ${j.action==='download'?'local':'cloud'}">${j.action==='download'?'⬇ 本地':'☁ 云端'}</span></div><div class="job-meta">${esc(meta)}</div></div><div class="job-badges"><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}${running?'':'<button class="text-btn danger" data-delete-job="'+j.id+'">删除</button>'}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
-  $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async()=>{try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(e){toast(e.message,true)}});
-  $('jobs').querySelectorAll('[data-delete-job]').forEach(b=>b.onclick=()=>{
+    const toLocal=j.action==='download'||j.action==='fetch';
+    const flow=toLocal?`${PAN[j.target_drive]?.name||esc(j.target_drive)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
+    const kind=j.action==='fetch'?'从网盘下载':toLocal?'下载到 NAS':'转存';
+    const meta=[j.action==='fetch'?null:j.quality,j.status==='completed'?null:j.episode_label,j.source_label,flow,kind,timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
+    return `<article class="job-card" data-job-open="${j.id}"><div class="job-top"><div><div class="job-headline"><h3>${esc(j.title)}</h3><span class="place-badge ${toLocal?'local':'cloud'}">${toLocal?'⬇ 本地':'☁ 云端'}</span></div><div class="job-meta">${esc(meta)}</div></div><div class="job-badges"><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}${running?'':'<button class="text-btn danger" data-delete-job="'+j.id+'">删除</button>'}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
+  $('jobs').querySelectorAll('[data-job-open]').forEach(el=>el.onclick=e=>{if(e.target.closest('button'))return;openJob(el.dataset.jobOpen)});
+  $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async e=>{e.stopPropagation();try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(ex){toast(ex.message,true)}});
+  $('jobs').querySelectorAll('[data-delete-job]').forEach(b=>b.onclick=e=>{
+    e.stopPropagation();
     const j=(appState.jobs||[]).find(x=>String(x.id)===b.dataset.deleteJob);if(!j)return;
     deleteJobId=j.id;
-    $('deleteJobMeta').textContent=`${j.title} · ${j.action==='download'?'下载到 NAS':'转存到网盘'}`;
+    $('deleteJobMeta').textContent=`${j.title} · ${j.action==='download'||j.action==='fetch'?'下载到 NAS':'转存到网盘'}`;
     $('deleteJobNote').textContent=j.subscription_id?'这部剧还在追剧：删除后，下次巡检发现缺集会重新下载。不想自动补回，请先在「我的追剧」里移除。':'';
     $('deleteJobDialog').showModal();
   });
 }
+// 点开任务看详情；已经转存到网盘的，可以直接再下载到 NAS。
+let jobDetail=null;
+function openJob(id){
+  const j=(appState.jobs||[]).find(x=>String(x.id)===String(id));if(!j)return;
+  jobDetail=j;
+  const kind=j.action==='fetch'?'从网盘下载':(j.action==='download'?'下载到 NAS':'转存到网盘');
+  $('jobDialogTitle').textContent=j.title||'任务详情';
+  $('jobDialogMeta').textContent=[kind,j.action==='fetch'?'':j.quality,timeText(j.created_at)].filter(Boolean).join(' · ');
+  const rows=[['状态',STATUS[j.status]||j.status],['网盘',PAN[j.target_drive]?.name||j.target_drive||'-'],
+    ['来源',j.source_label||'-'],j.remote_folder?['网盘目录',j.remote_folder]:null,
+    j.local_path?['本地位置',j.local_path]:null,
+    j.total_bytes?['大小',`${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`]:null,
+    j.message?['情况',j.message]:null,j.error?['错误',j.error]:null].filter(Boolean);
+  $('jobDialogBody').innerHTML=rows.map(([k,v])=>`<div class="job-detail-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
+  $('jobDownloadBtn').classList.toggle('hidden',j.action==='fetch'||!j.remote_folder||j.status!=='completed');
+  if(!$('jobDialog').open)$('jobDialog').showModal();
+}
+$('jobDownloadBtn').onclick=async()=>{
+  if(!jobDetail)return;
+  const btn=$('jobDownloadBtn');btn.disabled=true;btn.textContent='正在提交…';
+  try{
+    const data=await api(`/api/jobs/${jobDetail.id}/download`,{method:'POST',body:{}});
+    $('jobDialog').close();
+    toast(data.duplicate?'这个目录已有下载任务在进行中':'已开始下载到 NAS，进度在「下载与转存」');
+    await refreshJobs();
+  }catch(e){toast(e.message,true)}
+  finally{btn.disabled=false;btn.textContent='下载到 NAS'}
+};
 // 删除范围由用户选；云端和本地都只是「尝试删除」，没有的就跳过。
 let deleteJobId=null;
 document.querySelectorAll('[data-delete-scope]').forEach(b=>b.onclick=async()=>{
@@ -441,8 +473,17 @@ function renderSubDetail(){
   const shown=files.filter(x=>subFileLocation==='all'||x.location===subFileLocation);
   $('subFiles').innerHTML=shown.length?shown.map(f=>{
     const ep=episodeText(f),loc=f.location==='cloud'?'网盘端':'本地';
-    return `<div class="sub-file-row"><div class="sub-file-ep">${esc(ep)}</div><div class="sub-file-main"><b>${esc(f.name)}</b><span>${esc(f.path)}</span></div><div class="sub-file-side"><span class="storage-chip ${f.location}">${loc}</span><small>${bytes(f.size_bytes)}</small></div></div>`
+    const action=f.location==='cloud'?(f.drive==='guangya'?'<small class="muted">光鸭需客户端下载</small>':`<button class="text-btn" type="button" data-file-download="${esc(f.path)}" data-file-drive="${esc(f.drive)}">下载</button>`):'';
+    return `<div class="sub-file-row"><div class="sub-file-ep">${esc(ep)}</div><div class="sub-file-main"><b>${esc(f.name)}</b><span>${esc(f.path)}</span></div><div class="sub-file-side"><span class="storage-chip ${f.location}">${loc}</span><small>${bytes(f.size_bytes)}</small>${action}</div></div>`
   }).join(''):'<div class="empty"><b>这个位置还没有文件</b><p>有新集转存或下载后，会在这里按集列出。</p></div>';
+  $('subFiles').querySelectorAll('[data-file-download]').forEach(b=>b.onclick=async()=>{
+    const s=(subDetail&&subDetail.subscription)||{};
+    b.disabled=true;b.textContent='已提交';
+    try{
+      await api('/api/files/download',{method:'POST',body:{drive:b.dataset.fileDrive,path:b.dataset.fileDownload,title:s.title||'',mode:'file',subscription_id:s.id}});
+      toast('已开始下载这一集，进度在「下载与转存」');refreshJobs();
+    }catch(e){toast(e.message,true);b.disabled=false;b.textContent='下载'}
+  });
 }
 
 $('subDialog').addEventListener('click',e=>{if(e.target===$('subDialog'))$('subDialog').close()});

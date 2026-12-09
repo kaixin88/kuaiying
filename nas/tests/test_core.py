@@ -436,6 +436,25 @@ class DoubanSearchFilterTests(unittest.TestCase):
         self.assertEqual([row["title"] for row in out], ["正常电影"])
 
 
+class CloudFetchJobTests(unittest.TestCase):
+    def test_fetch_uses_remote_path_without_transfer(self):
+        root = Path(tempfile.mkdtemp())
+        with mock.patch.object(jobs, "run_fetch"):
+            job = jobs.start_fetch("quark", "/快影自动追剧/测试剧/01.mp4", "file", "测试剧", str(root))
+        self.assertEqual(job["action"], "fetch")
+        self.assertEqual(job["source_url"], "/快影自动追剧/测试剧/01.mp4")
+        self.assertEqual(job["quality"], "file")
+        self.assertEqual(job["target_drive"], "quark")
+
+    def test_fetch_rejects_unknown_drive(self):
+        with self.assertRaises(ValueError):
+            jobs.start_fetch("bad", "/a.mp4", "file", "测试剧")
+
+    def test_fetch_requires_remote_path(self):
+        with self.assertRaises(ValueError):
+            jobs.start_fetch("quark", "  ", "file", "测试剧")
+
+
 if __name__ == "__main__":
     unittest.main()
 

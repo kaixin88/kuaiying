@@ -273,3 +273,10 @@
 .delete-job-options button{width:100%;padding:14px 8px}
 
 /* ---- 2026-12-09 百度图形验证码 ---- */
+
+.job-card{cursor:pointer}
+.job-card:hover{border-color:#cbc7ff;box-shadow:0 8px 25px rgba(38,42,73,.06)}
+.job-detail-row{display:flex;gap:12px;padding:8px 0;border-bottom:1px solid #f0f1f4;font-size:13px}
+.job-detail-row span{color:var(--muted);flex:0 0 82px}
+.job-detail-row b{font-weight:600;word-break:break-all}
+

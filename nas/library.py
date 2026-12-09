@@ -544,8 +544,12 @@ def delete_job_files(job_id: int, scope: str = "all") -> dict:
     sub = _sub_of_job(job)
     result = {"cloud": 0, "local": 0, "notes": []}
     if scope in ("cloud", "all"):
-        result["cloud"], notes = _delete_job_cloud(job, sub, cfg)
-        result["notes"] += notes
+        if str(job.get("action") or "") == "fetch":
+            # 从网盘下载的任务只读，不动网盘里的原始文件。
+            result["notes"].append("这是从网盘下载的任务，网盘里的文件没有删除")
+        else:
+            result["cloud"], notes = _delete_job_cloud(job, sub, cfg)
+            result["notes"] += notes
     if scope in ("local", "all"):
         result["local"], notes = _delete_job_local(job, sub, cfg)
         result["notes"] += notes

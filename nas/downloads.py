@@ -216,6 +216,123 @@ def _download_guangya(remote_folder: str, root: Path, title: str, progress) -> d
     return {"path": str(destination), "files": count, "bytes": size}
 
 
+def _quark_locate(client: QuarkClient, remote_path: str) -> tuple[str, str]:
+    """按完整路径在夸克里找目录或单个文件，返回 ("dir" | "file", fid)。"""
+    parts = [x for x in str(remote_path or "").replace("\\", "/").split("/") if x]
+    if not parts:
+        raise RuntimeError("拒绝操作夸克根目录")
+    folder = "0"
+    for index, part in enumerate(parts):
+        entries = _all_quark(client, folder)
+        dirs = [x for x in entries if x.get("file_type") == 0 and x.get("file_name") == part]
+        files = [x for x in entries if x.get("file_type") != 0 and x.get("file_name") == part]
+        last = index == len(parts) - 1
+        if dirs:
+            if last:
+                return "dir", dirs[0]["fid"]
+            folder = dirs[0]["fid"]
+            continue
+        if files and last:
+            return "file", files[0]["fid"]
+        raise RuntimeError("夸克网盘里找不到：" + remote_path)
+    raise RuntimeError("夸克网盘里找不到：" + remote_path)
+
+
+def _download_quark_one(remote_path: str, root: Path, title: str, progress) -> dict:
+    cookie = (load_auth().get("quark") or {}).get("cookie")
+    if not cookie:
+        raise RuntimeError("请先授权夸克网盘")
+    client = QuarkClient(cookie=cookie)
+    kind, fid = _quark_locate(client, remote_path)
+    if kind == "dir":
+        return _download_quark(remote_path, root, title, progress)
+    name = safe_filename(Path(str(remote_path).replace("\\", "/")).name or "未命名")
+    destination = root / safe_filename(title or Path(name).stem)
+    destination.mkdir(parents=True, exist_ok=True)
+    target = destination / name
+    part = target.with_name(target.name + ".part")
+    if progress:
+        progress(0, 0, name)
+    client.download_file(fid, str(part),
+        progress=(lambda written, _name=name: progress(written, 0, _name)) if progress else None)
+    part.replace(target)
+    size = target.stat().st_size
+    if progress:
+        progress(size, size, name)
+    return {"path": str(target), "files": 1, "bytes": size}
+
+
+def _baidu_locate(client: Baidu, remote_path: str) -> tuple[str, dict]:
+    """按完整路径在百度网盘里找目录或文件，文件返回带 dlink 的条目。"""
+    parts = [x for x in str(remote_path or "").replace("\\", "/").split("/") if x]
+    if not parts:
+        raise RuntimeError("拒绝操作百度根目录")
+    parent = "/" + "/".join(parts[:-1]) if len(parts) > 1 else "/"
+    name = parts[-1]
+    for item in client.list_own(parent, with_dlink=True):
+        if item.get("server_filename") != name:
+            continue
+        if int(item.get("isdir") or 0) == 1:
+            return "dir", item
+        if not item.get("dlink"):
+            raise RuntimeError("百度没有返回文件下载地址：" + name)
+        return "file", item
+    raise RuntimeError("百度网盘里找不到：" + remote_path)
+
+
+def _download_baidu_one(remote_path: str, root: Path, title: str, progress) -> dict:
+    client = Baidu(cookie_str())
+    kind, info = _baidu_locate(client, remote_path)
+    if kind == "dir":
+        return _download_baidu(remote_path, root, title, progress)
+    name = safe_filename(info.get("server_filename") or "未命名")
+    destination = root / safe_filename(title or Path(name).stem)
+    destination.mkdir(parents=True, exist_ok=True)
+    target = destination / name
+    part = target.with_name(target.name + ".part")
+    if progress:
+        progress(0, 0, name)
+    request = urllib.request.Request(info["dlink"], headers={
+        "User-Agent": "netdisk;P2SP;2.2.91.136", "Referer": "https://pan.baidu.com/"})
+    written = 0
+    with client.opener.open(request, timeout=120) as response, part.open("wb") as output:
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            output.write(chunk)
+            written += len(chunk)
+            if progress:
+                progress(written, int(info.get("size") or 0), name)
+    size = part.stat().st_size
+    expected = int(info.get("size") or 0)
+    if expected and size != expected:
+        raise RuntimeError(f"文件大小校验失败：{name}（{size}/{expected}）")
+    part.replace(target)
+    if progress:
+        progress(size, expected or size, name)
+    return {"path": str(target), "files": 1, "bytes": size}
+
+
+def download_any(drive: str, remote_path: str, mode: str, root: Path, title: str,
+                 progress=None) -> dict:
+    """从已入库的网盘位置下载：mode=file 下单个文件，mode=folder 下整个目录。"""
+    remote_path = str(remote_path or "").strip()
+    if not remote_path:
+        raise RuntimeError("缺少网盘文件路径")
+    if drive == "quark":
+        if mode == "folder":
+            return _download_quark(remote_path, root.resolve(), title, progress)
+        return _download_quark_one(remote_path, root.resolve(), title, progress)
+    if drive == "baidu":
+        if mode == "folder":
+            return _download_baidu(remote_path, root.resolve(), title, progress)
+        return _download_baidu_one(remote_path, root.resolve(), title, progress)
+    if drive == "guangya":
+        return _download_guangya(remote_path, root.resolve(), title, progress)
+    raise RuntimeError("未知下载网盘")
+
+
 def download_remote(drive: str, remote_folder: str, root: Path, title: str, progress=None) -> dict:
     handlers = {"quark": _download_quark, "baidu": _download_baidu, "guangya": _download_guangya}
     if drive not in handlers:

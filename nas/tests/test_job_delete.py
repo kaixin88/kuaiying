@@ -60,6 +60,17 @@ class DeleteJobFilesTests(unittest.TestCase):
         rows = db.execute("SELECT location FROM subscription_files WHERE subscription_id=?", (self.sub_id,)).fetchall()
         self.assertEqual([r["location"] for r in rows], ["cloud"])
 
+    def test_fetch_job_never_deletes_cloud_files(self):
+        job_id = core.create_transfer_job({"pan_type": "quark", "share_url": "/快影自动追剧/测试剧/01.mp4"},
+                                          "测试剧", "fetch", "quark", False, str(self.root),
+                                          subscription_id=self.sub_id)
+        core.update_transfer_job(job_id, status="completed")
+        with mock.patch.object(library, "_delete_job_cloud") as cloud:
+            result = library.delete_job_files(job_id, "cloud")
+        cloud.assert_not_called()
+        self.assertEqual(result["cloud"], 0)
+        self.assertTrue(any("没有删除" in note for note in result["notes"]))
+
     def test_folder_outside_download_root_is_kept(self):
         other = Path(self.temp.name) / "其它目录" / "测试剧 1080p"
         other.mkdir(parents=True)
