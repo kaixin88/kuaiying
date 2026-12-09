@@ -18,7 +18,6 @@ from urllib.parse import parse_qs, urlparse
 import account
 import ai
 import auth
-import baidu_auth
 import core
 import jobs
 import library
@@ -582,20 +581,6 @@ class Handler(BaseHTTPRequestHandler):
                 session = auth.get_session(str(data.get("session_id") or ""))
                 session["ok"] = session.get("state") == "success"
                 self.json(session)
-            elif route == "/api/auth/baidu/password":
-                if data.get("sid"):
-                    result = baidu_auth.password_resume(str(data.get("sid")),
-                                                        str(data.get("captcha") or ""))
-                else:
-                    result = baidu_auth.password_start(str(data.get("username") or ""),
-                                                       str(data.get("password") or ""))
-                if result.get("ok"):
-                    core.save_drive_cookie("baidu", result.pop("cookie"))
-                    account.forget("baidu")
-                    self.json({"ok": True})
-                else:
-                    # 需要图形验证码：把图片和会话号交回页面，密码不落盘。
-                    self.json(result)
             else:
                 self.error("接口不存在", 404)
         except Exception as exc:

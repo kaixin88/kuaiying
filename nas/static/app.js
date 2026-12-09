@@ -132,7 +132,7 @@ async function copyText(value,okText){
 function renderAuth(){
   $('authNotice').classList.toggle('hidden',Object.keys(PAN).some(authorized));
   $('authList').innerHTML=Object.keys(PAN).map(pan=>{
-    const ok=authorized(pan),profile=appState.auth?.[pan]?.profile||{},methods=pan==='baidu'?'扫码、密码或 Cookie':pan==='quark'?'扫码或 Cookie':'官方 App 扫码授权';
+    const ok=authorized(pan),profile=appState.auth?.[pan]?.profile||{},methods=pan==='guangya'?'官方 App 扫码授权':'扫码或 Cookie';
     const name=profile.name||'',avatar=profile.avatar?`<img src="${esc(profile.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`:'';
     const account=ok?`<div class="auth-account"><span class="auth-avatar ${pan}">${PAN[pan].short}${avatar}</span><div><b>${esc(name||'账号已连接')}</b><small>${esc(name?'已绑定账号':'账号资料暂不可用')}</small></div></div>`:'';
     return `<article class="auth-card"><div class="auth-card-head"><span class="pan-logo ${pan}">${PAN[pan].short}</span><h3>${PAN[pan].name}网盘</h3></div>${account}<div class="auth-state ${ok?'ok':''}"><i></i>${ok?'已授权，可以使用':'尚未授权'}</div><p>${methods}。${pan==='guangya'?'登录状态为本机访问令牌，官方接口暂不返回昵称和头像。':''}</p><div class="auth-actions"><button class="soft full" data-auth="${pan}">${ok?'重新授权 / 检查':'立即授权'}</button>${ok?`<div class="auth-link-row"><button class="text-btn" data-switch="${pan}">更换账号</button><button class="text-btn danger" data-unlink="${pan}">解除绑定</button></div>`:''}</div></article>`}).join('');
@@ -508,11 +508,11 @@ $('testAiBtn').onclick=async()=>{
 };
 function openAuth(pan){
   authPan=pan;authMethod='qr';$('authTitle').textContent=PAN[pan].name+'网盘授权';
-  const methods=pan==='baidu'?[['qr','扫码'],['password','账号密码'],['cookie','Cookie']]:pan==='quark'?[['qr','扫码'],['cookie','Cookie']]:[['qr','官方扫码']];
+  const methods=pan==='guangya'?[['qr','官方扫码']]:[['qr','扫码'],['cookie','Cookie']];
   $('authMethods').innerHTML=methods.map(([m,n])=>`<button type="button" data-method="${m}">${n}</button>`).join('');$('authMethods').querySelectorAll('button').forEach(b=>b.onclick=()=>selectAuthMethod(b.dataset.method));
   $('authDialog').showModal();selectAuthMethod(methods[0][0]);
 }
-function selectAuthMethod(method){authMethod=method;$('authMethods').querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.method===method));$('qrArea').classList.toggle('hidden',method!=='qr');$('cookieArea').classList.toggle('hidden',method!=='cookie');$('passwordArea').classList.toggle('hidden',method!=='password');clearTimeout(qrTimer);if(method==='qr')startQr()}
+function selectAuthMethod(method){authMethod=method;$('authMethods').querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.method===method));$('qrArea').classList.toggle('hidden',method!=='qr');$('cookieArea').classList.toggle('hidden',method!=='cookie');clearTimeout(qrTimer);if(method==='qr')startQr()}
 async function startQr(){
   clearTimeout(qrTimer);$('qrMessage').textContent='正在获取二维码…';$('qrImage').removeAttribute('src');
   try{
@@ -530,23 +530,6 @@ async function pollQr(sessionId){
 }
 $('refreshQr').onclick=startQr;
 $('saveCookie').onclick=async()=>{try{await api('/api/auth/cookie',{method:'POST',body:{pan:authPan,cookie:$('cookieInput').value}});$('cookieInput').value='';$('authDialog').close();await loadState();afterAuthSuccess();toast('Cookie 已保存')}catch(e){toast(e.message,true)}};
-// 密码登录：百度要求图形验证码时，把图片显示出来，用户填完再提交（会话 5 分钟）。
-let passwordSid=null;
-async function submitPasswordLogin(body,button,label){
-  button.disabled=true;button.textContent='正在登录…';
-  try{
-    const data=await api('/api/auth/baidu/password',{method:'POST',body});
-    if(data.ok){passwordSid=null;$('baiduPassword').value='';$('captchaInput').value='';$('captchaArea').classList.add('hidden');$('authDialog').close();await loadState();afterAuthSuccess();toast('百度网盘授权成功');return}
-    if(data.need_captcha){passwordSid=data.sid;$('captchaImage').src=data.image;$('captchaArea').classList.remove('hidden');$('captchaInput').focus();toast('需要验证码，请按图片填写');return}
-    toast('登录没有完成',true);
-  }catch(e){toast(e.message,true)}
-  finally{button.disabled=false;button.textContent=label}
-}
-$('passwordLogin').onclick=()=>submitPasswordLogin({username:$('baiduUser').value,password:$('baiduPassword').value},$('passwordLogin'),'登录百度网盘');
-$('captchaSubmit').onclick=()=>{
-  if(!passwordSid)return toast('请先点「登录百度网盘」',true);
-  submitPasswordLogin({sid:passwordSid,captcha:$('captchaInput').value.trim()},$('captchaSubmit'),'提交验证码');
-};
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{const d=$(b.dataset.close);d.close();if(d.id==='authDialog')clearTimeout(qrTimer)});
 async function openFs(target){fsTarget=target;$('fsDialog').showModal();await loadFs(target.value||'')}
 async function loadFs(path){try{const data=await api('/api/fs'+(path?'?path='+encodeURIComponent(path):''));fsPath=data.path;$('fsCurrent').textContent=fsPath;$('fsUp').disabled=!data.parent;$('fsUp').dataset.parent=data.parent||'';$('fsDirs').innerHTML=data.directories.length?data.directories.map(d=>`<button type="button" class="fs-entry" data-path="${esc(d.path)}"><span>▰</span>${esc(d.name)}</button>`).join(''):'<div class="empty">当前目录没有子文件夹</div>';$('fsDirs').querySelectorAll('[data-path]').forEach(b=>b.onclick=()=>loadFs(b.dataset.path))}catch(e){toast(e.message,true);if(path)loadFs('')}}

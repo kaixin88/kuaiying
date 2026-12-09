@@ -33,10 +33,8 @@ def main():
     ui.add_argument("--port", type=int, default=8765)
     login = sub.add_parser("login", help="授权网盘")
     login.add_argument("drive", choices=DRIVES)
-    login.add_argument("--method", choices=("qr", "password", "cookie", "sms"), default="qr")
+    login.add_argument("--method", choices=("qr", "cookie", "sms"), default="qr")
     login.add_argument("--cookie", help="Cookie 文本；省略则安全提示输入")
-    login.add_argument("--username", help="账号；省略则提示输入")
-    login.add_argument("--password", help="不建议在命令行传密码；省略则安全提示输入")
     logout = sub.add_parser("logout", help="清除本机网盘授权")
     logout.add_argument("drive", choices=DRIVES)
     status = sub.add_parser("auth-status", help="检测网盘授权")
@@ -70,7 +68,7 @@ def main():
         from web import serve
         serve(args.host, args.port)
     elif args.command == "login":
-        auth.login_interactive(args.drive, args.method, args.cookie, args.username, args.password)
+        auth.login_interactive(args.drive, args.method, args.cookie)
     elif args.command == "logout":
         auth.logout(args.drive)
     elif args.command == "auth-status":

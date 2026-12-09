@@ -273,5 +273,3 @@
 .delete-job-options button{width:100%;padding:14px 8px}
 
 /* ---- 2026-12-09 百度图形验证码 ---- */
-.captcha-area{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
-.captcha-area img{display:block;margin:6px 0 10px;border-radius:8px;background:#fff;max-width:200px}

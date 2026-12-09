@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""统一网盘授权：扫码、账号登录、Cookie；凭据只保存在本机 data/auth。"""
+"""统一网盘授权：扫码、Cookie；凭据只保存在本机 data/auth。"""
 from __future__ import annotations
 
 import base64
@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 import uuid
-import webbrowser
 from pathlib import Path
 
 import account
@@ -145,30 +144,6 @@ def cookie_login(drive: str, cookie: str | None = None) -> None:
     print(f"{DRIVE_NAMES[drive]} Cookie 已保存到本机")
 
 
-def password_login(drive: str, username: str | None = None, password: str | None = None,
-                   interactive: bool = True) -> None:
-    if drive != "baidu":
-        raise ValueError(f"{DRIVE_NAMES.get(drive, drive)}官方未提供稳定的账号密码接口，请扫码授权")
-    username = username or input("百度账号：").strip()
-    password = password or getpass.getpass("百度密码（只用于本次登录，不保存）：")
-
-    def captcha(image: bytes) -> str:
-        path = DATA_DIR / "auth" / "baidu-captcha.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(image)
-        print("需要图形验证码，图片已保存：", path)
-        try:
-            webbrowser.open(path.as_uri())
-        except Exception:
-            pass
-        return input("请输入验证码：").strip()
-
-    cookie = baidu_auth.password_login(username, password, captcha if interactive else None)
-    save_drive_cookie("baidu", cookie)
-    account.forget("baidu")
-    print("百度账号登录成功，Cookie 已保存；密码未保存")
-
-
 def sms_login_guangya() -> None:
     """官方客户端会打开本机登录页，可切换手机号验证码登录。"""
     result = gy_share.run_command("login", device_login=False, timeout=90)
@@ -226,12 +201,9 @@ def wait_qr(session_id: str) -> dict:
         time.sleep(2)
 
 
-def login_interactive(drive: str, method: str = "qr", cookie: str | None = None,
-                      username: str | None = None, password: str | None = None) -> None:
+def login_interactive(drive: str, method: str = "qr", cookie: str | None = None) -> None:
     if method == "cookie":
         cookie_login(drive, cookie)
-    elif method == "password":
-        password_login(drive, username, password)
     elif method == "sms":
         if drive != "guangya":
             raise ValueError("短信验证码登录仅用于光鸭")
@@ -242,4 +214,4 @@ def login_interactive(drive: str, method: str = "qr", cookie: str | None = None,
         if result.get("state") != "success":
             raise RuntimeError(result.get("message") or "授权失败")
     else:
-        raise ValueError("登录方式应为 qr、password、cookie 或 sms")
+        raise ValueError("登录方式应为 qr、cookie 或 sms")
