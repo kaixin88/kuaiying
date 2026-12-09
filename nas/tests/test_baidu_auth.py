@@ -99,5 +99,50 @@ class LoginFormTests(unittest.TestCase):
         self.assertNotIn("servertime", form)
 
 
+class LoginAttemptTests(unittest.TestCase):
+    def make_state(self, routes):
+        return {"session": FakeSession(routes), "username": "u", "token": "t",
+                "rsakey": "k", "encrypted": "c", "stamp": 1}
+
+    def tearDown(self):
+        baidu_auth._LOGIN_STATES.clear()
+
+    def test_captcha_required_returns_image_and_sid(self):
+        state = self.make_state({
+            "v2/api/?login": FakeResponse('<a href="?err_no=257&codestring=ABCD1234">'),
+            "cgi-bin/genimage": FakeResponse(content=b"\x89PNG-fake"),
+        })
+        result = baidu_auth._login_attempt(state)
+        self.assertTrue(result["need_captcha"])
+        self.assertTrue(result["image"].startswith("data:image/png;base64,"))
+        self.assertEqual(state["codestring"], "ABCD1234")
+        self.assertIn(result["sid"], baidu_auth._LOGIN_STATES)
+
+    def test_switch_to_bind_mobile_gives_clear_message(self):
+        state = self.make_state({
+            "v2/api/?login": FakeResponse('<a href="?err_no=257&switchtobind=1">'),
+        })
+        with self.assertRaises(RuntimeError) as ctx:
+            baidu_auth._login_attempt(state)
+        self.assertIn("绑定手机", str(ctx.exception))
+
+    def test_resume_sends_user_captcha_and_expires(self):
+        state = self.make_state({
+            "v2/api/?login": FakeResponse('<a href="?err_no=257&codestring=CODE1">'),
+            "cgi-bin/genimage": FakeResponse(content=b"img"),
+        })
+        sid = baidu_auth._login_attempt(state)["sid"]
+        state["session"].routes["v2/api/?login"] = FakeResponse('<a href="?err_no=257&codestring=CODE2">')
+        state["session"].routes["cgi-bin/genimage"] = FakeResponse(content=b"img2")
+        result = baidu_auth.password_resume(sid, "用户输入")
+        self.assertEqual(state["session"].posts[-1][1]["verifycode"], "用户输入")
+        self.assertTrue(result["need_captcha"])
+
+    def test_resume_with_stale_sid_is_rejected(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            baidu_auth.password_resume("missing", "1234")
+        self.assertIn("过期", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

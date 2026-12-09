@@ -530,7 +530,23 @@ async function pollQr(sessionId){
 }
 $('refreshQr').onclick=startQr;
 $('saveCookie').onclick=async()=>{try{await api('/api/auth/cookie',{method:'POST',body:{pan:authPan,cookie:$('cookieInput').value}});$('cookieInput').value='';$('authDialog').close();await loadState();afterAuthSuccess();toast('Cookie 已保存')}catch(e){toast(e.message,true)}};
-$('passwordLogin').onclick=async()=>{const b=$('passwordLogin');b.disabled=true;b.textContent='正在登录…';try{const data=await api('/api/auth/baidu/password',{method:'POST',body:{username:$('baiduUser').value,password:$('baiduPassword').value}});if(data.ok){$('baiduPassword').value='';$('authDialog').close();await loadState();afterAuthSuccess();toast('百度网盘授权成功')}}catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='登录百度网盘'}};
+// 密码登录：百度要求图形验证码时，把图片显示出来，用户填完再提交（会话 5 分钟）。
+let passwordSid=null;
+async function submitPasswordLogin(body,button,label){
+  button.disabled=true;button.textContent='正在登录…';
+  try{
+    const data=await api('/api/auth/baidu/password',{method:'POST',body});
+    if(data.ok){passwordSid=null;$('baiduPassword').value='';$('captchaInput').value='';$('captchaArea').classList.add('hidden');$('authDialog').close();await loadState();afterAuthSuccess();toast('百度网盘授权成功');return}
+    if(data.need_captcha){passwordSid=data.sid;$('captchaImage').src=data.image;$('captchaArea').classList.remove('hidden');$('captchaInput').focus();toast('需要验证码，请按图片填写');return}
+    toast('登录没有完成',true);
+  }catch(e){toast(e.message,true)}
+  finally{button.disabled=false;button.textContent=label}
+}
+$('passwordLogin').onclick=()=>submitPasswordLogin({username:$('baiduUser').value,password:$('baiduPassword').value},$('passwordLogin'),'登录百度网盘');
+$('captchaSubmit').onclick=()=>{
+  if(!passwordSid)return toast('请先点「登录百度网盘」',true);
+  submitPasswordLogin({sid:passwordSid,captcha:$('captchaInput').value.trim()},$('captchaSubmit'),'提交验证码');
+};
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{const d=$(b.dataset.close);d.close();if(d.id==='authDialog')clearTimeout(qrTimer)});
 async function openFs(target){fsTarget=target;$('fsDialog').showModal();await loadFs(target.value||'')}
 async function loadFs(path){try{const data=await api('/api/fs'+(path?'?path='+encodeURIComponent(path):''));fsPath=data.path;$('fsCurrent').textContent=fsPath;$('fsUp').disabled=!data.parent;$('fsUp').dataset.parent=data.parent||'';$('fsDirs').innerHTML=data.directories.length?data.directories.map(d=>`<button type="button" class="fs-entry" data-path="${esc(d.path)}"><span>▰</span>${esc(d.name)}</button>`).join(''):'<div class="empty">当前目录没有子文件夹</div>';$('fsDirs').querySelectorAll('[data-path]').forEach(b=>b.onclick=()=>loadFs(b.dataset.path))}catch(e){toast(e.message,true);if(path)loadFs('')}}

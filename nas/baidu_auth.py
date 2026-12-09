@@ -155,8 +155,60 @@ def _login_form(username: str, token: str, rsakey: str, encrypted: str, stamp: i
     }
 
 
-def password_login(username: str, password: str, captcha_input=None) -> str:
-    """百度账号密码登录。密码只用于本次官方接口请求，返回 Cookie，不保存密码。
+_LOGIN_STATES: dict[str, dict] = {}
+_LOGIN_TTL = 300
+
+
+def _login_attempt(state: dict) -> dict:
+    """提交一次密码登录；返回成功 Cookie，或需要图形验证码时的会话信息。"""
+    session = state["session"]
+    form = _login_form(state["username"], state["token"], state["rsakey"], state["encrypted"],
+                       state["stamp"], state.get("captcha", ""), state.get("codestring", ""))
+    response = session.post("https://passport.baidu.com/v2/api/?login", data=form,
+                            timeout=35, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    text = response.text
+    match = re.search(r"err_no=(\d+)", text)
+    errno = match.group(1) if match else ""
+    if not errno:
+        try:
+            errno = str((_loose_json(text).get("errInfo") or {}).get("no") or "")
+        except Exception:
+            errno = ""
+    if errno in ("0", ""):
+        session.get("https://pan.baidu.com/disk/main", timeout=35)
+        cookie = "; ".join(f"{c.name}={c.value}" for c in session.cookies
+                           if "baidu.com" in (c.domain or ""))
+        if "BDUSS=" not in cookie:
+            raise RuntimeError("登录成功但未取得 BDUSS，请改用扫码")
+        return {"ok": True, "cookie": cookie}
+    if errno in ("257", "400010"):
+        found = re.search(r"codestring=([0-9a-zA-Z]+)", text)
+        if found:
+            state["codestring"] = found.group(1)
+            image = session.get("https://passport.baidu.com/cgi-bin/genimage?" + state["codestring"],
+                                timeout=30).content
+            if image:
+                # 清理过期会话，避免内存常驻
+                now = time.time()
+                for key in [k for k, v in _LOGIN_STATES.items() if v.get("expires", 0) < now]:
+                    _LOGIN_STATES.pop(key, None)
+                sid = uuid.uuid4().hex
+                state["expires"] = now + _LOGIN_TTL
+                _LOGIN_STATES[sid] = state
+                return {"ok": False, "need_captcha": True, "sid": sid,
+                        "image": "data:image/png;base64," + base64.b64encode(image).decode()}
+        if "switchtobind=1" in text:
+            raise RuntimeError("百度要求这个账号先绑定手机号（安全验证）；"
+                               "请先在百度 App 完成绑定，或改用扫码登录")
+        raise RuntimeError("账号或密码不正确；如果确认无误，说明百度触发了安全风控，请改用扫码")
+    if errno in ("400023", "400101", "400031"):
+        raise RuntimeError("百度要求手机或邮箱二次验证，请改用扫码登录")
+    message = re.search(r'"msg"\s*:\s*"([^"]+)"', text)
+    raise RuntimeError(message.group(1) if message else f"百度密码登录失败（错误码 {errno}）")
+
+
+def password_start(username: str, password: str) -> dict:
+    """发起密码登录。密码只用于本次请求，不保存。
 
     百度已把登录加密换成标准 jsencrypt：公钥来自 v2/getpublickey（PEM），
     密码用 RSA PKCS#1 v1.5 加密后 base64，并随表单提交 rsakey 与 crypttype=12。
@@ -177,38 +229,29 @@ def password_login(username: str, password: str, captcha_input=None) -> str:
     except Exception as exc:
         raise RuntimeError("百度登录公钥格式无法解析，请改用扫码或 Cookie") from exc
     encrypted = base64.b64encode(rsa.encrypt(password.encode(), pubkey)).decode()
+    return _login_attempt({"session": session, "username": username, "token": token,
+                           "rsakey": rsakey, "encrypted": encrypted, "stamp": stamp})
 
-    captcha, codestring = "", ""
+
+def password_resume(sid: str, captcha: str) -> dict:
+    """带图形验证码重试一次；会话只保留 5 分钟。"""
+    state = _LOGIN_STATES.pop(str(sid), None)
+    if not state or state.get("expires", 0) < time.time():
+        raise RuntimeError("验证码已过期，请重新点登录获取新验证码")
+    state["captcha"] = str(captcha or "")
+    return _login_attempt(state)
+
+
+def password_login(username: str, password: str, captcha_input=None) -> str:
+    """命令行/脚本入口：需要图形验证码时通过回调取输入。"""
+    result = password_start(username, password)
     for _ in range(4):
-        form = _login_form(username, token, rsakey, encrypted, stamp, captcha, codestring)
-        response = session.post("https://passport.baidu.com/v2/api/?login", data=form,
-                                timeout=35, headers={"Content-Type": "application/x-www-form-urlencoded"})
-        text = response.text
-        match = re.search(r"err_no=(\d+)", text)
-        errno = match.group(1) if match else ""
-        if not errno:
-            try:
-                errno = str((_loose_json(text).get("errInfo") or {}).get("no") or "")
-            except Exception:
-                errno = ""
-        if errno in ("0", ""):
-            session.get("https://pan.baidu.com/disk/main", timeout=35)
-            cookie = "; ".join(f"{c.name}={c.value}" for c in session.cookies
-                               if "baidu.com" in (c.domain or ""))
-            if "BDUSS=" not in cookie:
-                raise RuntimeError("登录成功但未取得 BDUSS，请改用扫码")
-            return cookie
-        if errno in ("257", "400010"):
-            found = re.search(r"codestring=([0-9a-zA-Z]+)", text)
-            if found and captcha_input:
-                codestring = found.group(1)
-                image = session.get("https://passport.baidu.com/cgi-bin/genimage?" + codestring,
-                                    timeout=30).content
-                captcha = captcha_input(image)
-                continue
-            raise RuntimeError("账号或密码不正确；如果确认无误，说明百度要求图形验证码，请改用扫码")
-        if errno in ("400023", "400101", "400031"):
-            raise RuntimeError("百度要求手机或邮箱二次验证，请改用扫码登录")
-        message = re.search(r'"msg"\s*:\s*"([^"]+)"', text)
-        raise RuntimeError(message.group(1) if message else f"百度密码登录失败（错误码 {errno}）")
+        if result.get("ok"):
+            return result["cookie"]
+        if not result.get("need_captcha"):
+            break
+        if not captcha_input:
+            raise RuntimeError("百度要求图形验证码，请在网页上完成，或改用扫码")
+        image = base64.b64decode(str(result["image"]).split(",", 1)[-1])
+        result = password_resume(result["sid"], captcha_input(image))
     raise RuntimeError("验证码尝试次数过多")
