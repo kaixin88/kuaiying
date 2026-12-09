@@ -158,7 +158,7 @@ install_native() {
   service="$(choose_search_service)"
   set_native_search_service "$service"
   if [[ -z "$service" ]]; then
-    warn "没有检测到本机 Pansou。安装完成，但聚合搜索服务为空；可在设置页或 config.json 里补 search_services。"
+    warn "没有检测到本机 Pansou；内置快搜仍可用，如需更多结果可在设置页或 config.json 里补 search_services。"
   else
     printf '聚合搜索服务：%s\n' "$service"
   fi

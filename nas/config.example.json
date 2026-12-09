@@ -2,9 +2,7 @@
   "source_drives": ["quark", "guangya", "baidu"],
   "target_drive": "quark",
   "qualities": ["2160p", "1080p"],
-  "search_services": [
-    "https://pansou.10181128.xyz"
-  ],
+  "search_services": [],
   "save_root": "/快影自动追剧",
   "interval_minutes": 60,
   "request_timeout": 25,

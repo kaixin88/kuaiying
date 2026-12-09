@@ -14,5 +14,5 @@ desktop_applaunchname = KuaiyingAuto.Application
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
-changelog = 光鸭 Node 运行时改为按需：未使用光鸭不检测、不启动 Node；点光鸭授权时才检查 Node 20+，缺失时提示到应用中心安装。修复 Python 版本提示为 3.10+；未使用光鸭的用户不再产生 Node 进程。修复应用商店全新安装后搜索无结果：内置公开 Pansou 兜底，设置页可更换搜索服务地址。
+changelog = 光鸭 Node 运行时改为按需：未使用光鸭不检测、不启动 Node；点光鸭授权时才检查 Node 20+，缺失时提示到应用中心安装。修复 Python 版本提示为 3.10+；未使用光鸭的用户不再产生 Node 进程。修复应用商店全新安装后搜索无结果：完整搜索改为同时聚合内置快搜与已配置的 Pansou，搜索服务为空时不再误报配置错误；设置页可选填 Pansou 地址。
 

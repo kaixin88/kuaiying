@@ -390,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 clean_meta = {}
                 try:
-                    items, clean_meta = core.aggregate_search(title, search_cfg, True, include_fast=False)
+                    items, clean_meta = core.aggregate_search(title, search_cfg, True, include_fast=True)
                     result = build_search_results(items, cfg)
                     resource_error = ""
                 except Exception as exc:

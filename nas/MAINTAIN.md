@@ -167,12 +167,12 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 `POST /api/search {title}` 同时做两件事，再用验活结果决定资源列表：
 
 1. **豆瓣影片**：`core.douban_search()` 请求 `m.douban.com/rexxar/api/v2/search/subjects?q=&type=movie`，返回片名、海报、评分、地区/类型；不跟用户点击，前端只在右侧给「追剧」按钮。结果在进程内缓存 10 分钟，避免豆瓣限流；失败只提示，不影响资源搜索。
-2. **资源聚合**：`core.aggregate_search()` 按 `search_services` 顺序请求，单服务异常不阻断后续。
+2. **资源聚合**：`core.aggregate_search()` 默认先聚合内置快搜，再按 `search_services` 顺序请求 Pansou；单服务异常不阻断后续，`search_services` 为空也不影响快搜。
 3. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
 4. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词；`clean_note()` 去掉标题里的分享链接和「【标题】：」前缀。
 5. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
 6. **验活后才展示**：`web.verify_candidates()` 用 8 线程并发校验最多 100 条，失效或校验异常的候选直接丢弃，不返回给前端；15 分钟内同一链接复用校验结果。按「清晰度优先 → 集数多 → 体积大」排序，最多返回 80 条。
-7. 网页只缓存可用候选，进程内存保存 1 小时；重启即失效，前端提示"搜索结果已过期"。未配置搜索服务时豆瓣仍可搜，资源区显示配置提示。
+7. 网页只缓存可用候选，进程内存保存 1 小时；重启即失效，前端提示"搜索结果已过期"。未配置 Pansou 仍可搜内置快搜；快搜关闭且 Pansou 为空时才提示没有可用搜索源。
 
 实测「抓娃娃」：豆瓣 16 条、可用资源 63 条，首屏搜索约 6 秒（含逐条验活）。
 

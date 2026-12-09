@@ -28,7 +28,7 @@ class TempCore:
         core.DATA_DIR = self.root / "data"
         web.TOKEN_FILE = self.root / "data" / "ui-token.txt"
         cfg = dict(core.DEFAULT_CONFIG)
-        cfg["search_services"] = ["https://search.invalid"]
+        cfg["search_services"] = []
         cfg["download_root"] = str(self.root / "downloads")
         cfg["verify_links"] = False
         core.save_config(cfg)
@@ -101,7 +101,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(quick["results"][0]["quality"], "1080p")
             _, result = self.request("/api/search/resources", "POST", {"title": "测试剧"})
             self.assertEqual(result["results"][0]["quality"], "1080p")
-            self.assertFalse(aggregate.call_args.kwargs.get("include_fast", True))
+            self.assertTrue(aggregate.call_args.kwargs.get("include_fast", True))
             self.assertEqual(result["drives"], ["quark"])
             _, created = self.request("/api/jobs", "POST", {"id": result["results"][0]["id"],
                 "title": "测试剧", "action": "download", "drive": "quark", "cleanup": True})

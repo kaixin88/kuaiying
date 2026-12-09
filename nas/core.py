@@ -47,13 +47,11 @@ def pansou_source(raw: str) -> tuple[str, str]:
         return "pansou", "Pansou"
     channel = value.split(":")[-1] if value.startswith("plugin:") else value
     return f"pansou:{channel}", f"Pansou · {channel}"
-DEFAULT_SEARCH_SERVICES = ["https://pansou.10181128.xyz"]
-
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
     "target_drive": "quark",
     "qualities": ["2160p", "1080p"],
-    "search_services": list(DEFAULT_SEARCH_SERVICES),
+    "search_services": [],
     "kuaisou_enabled": True,
     "kuaisou_base_url": "https://kuaisou.us.ci",
     "kuaisou_timeout": 20,
@@ -126,9 +124,7 @@ def load_config() -> dict:
                 cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
         else:
             cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
-    # 应用商店全新安装没有配置搜索服务；内置快搜目录不全时，补一个公开 Pansou 兜底。
-    if not cfg.get("search_services"):
-        cfg["search_services"] = list(DEFAULT_SEARCH_SERVICES)
+    # 搜索服务允许为空：完整搜索仍会聚合内置快搜。只有快搜关闭且没有 Pansou 时才报错。
     if os.environ.get("KUAIYING_DOWNLOAD_ROOT"):
         cfg["download_root"] = os.environ["KUAIYING_DOWNLOAD_ROOT"].strip()
     if os.environ.get("KUAIYING_SUBSCRIPTION_SAVE_MODE"):
@@ -844,7 +840,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
             continue
     if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
-        raise RuntimeError("请先在设置中添加至少一个聚合搜索服务")
+        raise RuntimeError("还没有可用的搜索源：内置快搜未启用，且未配置 Pansou 地址")
     if not found and errors:
         log("部分聚合服务不可用：" + "；".join(errors))
     merged = list(found.values())

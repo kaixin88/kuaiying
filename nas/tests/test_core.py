@@ -48,10 +48,23 @@ class CoreTests(unittest.TestCase):
         gc.collect()
         self.temp.cleanup()
 
-    def test_load_config_fills_default_search_service(self):
+    def test_load_config_keeps_empty_search_services(self):
         core.CONFIG_FILE.write_text(json.dumps({"search_services": []}), encoding="utf-8")
         cfg = core.load_config()
-        self.assertEqual(cfg["search_services"], core.DEFAULT_SEARCH_SERVICES)
+        self.assertEqual(cfg["search_services"], [])
+
+    def test_empty_search_services_still_uses_kuaisou(self):
+        core.CONFIG_FILE.write_text(
+            json.dumps({"search_services": [], "kuaisou_enabled": True}), encoding="utf-8")
+        row = {"signature": "quark:abc", "pan_type": "quark",
+               "share_url": "https://pan.quark.cn/s/abc", "passcode": "",
+               "raw_title": "测试剧 1080p 全10集", "quality": "1080p",
+               "coverage": [{"end": 10}]}
+        with mock.patch("kuaisou.search", return_value=[row]) as search:
+            rows = core.aggregate_search("测试剧", core.load_config())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["pan_type"], "quark")
+        search.assert_called_once()
 
     def test_parse_three_drives_and_quality(self):
         data = {"data": {"merged_by_type": {
