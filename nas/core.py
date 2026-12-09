@@ -1127,9 +1127,46 @@ def authorized_source_drives() -> list[str]:
     return drives
 
 
+MAX_FIRST_ROUNDS = 5
+
+
+def _owned_episode_count(db: sqlite3.Connection, sub_id: int) -> int:
+    row = db.execute("""SELECT COUNT(DISTINCT season || '-' || episode) n FROM subscription_files
+      WHERE subscription_id=? AND episode>0""", (sub_id,)).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
+def _missing_episodes(db: sqlite3.Connection, sub_id: int, total: int) -> list[int]:
+    if total <= 0:
+        return []
+    have = {int(r["episode"]) for r in db.execute(
+        """SELECT season,episode FROM subscription_files WHERE subscription_id=? AND episode>0""",
+        (sub_id,)).fetchall() if int(r["season"] or 1) == 1}
+    return [n for n in range(1, total + 1) if n not in have]
+
+
+def _round_summary(db: sqlite3.Connection, sub_id: int, episode_total: int,
+                   active: list[dict]) -> tuple[int, int, str]:
+    """返回（已入库集数, 目标集数, 一句人话），用于判断更新到哪、缺哪些。"""
+    owned = _owned_episode_count(db, sub_id)
+    total = int(episode_total or 0)
+    end = max([coverage_end(r) for r in active] or [0])
+    if not total:
+        total = end if 0 < end < 999 else 0
+    if not total:
+        return owned, 0, f"已入库 {owned} 集，暂时没有总集数信息"
+    missing = _missing_episodes(db, sub_id, total)
+    if not missing:
+        return owned, total, f"已收齐 {total} 集"
+    shown = "、".join(str(n) for n in missing[:20]) + ("…" if len(missing) > 20 else "")
+    source = f"片源最多更新到第 {end} 集" if 0 < end < 999 else "片源未标注完结集数"
+    return owned, total, f"已入库 {owned}/{total} 集，缺第 {shown} 集（{source}）"
+
+
 def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     db = db_connect()
     title = row["title"]
+    sub_id = int(row["id"])
     sub_cfg = dict(cfg)
     sub_cfg["source_drives"] = authorized_source_drives()
     if row["qualities_json"] if isinstance(row, sqlite3.Row) else row.get("qualities_json"):
@@ -1137,88 +1174,106 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         sub_cfg["qualities"] = json.loads(raw)
     target = row["target_drive"] if isinstance(row, sqlite3.Row) else row.get("target_drive")
     sub_cfg["target_drive"] = target or cfg["target_drive"]
-    candidates = aggregate_search(title, sub_cfg,
-                                  douban_id=str((row["douban_id"] if isinstance(row, sqlite3.Row) else row.get("douban_id")) or ""))
-    active = store_resources(db, int(row["id"]), candidates, bool(cfg.get("verify_links", True)))
-    saved, failed = 0, 0
-    owned = _owned_episodes(db, int(row["id"]))
-    uncovered = [r for r in active if not _already_covered(r, owned)]
-    skipped = len(active) - len(uncovered)
-    pool = [r for quality in sub_cfg["qualities"] for r in uncovered if r.get("quality") == quality]
-    fallback = False
-    if not pool and uncovered:
-        # 一条都没命中设置清晰度时，退回最接近的那条，别整轮空转。
-        pool = sorted(uncovered,
-                      key=lambda r: (quality_distance(r, sub_cfg["qualities"]),) + candidate_sort_key(r))
-        fallback = True
-    else:
-        pool.sort(key=candidate_sort_key)
-    note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
-    for item in pool:
-        quality = item.get("quality") or ""
-        resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
-                              (int(row["id"]), item["signature"])).fetchone()
-        if not resource or resource["transferred_at"]:
-            continue
-        if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (int(row["id"]),)).fetchone():
-            break
-        action = "download" if sub_cfg.get("subscription_save_mode") == "local" else "transfer"
-        duplicate = find_duplicate_job(title, item.get("share_url") or "", action)
-        if duplicate:
-            db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
-            db.commit()
-            record_activity(db, f"{title} {quality}：已有相同任务 #{duplicate['id']}，跳过重复提交")
-            continue
-        if sub_cfg.get("subscription_save_mode") == "local":
+    episode_total = int((row["episode_total"] if isinstance(row, sqlite3.Row) else row.get("episode_total")) or 0)
+    last_run = str((row["last_run_at"] if isinstance(row, sqlite3.Row) else row.get("last_run_at")) or "").strip()
+    # 第一次追这部剧时多复检几轮，尽量一次补齐；之后按巡检周期正常补。
+    max_rounds = MAX_FIRST_ROUNDS if not last_run else 1
+    saved, failed, rounds = 0, 0, 0
+    candidates: list[dict] = []
+    active: list[dict] = []
+    skipped = last_uncovered = 0
+    owned_count, total_count, summary = 0, 0, ""
+    for attempt in range(max_rounds):
+        candidates = aggregate_search(title, sub_cfg,
+            douban_id=str((row["douban_id"] if isinstance(row, sqlite3.Row) else row.get("douban_id")) or ""))
+        active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
+        owned = _owned_episodes(db, sub_id)
+        uncovered = [r for r in active if not _already_covered(r, owned)]
+        skipped = len(active) - len(uncovered)
+        last_uncovered = len(uncovered)
+        pool = [r for quality in sub_cfg["qualities"] for r in uncovered if r.get("quality") == quality]
+        fallback = False
+        if not pool and uncovered:
+            # 一条都没命中设置清晰度时，退回最接近的那条，别整轮空转。
+            pool = sorted(uncovered,
+                          key=lambda r: (quality_distance(r, sub_cfg["qualities"]),) + candidate_sort_key(r))
+            fallback = True
+        else:
+            pool.sort(key=candidate_sort_key)
+        note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
+        for item in pool:
+            quality = item.get("quality") or ""
+            resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
+                                  (sub_id, item["signature"])).fetchone()
+            if not resource or resource["transferred_at"]:
+                continue
+            if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+                break
+            action = "download" if sub_cfg.get("subscription_save_mode") == "local" else "transfer"
+            duplicate = find_duplicate_job(title, item.get("share_url") or "", action)
+            if duplicate:
+                db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
+                db.commit()
+                record_activity(db, f"{title} {quality}：已有相同任务 #{duplicate['id']}，跳过重复提交")
+                continue
+            if sub_cfg.get("subscription_save_mode") == "local":
+                try:
+                    import jobs
+                    cleanup = bool(cfg.get("cleanup_after_download")) and sub_cfg["target_drive"] != "guangya"
+                    job = jobs.start_job(item, title, "download", sub_cfg["target_drive"], cleanup,
+                                         str(cfg.get("download_root") or ""), sub_id)
+                    db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
+                    db.commit()
+                    saved += 1
+                    record_activity(db, f"{title} {quality}：{note}已提交下载到 NAS（任务 #{job['id']}）")
+                    break
+                except Exception as exc:
+                    failed += 1
+                    record_activity(db, f"{title} {quality}：提交本地下载失败：{exc}")
+                    continue
             try:
-                import jobs
-                cleanup = bool(cfg.get("cleanup_after_download")) and sub_cfg["target_drive"] != "guangya"
-                job = jobs.start_job(item, title, "download", sub_cfg["target_drive"], cleanup,
-                                     str(cfg.get("download_root") or ""), int(row["id"]))
+                transfer = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
                 db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
-                record_activity(db, f"{title} {quality}：{note}已提交下载到 NAS（任务 #{job['id']}）")
+                auto_job = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
+                  AND message LIKE '网盘端已入库%' ORDER BY id DESC LIMIT 1""", (title,)).fetchone()
+                job_id = int(auto_job["id"]) if auto_job else create_transfer_job(
+                    item, title, "transfer", sub_cfg["target_drive"], False,
+                    subscription_id=sub_id)
+                record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
+                cloud_count = 0
+                try:
+                    import library
+                    scanned = library.sync(sub_id, cfg, prune=True)
+                    cloud_count = int(scanned.get("cloud") or 0)
+                except Exception as exc:
+                    log(f"入库扫描失败：{exc}")
+                update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
+                                    source_label=item.get("source_label") or "",
+                                    message=f"网盘端已入库 {cloud_count} 集" if cloud_count else "网盘端已入库")
                 break
             except Exception as exc:
                 failed += 1
-                record_activity(db, f"{title} {quality}：提交本地下载失败：{exc}")
-                continue
-        try:
-            transfer = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
-            db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
-            db.commit()
-            saved += 1
-            auto_job = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
-              AND message LIKE '网盘端已入库%' ORDER BY id DESC LIMIT 1""", (title,)).fetchone()
-            job_id = int(auto_job["id"]) if auto_job else create_transfer_job(
-                item, title, "transfer", sub_cfg["target_drive"], False,
-                subscription_id=int(row["id"]))
-            record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
-            cloud_count = 0
-            try:
-                import library
-                scanned = library.sync(int(row["id"]), cfg, prune=True)
-                cloud_count = int(scanned.get("cloud") or 0)
-            except Exception as exc:
-                log(f"入库扫描失败：{exc}")
-            update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
-                                source_label=item.get("source_label") or "",
-                                message=f"网盘端已入库 {cloud_count} 集" if cloud_count else "网盘端已入库")
-            break
-        except Exception as exc:
-            failed += 1
-            record_activity(db, f"{title} {quality}：转存失败：{exc}")
-    if not saved and not failed:
+                record_activity(db, f"{title} {quality}：转存失败：{exc}")
+        rounds = attempt + 1
+        owned_count, total_count, summary = _round_summary(db, sub_id, episode_total, active)
         if not active:
-            record_activity(db, f"{title}：本轮没有找到可用片源")
-        elif skipped and not uncovered:
-            record_activity(db, f"{title}：已是最新，现有片源都已转存过")
-        else:
-            record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
-    db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
+            break
+        if total_count and owned_count >= total_count:
+            break
+    if saved or failed:
+        record_activity(db, f"{title}：本次复检 {rounds} 次，{summary}")
+    elif not active:
+        record_activity(db, f"{title}：本轮没有找到可用片源")
+    elif skipped and not last_uncovered:
+        record_activity(db, f"{title}：已是最新，现有片源都已转存过")
+    else:
+        record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
+    db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
     db.commit()
-    return {"title": title, "found": len(candidates), "active": len(active), "saved": saved, "failed": failed}
+    return {"title": title, "found": len(candidates), "active": len(active), "saved": saved,
+            "failed": failed, "rounds": rounds, "owned": owned_count, "total": total_count}
 
 
 def verify_round(cfg: dict) -> int:
