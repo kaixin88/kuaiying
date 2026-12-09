@@ -6,7 +6,9 @@ import base64
 import http.cookiejar
 import io
 import json
+import random
 import re
+import string
 import time
 import urllib.parse
 import urllib.request
@@ -25,12 +27,59 @@ def qr_data_uri(payload: str) -> str:
     return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def jsonp(text: str) -> dict:
-    text = text.strip().replace('\\"', '"')
-    match = re.search(r"\{.*\}", text, re.S)
-    if not match:
+def _loose_json(text: str) -> dict:
+    """百度接口会返回单引号包裹的类 JSON，且嵌套字段带转义；按最外层花括号宽容解析。"""
+    body = str(text or "")
+    start = body.find("{")
+    if start < 0:
         raise RuntimeError("百度登录接口返回无法识别")
-    return json.loads(match.group(0))
+    depth, end = 0, -1
+    for index in range(start, len(body)):
+        char = body[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end < 0:
+        raise RuntimeError("百度登录接口返回无法识别")
+    body = body[start:end]
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        pass
+    # 单引号 JSON：先还原字面 \n，再整体转成合法 JSON；解析失败保留原始换行。
+    fixed = re.sub(r"'([^']*)'", lambda m: json.dumps(m.group(1).replace("\\n", "\n")), body)
+    return json.loads(fixed)
+
+
+def jsonp(text: str) -> dict:
+    """剥离 callback 包裹后解析；不能预先替换转义符，否则嵌套 JSON 会被破坏。"""
+    return _loose_json(text)
+
+
+def _callback() -> str:
+    return "bd__cbs__" + "".join(random.choice(string.ascii_lowercase) for _ in range(6))
+
+
+def _login_cert(session, stamp: int, gid: str) -> tuple[str, str, str]:
+    """取登录 token 与 RSA 公钥（PEM）及配套 key。"""
+    data = _loose_json(session.get(
+        "https://passport.baidu.com/v2/api/?getapi&tpl=netdisk&apiver=v3&class=login"
+        f"&tt={stamp}&logid={stamp}&callback={_callback()}", timeout=30).text)
+    token = str((data.get("data") or {}).get("token") or "")
+    if not token:
+        raise RuntimeError("百度登录接口没有返回 token，请改用扫码或 Cookie")
+    cert = _loose_json(session.get("https://passport.baidu.com/v2/getpublickey", params={
+        "token": token, "tpl": "netdisk", "apiver": "v3", "tt": stamp, "gid": gid,
+        "callback": _callback()}, timeout=30).text)
+    pem = str(cert.get("pubkey") or "").replace("\\n", "\n").strip()
+    key = str(cert.get("key") or "")
+    if not pem or "BEGIN PUBLIC KEY" not in pem or not key:
+        raise RuntimeError("百度登录公钥接口已变化，请改用扫码或 Cookie")
+    return token, pem, key
 
 
 def start_qr(session: dict) -> None:
@@ -49,7 +98,7 @@ def start_qr(session: dict) -> None:
         session.update(state="running", message="正在申请百度二维码")
         gid = str(uuid.uuid4()).upper()
         stamp = int(time.time() * 1000)
-        data = json.loads(get("https://passport.baidu.com/v2/api/getqrcode", {
+        data = _loose_json(get("https://passport.baidu.com/v2/api/getqrcode", {
             "lp": "pc", "tpl": "netdisk", "apiver": "v3", "tt": stamp, "gid": gid, "_": stamp}))
         if str(data.get("errno")) != "0" or not data.get("sign"):
             raise RuntimeError("申请二维码失败：" + str(data)[:500])
@@ -64,7 +113,7 @@ def start_qr(session: dict) -> None:
             data = jsonp(get("https://passport.baidu.com/channel/unicast", {
                 "channel_id": sign, "gid": gid, "tpl": "netdisk", "apiver": "v3", "tt": stamp, "_": stamp}))
             if str(data.get("errno")) == "0":
-                channel = json.loads(data["channel_v"])
+                channel = _loose_json(str(data.get("channel_v") or "{}"))
                 status = int(channel.get("status", 1))
                 if status == 0:
                     break
@@ -92,64 +141,74 @@ def start_qr(session: dict) -> None:
         session.update(state="error", message=str(exc))
 
 
+def _login_form(username: str, token: str, rsakey: str, encrypted: str, stamp: int,
+                captcha: str = "", codestring: str = "") -> dict:
+    """passport v2 登录表单；密码是 jsencrypt 密文，必须带 rsakey 与 crypttype=12。"""
+    return {
+        "charset": "UTF-8", "token": token, "t": str(stamp), "cm": "1", "id": username,
+        "apiver": "v3", "tt": str(stamp), "subpro": "netdisk_web", "tpl": "netdisk",
+        "ppui_logintime": "31000", "callback": "parent." + _callback(),
+        "password": encrypted, "rsakey": rsakey, "crypttype": "12",
+        "verifycode": captcha, "codestring": codestring, "u": "https://pan.baidu.com/",
+        "staticpage": "https://wappass.baidu.com/static/cache/successV3.html",
+        "logLoginType": "pc_loginBasic", "loginType": "basic",
+    }
+
+
 def password_login(username: str, password: str, captcha_input=None) -> str:
-    """百度账号密码登录。密码只用于本次官方接口请求，返回 Cookie，不保存密码。"""
+    """百度账号密码登录。密码只用于本次官方接口请求，返回 Cookie，不保存密码。
+
+    百度已把登录加密换成标准 jsencrypt：公钥来自 v2/getpublickey（PEM），
+    密码用 RSA PKCS#1 v1.5 加密后 base64，并随表单提交 rsakey 与 crypttype=12。
+    """
     try:
         import requests
         import rsa
     except ImportError as exc:
         raise RuntimeError("密码登录需要依赖：pip install requests rsa") from exc
     session = requests.Session()
-    session.headers.update({"User-Agent": UA, "Referer": "https://www.baidu.com/"})
+    session.headers.update({"User-Agent": UA, "Referer": "https://passport.baidu.com/v2/?login"})
     session.get("https://www.baidu.com/", timeout=30)
-    servertime = session.get("https://wappass.baidu.com/wp/api/security/antireplaytoken", timeout=30).json().get("time")
-    key_text = session.get("https://wappass.baidu.com/static/touch/js/login_d9bffc9.js", timeout=30).text
-    match = re.findall(r',rsa:\"(.*?)\",error:', key_text)
-    modulus = match[0] if match else None
-    if not modulus:
-        raise RuntimeError("百度登录公钥接口已变化，请改用扫码或 Cookie")
-    timestamp = str(int(time.time() / 1000)) + "773_357"
-    traceid = session.get("https://wappass.baidu.com/", timeout=30).headers.get("Trace-Id") or ""
+    stamp = int(time.time() * 1000)
+    gid = str(uuid.uuid4()).upper()
+    token, pem, rsakey = _login_cert(session, stamp, gid)
+    try:
+        pubkey = rsa.PublicKey.load_pkcs1_openssl_pem(pem.encode())
+    except Exception as exc:
+        raise RuntimeError("百度登录公钥格式无法解析，请改用扫码或 Cookie") from exc
+    encrypted = base64.b64encode(rsa.encrypt(password.encode(), pubkey)).decode()
 
-    def encrypt(value: str) -> str:
-        # 百度此接口使用反向明文与 RSA 公钥加密，不在本地保存密码。
-        message = (value + str(servertime))[::-1].encode()
-        key = rsa.PublicKey(int(modulus, 16), int("10001", 16))
-        size = rsa.common.byte_size(key.n)
-        padded = b"\x00\x00" + b"\x00" * (size - len(message) - 3) + b"\x00" + message
-        encrypted = rsa.core.encrypt_int(rsa.transform.bytes2int(padded), key.e, key.n)
-        return rsa.transform.int2bytes(encrypted, size).hex()
-
-    encrypted = encrypt(password)
     captcha, codestring = "", ""
     for _ in range(4):
-        data = {
-            "username": username, "password": encrypted, "verifycode": captcha, "vcodestr": codestring,
-            "isphone": "0", "loginmerge": "1", "action": "login", "uid": timestamp,
-            "skin": "default_v2", "servertime": servertime, "gid": str(uuid.uuid4()).upper(),
-            "logLoginType": "wap_loginTouch", "traceid": traceid,
-        }
-        response = session.post("https://wappass.baidu.com/wp/api/login", data=data, timeout=35, headers={
-            "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
-            "Referer": "https://wappass.baidu.com/", "X-Requested-With": "XMLHttpRequest"})
-        result = response.json()
-        code = str((result.get("errInfo") or {}).get("no"))
-        if code == "0":
+        form = _login_form(username, token, rsakey, encrypted, stamp, captcha, codestring)
+        response = session.post("https://passport.baidu.com/v2/api/?login", data=form,
+                                timeout=35, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        text = response.text
+        match = re.search(r"err_no=(\d+)", text)
+        errno = match.group(1) if match else ""
+        if not errno:
+            try:
+                errno = str((_loose_json(text).get("errInfo") or {}).get("no") or "")
+            except Exception:
+                errno = ""
+        if errno in ("0", ""):
             session.get("https://pan.baidu.com/disk/main", timeout=35)
-            cookie = "; ".join(f"{c.name}={c.value}" for c in session.cookies if "baidu.com" in (c.domain or ""))
+            cookie = "; ".join(f"{c.name}={c.value}" for c in session.cookies
+                               if "baidu.com" in (c.domain or ""))
             if "BDUSS=" not in cookie:
                 raise RuntimeError("登录成功但未取得 BDUSS，请改用扫码")
             return cookie
-        if code == "500002":
-            codestring = (result.get("data") or {}).get("codeString") or ""
-            if not captcha_input:
-                raise RuntimeError("百度要求图形验证码，请在命令行执行密码登录，或改用扫码")
-            image = session.get("https://wappass.baidu.com/cgi-bin/genimage?" + codestring, timeout=30).content
-            captcha = captcha_input(image)
-            continue
-        if code in ("400101", "400023"):
+        if errno in ("257", "400010"):
+            found = re.search(r"codestring=([0-9a-zA-Z]+)", text)
+            if found and captcha_input:
+                codestring = found.group(1)
+                image = session.get("https://passport.baidu.com/cgi-bin/genimage?" + codestring,
+                                    timeout=30).content
+                captcha = captcha_input(image)
+                continue
+            raise RuntimeError("账号或密码不正确；如果确认无误，说明百度要求图形验证码，请改用扫码")
+        if errno in ("400023", "400101", "400031"):
             raise RuntimeError("百度要求手机或邮箱二次验证，请改用扫码登录")
-        if code == "400010":
-            raise RuntimeError("账号或密码不正确")
-        raise RuntimeError((result.get("errInfo") or {}).get("msg") or "百度密码登录失败")
+        message = re.search(r'"msg"\s*:\s*"([^"]+)"', text)
+        raise RuntimeError(message.group(1) if message else f"百度密码登录失败（错误码 {errno}）")
     raise RuntimeError("验证码尝试次数过多")
