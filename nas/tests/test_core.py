@@ -352,6 +352,38 @@ class CoreTests(unittest.TestCase):
                 server.server_close()
 
 
+class DoubanSearchFilterTests(unittest.TestCase):
+    def setUp(self):
+        core._DOUBAN_CACHE.clear()
+
+    def tearDown(self):
+        core._DOUBAN_CACHE.clear()
+
+    def test_chart_and_celebrity_items_are_dropped(self):
+        payload = {"subjects": {"items": [
+            {"target_type": "tv", "target": {"id": "37296949", "title": "蒸蒸日上",
+             "card_subtitle": "中国大陆 / 剧情 喜剧", "cover_url": "", "rating": {"value": 7.8, "count": 59362}}},
+            {"target_type": "chart", "target": {"id": "tv_chinese_best_weekly", "title": "华语口碑剧集榜",
+             "card_subtitle": "235656人关注"}},
+            {"target_type": "movie", "target": {"id": "1292052", "title": "肖申克的救赎",
+             "card_subtitle": "美国 / 1994 / 剧情 犯罪"}},
+            {"target_type": "celebrity", "target": {"id": "1000001", "title": "某演员", "card_subtitle": ""}},
+        ]}}
+        with mock.patch.object(core, "http_json", return_value=payload):
+            out = core.douban_search("蒸蒸日上")
+        self.assertEqual([row["title"] for row in out], ["蒸蒸日上", "肖申克的救赎"])
+        self.assertEqual(out[1]["year"], "1994")
+
+    def test_missing_type_with_follower_count_is_dropped(self):
+        payload = {"subjects": {"items": [
+            {"target": {"id": "no_type_chart", "title": "近期热门剧榜", "card_subtitle": "35161人关注"}},
+            {"target": {"id": "1234567", "title": "正常电影", "card_subtitle": "中国大陆 / 2024"}},
+        ]}}
+        with mock.patch.object(core, "http_json", return_value=payload):
+            out = core.douban_search("榜")
+        self.assertEqual([row["title"] for row in out], ["正常电影"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

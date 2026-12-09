@@ -828,7 +828,13 @@ def douban_search(title: str, limit: int = 20, ttl: int = 600) -> list[dict]:
         target = item.get("target") or {}
         if not isinstance(target, dict) or not target.get("id"):
             continue
+        # 豆瓣搜索会混进「剧集榜」「片单」「演员」等条目，只保留电影与剧集本身。
+        kind = str(item.get("target_type") or "").strip().lower()
         subtitle = str(target.get("card_subtitle") or "").strip()
+        if kind and kind not in ("movie", "tv"):
+            continue
+        if not kind and "人关注" in subtitle:
+            continue
         parts = [p.strip() for p in subtitle.split("/") if p.strip()]
         year = next((p for p in parts if re.fullmatch(r"(?:19|20)\d{2}", p)), "")
         region = next((p for p in parts if p != year and ("中国" in p or "美国" in p or "日本" in p
