@@ -426,7 +426,13 @@ function openAuth(pan){
 function selectAuthMethod(method){authMethod=method;$('authMethods').querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.method===method));$('qrArea').classList.toggle('hidden',method!=='qr');$('cookieArea').classList.toggle('hidden',method!=='cookie');$('passwordArea').classList.toggle('hidden',method!=='password');clearTimeout(qrTimer);if(method==='qr')startQr()}
 async function startQr(){
   clearTimeout(qrTimer);$('qrMessage').textContent='正在获取二维码…';$('qrImage').removeAttribute('src');
-  try{const data=await api('/api/auth/qr/start',{method:'POST',body:{pan:authPan}});if(authMethod!=='qr')return;pollQr(data.session_id)}catch(e){$('qrMessage').textContent=e.message}
+  try{
+    if(authPan==='guangya'){
+      const check=await api('/api/auth/preflight?pan=guangya');
+      if(!check.ok){$('qrMessage').textContent=check.message||'光鸭需要 Node.js 20+，请先安装后重试';return}
+    }
+    const data=await api('/api/auth/qr/start',{method:'POST',body:{pan:authPan}});if(authMethod!=='qr')return;pollQr(data.session_id)
+  }catch(e){$('qrMessage').textContent=e.message}
 }
 async function pollQr(sessionId){
   if(authMethod!=='qr'||!sessionId)return;

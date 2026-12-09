@@ -16,25 +16,93 @@ HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 DATA_DIR = Path(os.environ.get("KUAIYING_DATA_DIR") or HOME_DIR / "data").expanduser()
 CLI = BASE_DIR / "vendor" / "guangyapan" / "bin" / "guangyapan.mjs"
 LOCAL_NODE = BASE_DIR / ".runtime" / "node" / "bin" / "node"
-
-
-def resolve_node() -> str:
-    candidates = [shutil.which("node"), str(LOCAL_NODE) if LOCAL_NODE.exists() else None]
-    for candidate in [x for x in candidates if x]:
-        try:
-            major = int(subprocess.check_output([candidate, "-p", "process.versions.node.split('.')[0]"],
-                                                text=True, timeout=5).strip())
-            if major >= 20:
-                return candidate
-        except Exception:
-            pass
-    return str(LOCAL_NODE) if LOCAL_NODE.exists() else (shutil.which("node") or "node")
-
-
-NODE = resolve_node()
+NODE_MIN_MAJOR = 20
+NODE_CANDIDATES = (
+    "/var/apps/nodejs_v24/target/bin/node",
+    "/var/apps/nodejs_v22/target/bin/node",
+    "/var/apps/nodejs_v20/target/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+)
 PROFILE = DATA_DIR / "auth" / "guangya-profile"
 STATE_ROOT = DATA_DIR / "auth" / "guangya-state"
 TERMINAL = ("SUCCEEDED", "PARTIAL", "FAILED", "STOPPED")
+_node_path = None
+
+
+def _node_candidates() -> list[str]:
+    values = []
+    found = shutil.which("node")
+    if found:
+        values.append(found)
+    for item in (*NODE_CANDIDATES, str(LOCAL_NODE)):
+        if Path(item).is_file() and item not in values:
+            values.append(item)
+    return values
+
+
+def _node_version(candidate: str) -> tuple[int, str]:
+    try:
+        version = subprocess.check_output(
+            [candidate, "-p", "process.versions.node"],
+            text=True, timeout=5, stderr=subprocess.DEVNULL
+        ).strip()
+        return int(version.split(".")[0]), version
+    except Exception:
+        return 0, ""
+
+
+def node_status(refresh: bool = False) -> dict:
+    """只在用户真正使用光鸭时探测 Node；导入本模块不会启动 Node。"""
+    global _node_path
+    if _node_path and not refresh and Path(_node_path).is_file():
+        major, version = _node_version(_node_path)
+        if major >= NODE_MIN_MAJOR:
+            return {"ok": True, "path": _node_path, "version": version, "major": major,
+                    "message": f"Node.js {version} 已就绪"}
+        _node_path = None
+    found = []
+    for candidate in _node_candidates():
+        major, version = _node_version(candidate)
+        if major:
+            found.append({"path": candidate, "version": version, "major": major})
+        if major >= NODE_MIN_MAJOR:
+            _node_path = candidate
+            return {"ok": True, "path": candidate, "version": version, "major": major,
+                    "message": f"Node.js {version} 已就绪"}
+    detail = "；".join(f"{item['path']} 为 {item['version']}" for item in found) or "未找到 node"
+    return {"ok": False, "path": "", "version": "", "major": 0, "found": found,
+            "message": f"光鸭功能需要 Node.js {NODE_MIN_MAJOR}+（当前{detail}）。"
+                       "请到飞牛应用中心安装 Node.js v24，或安装系统 Node.js 20+ 后重试。"}
+
+
+def ensure_node() -> str:
+    status = node_status()
+    if not status["ok"]:
+        raise RuntimeError(status["message"])
+    return status["path"]
+
+
+def has_credentials() -> bool:
+    """只看本机是否存有光鸭令牌，不启动 Node，供页面状态轮询使用。"""
+    paths = list(STATE_ROOT.glob("agents/*/account/credentials.json"))
+    paths += list(STATE_ROOT.glob("agents/*/account/credentials.dpapi.json"))
+    for path in paths:
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and (data.get("accessToken") or data.get("refreshToken")):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def clear_local_auth() -> None:
+    for path in (PROFILE, STATE_ROOT):
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def _env(device_login: bool = False) -> dict:
@@ -46,8 +114,9 @@ def _env(device_login: bool = False) -> dict:
 
 
 def _run_raw(command: str, device_login: bool = False, timeout: int = 60) -> subprocess.CompletedProcess:
+    node = ensure_node()
     PROFILE.mkdir(parents=True, exist_ok=True)
-    return subprocess.run([NODE, str(CLI), command, "--agent-name", "KuaiYing",
+    return subprocess.run([node, str(CLI), command, "--agent-name", "KuaiYing",
                            "--agent-profile-dir", str(PROFILE)], capture_output=True,
                           text=True, timeout=timeout, env=_env(device_login))
 
@@ -70,7 +139,7 @@ def prepare() -> dict:
 def base(command: str, prepared: dict | None = None) -> list[str]:
     p = prepared or prepare()
     d = p["data"]
-    return [NODE, d["cli_path"], command, "--skill-version", d["instructions_version"],
+    return [ensure_node(), d["cli_path"], command, "--skill-version", d["instructions_version"],
             "--agent-name", "KuaiYing", "--agent-profile-dir", str(PROFILE)]
 
 
@@ -78,6 +147,15 @@ def run_command(command: str, device_login: bool = False, timeout: int = 60) -> 
     proc = subprocess.run(base(command), capture_output=True, text=True, timeout=timeout,
                           env=_env(device_login))
     return _json_out(proc)
+
+
+def logout() -> dict:
+    """优先通知官方客户端退出；Node 不可用时也能清掉本机授权。"""
+    try:
+        return run_command("logout", timeout=60)
+    except Exception:
+        clear_local_auth()
+        return {"code": "OK", "data": {"logged_in": False}, "local_only": True}
 
 
 def run_ops(ops, scene="organize", wait=60):
@@ -152,6 +230,15 @@ def main():
     parser.add_argument("--no-share", action="store_true")
     args = parser.parse_args()
     if args.probe:
+        if not has_credentials():
+            print(json.dumps({"ok": False, "authorized": False, "reason": "not_authorized",
+                              "message": "尚未授权光鸭"}, ensure_ascii=False))
+            return
+        status = node_status()
+        if not status["ok"]:
+            print(json.dumps({"ok": False, "authorized": True, "reason": "node_missing",
+                              "message": status["message"]}, ensure_ascii=False))
+            return
         _, items = run_ops([{"id": "r", "type": "account_rights"}], scene="account_rights", wait=5)
         rights = (items[0].get("result") if items else {}) or {}
         space = rights.get("space") or {}

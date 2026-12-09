@@ -35,16 +35,19 @@ def configured(drive: str) -> bool:
         return bool((load_auth().get(drive) or {}).get("cookie"))
     if drive != "guangya":
         return False
-    stamp, value = PRESENCE_CACHE.get(drive, (0, False))
-    if time.time() - stamp < 60:
-        return value
-    try:
-        result = gy_share.run_command("login-status", timeout=25)
-        value = (result.get("data") or {}).get("logged_in") is True
-    except Exception:
-        value = False
-    PRESENCE_CACHE[drive] = (time.time(), value)
-    return value
+    # 光鸭只看本机是否保存了令牌，不在 20 秒一次的状态轮询里启动 Node。
+    return gy_share.has_credentials()
+
+
+def preflight(drive: str) -> dict:
+    """授权前检查，只有用户点光鸭授权时才探测 Node。"""
+    if drive == "guangya":
+        status = gy_share.node_status(refresh=True)
+        return {**status, "pan": drive, "requires_node": True}
+    if drive in ("quark", "baidu"):
+        return {"ok": True, "pan": drive, "requires_node": False,
+                "message": f"{DRIVE_NAMES[drive]}无需额外运行时"}
+    raise ValueError("未知网盘")
 
 
 def get_session(session_id: str) -> dict:
@@ -85,6 +88,7 @@ def start_baidu_qr(session_id: str) -> None:
 
 def start_guangya_qr(session_id: str) -> None:
     try:
+        gy_share.ensure_node()
         result = gy_share.run_command("login", device_login=True, timeout=90)
         data = result.get("data") or {}
         if data.get("logged_in") is True or result.get("code") == "OK":
@@ -174,6 +178,9 @@ def probe(drive: str) -> dict:
     scripts = {"quark": "qshare.py", "guangya": "gy_share.py", "baidu": "baidu_share.py"}
     if drive not in scripts:
         raise ValueError("未知网盘")
+    if drive == "guangya" and not gy_share.has_credentials():
+        return {"ok": False, "authorized": False, "reason": "not_authorized",
+                "message": "尚未授权光鸭"}
     try:
         proc = subprocess.run([sys.executable, str(BASE_DIR / scripts[drive]), "--probe"],
                               cwd=BASE_DIR, env=auth_env(), capture_output=True, text=True, timeout=90)
@@ -188,7 +195,7 @@ def logout(drive: str) -> None:
     if drive in ("quark", "baidu"):
         clear_drive_auth(drive)
     elif drive == "guangya":
-        gy_share.run_command("logout", timeout=60)
+        gy_share.logout()
     else:
         raise ValueError("未知网盘")
     PRESENCE_CACHE.pop(drive, None)

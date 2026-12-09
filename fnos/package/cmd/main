@@ -13,7 +13,6 @@ AGENT_PID="${DATA_ROOT}/agent.pid"
 UI_PORT="${KUAIYING_UI_PORT:-18765}"
 GATEWAY_PREFIX="/app/KuaiyingAuto"
 
-export PATH="/var/apps/python312/target/bin:/var/apps/nodejs_v22/target/bin:/var/apps/nodejs_v24/target/bin:${PATH}"
 export HOME="${TRIM_PKGHOME:-${DATA_ROOT}}"
 export TMPDIR="${TRIM_PKGTMP:-/tmp}"
 export PYTHONPATH="${CODE_DIR}:${APP_DIR}/pylib"
@@ -33,34 +32,26 @@ fail() {
     exit 1
 }
 
-python_bin() {
-    if [ -x /usr/bin/python3 ]; then
-        echo /usr/bin/python3
-    elif command -v python3 >/dev/null 2>&1; then
-        command -v python3
-    elif [ -x /var/apps/python312/target/bin/python3 ]; then
-        echo /var/apps/python312/target/bin/python3
-    else
-        echo ""
-    fi
+python_ok() {
+    [ -x "$1" ] && "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
 }
 
-node_bin() {
-    if command -v node >/dev/null 2>&1; then
-        command -v node
-    elif [ -x /var/apps/nodejs_v24/target/bin/node ]; then
-        echo /var/apps/nodejs_v24/target/bin/node
-    elif [ -x /var/apps/nodejs_v22/target/bin/node ]; then
-        echo /var/apps/nodejs_v22/target/bin/node
-    else
-        echo ""
-    fi
+python_bin() {
+    local path_node
+    path_node="$(command -v python3 2>/dev/null || true)"
+    for candidate in ${path_node:-} /usr/bin/python3 /var/apps/python312/target/bin/python3; do
+        if python_ok "$candidate"; then
+            echo "$candidate"
+            return
+        fi
+    done
+    echo ""
 }
 
 prepare_env() {
     PYTHON_BIN="$(python_bin)"
     if [ -z "$PYTHON_BIN" ]; then
-        fail "缺少 Python 3。请安装 Python 3.8+，应用会自动使用 NAS 已有运行时。"
+        fail "缺少 Python 3.10+。请安装 Python 3.10 或更高版本，应用会自动使用 NAS 已有运行时。"
     fi
     if [ ! -d "$CODE_DIR" ]; then
         fail "应用运行文件不完整，请重新安装。"
@@ -87,12 +78,8 @@ prepare_env() {
     export KUAIYING_DOWNLOAD_ROOT="$DOWNLOAD_ROOT"
     export KUAIYING_UI_TOKEN="$(cat "$TOKEN_FILE")"
     export KUAIYING_UI_PORT="$UI_PORT"
-    NODE_BIN="$(node_bin)"
-    if [ -n "$NODE_BIN" ]; then
-        export PATH="$(dirname "$NODE_BIN"):${PATH}"
-    fi
     log "Python 运行时：${PYTHON_BIN} ($("$PYTHON_BIN" -V 2>&1))"
-    log "Node 运行时：${NODE_BIN:-未找到（光鸭授权不可用，其他网盘不受影响）}"
+    log "Node 运行时：按需检测（仅光鸭授权/转存时使用，未使用光鸭不会启动 Node）"
     log "下载目录：$DOWNLOAD_ROOT"
 }
 

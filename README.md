@@ -50,6 +50,14 @@ cd kuaiying
 
 脚本会创建虚拟环境、初始化配置，并在支持的环境里安装 `systemd --user` 服务。没有 systemd 时会打印手动启动命令。
 
+Node.js 20+ 只有使用光鸭网盘时才需要，默认不下载、不启动；不用光鸭只装 Python 即可。需要光鸭时再执行：
+
+```bash
+INSTALL_GUANGYA=1 ./install.sh native
+```
+
+飞牛应用版同样按需：未授权光鸭不会启动 Node，点光鸭授权时才检测版本，缺失会提示到应用中心安装 Node.js。
+
 如果本机没有 Pansou，或已经有自己的 Pansou：
 
 ```bash

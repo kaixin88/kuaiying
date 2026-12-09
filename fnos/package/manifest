@@ -1,5 +1,5 @@
 appname = KuaiyingAuto
-version = 1.0.2
+version = 1.0.3
 display_name = 快影自动追剧-影视助手
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：搜豆瓣和多网盘资源，校验后转存或下载；点「追剧」后定时巡检，有新集自动更新。
 source = thirdparty
@@ -14,5 +14,5 @@ desktop_applaunchname = KuaiyingAuto.Application
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
-changelog = 桌面图标改为在浏览器新标签页打开，使用完整页面；移除固定运行时依赖，自动检测 NAS 已有的 Python 与 Node。
+changelog = 光鸭 Node 运行时改为按需：未使用光鸭不检测、不启动 Node；点光鸭授权时才检查 Node 20+，缺失时提示到应用中心安装。修复 Python 版本提示为 3.10+；未使用光鸭的用户不再产生 Node 进程。
 

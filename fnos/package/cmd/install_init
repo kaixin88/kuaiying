@@ -1,6 +1,9 @@
 #!/bin/bash
-# 安装前：检查依赖运行时；具体目录由 main 在首次启动时初始化。
-if ! command -v python3 >/dev/null 2>&1 && [ ! -x /var/apps/python312/target/bin/python3 ]; then
-    echo "缺少 Python 运行时（python312），请确认应用依赖可以安装。" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+# 安装前：只检查 Python；Node 是光鸭的可选运行时，未使用光鸭不安装也不启动。
+PYTHON="$(command -v python3 2>/dev/null || true)"
+if [ -z "$PYTHON" ] || ! "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+    if [ ! -x /var/apps/python312/target/bin/python3 ]; then
+        echo "缺少 Python 3.10+，请先安装 Python 运行时。" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    fi
 fi
 exit 0

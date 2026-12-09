@@ -69,7 +69,7 @@ nas/
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
 ├── tests/               # 37 项自动化测试（含清理、AI 清洗与账号资料）
 ├── systemd/             # 两个 user service 样例
-├── install.sh           # venv + 依赖 + 私有 Node 20
+├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
 └── config.example.json  # 配置样例（真实 config.json 不入库）
 ```
@@ -259,11 +259,11 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 - `QUARK_COOKIE` / `BAIDU_COOKIE` → 对应 Cookie
 - `GUANGYAPAN_DRIVE_STATE_ROOT` → `data/auth/guangya-state`
 
-`auth.configured(drive)`：夸克/百度看 Cookie 是否存在；光鸭调客户端 `login-status`，结果缓存 60 秒。
+`auth.configured(drive)`：夸克/百度看 Cookie 是否存在；光鸭只看 `data/auth/guangya-state/agents/*/account/credentials.json` 是否存有令牌，**不在页面状态轮询里启动 Node**。
 
 `account.py` 读取已绑定网盘的账号昵称和头像：夸克走 `/account/info` 的 `nickname`、`avatarUri`；百度先读 `gettemplatevariable.username`，再尽力读 `xpan/nas?method=uinfo` 的 `avatar_url`；光鸭官方接口目前只返回账号 ID 和容量，不返回昵称、头像。成功缓存 30 分钟，空结果缓存 5 分钟，失败静默返回空，**不能影响 `auth.configured()` 的 `ok` 状态、搜索或转存**。`/api/state` 的 `auth` 形如 `{drive: {ok, profile: {name, avatar}}}`。
 
-`POST /api/auth/logout` 只在用户确认后清除**所选网盘**在快影本机的授权，不影响其他项目；设置页对应「解除绑定」按钮。设置页「更换账号」不先清旧授权，直接打开扫码，**新账号扫码成功后才覆盖**，取消扫码不会改变现有账号。夸克/百度只删 `data/auth/cookies.json` 里的对应条目，光鸭调用官方客户端 `logout`。若用户在网盘官方 App 里退出所有设备、改密码或撤销授权，其他项目保存的旧 Cookie 也会在服务端失效；这是账号侧操作，不是快影本机的清理。
+`POST /api/auth/logout` 只在用户确认后清除**所选网盘**在快影本机的授权，不影响其他项目；设置页对应「解除绑定」按钮。设置页「更换账号」不先清旧授权，直接打开扫码，**新账号扫码成功后才覆盖**，取消扫码不会改变现有账号。夸克/百度只删 `data/auth/cookies.json` 里的对应条目，光鸭调用官方客户端 `logout`；Node 缺失时退回删除本机 `guangya-profile` 与 `guangya-state`。若用户在网盘官方 App 里退出所有设备、改密码或撤销授权，其他项目保存的旧 Cookie 也会在服务端失效；这是账号侧操作，不是快影本机的清理。
 
 `auth.start_qr(drive)` 创建内存会话并起线程：
 
@@ -272,6 +272,8 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 | 夸克 | `drives.quark_cli.QRLogin`，轮询 240 秒，拿 `service_ticket` 换 Cookie | `qr` data URI、`message`、`state` |
 | 百度 | `baidu_auth.start_qr()`，passport 扫码，写 `BDUSS` 等 Cookie | 同上 |
 | 光鸭 | `gy_share.run_command("login", device_login=True)`，读二维码图片转 data URI | 同上，可能带协议链接 |
+
+`GET /api/auth/preflight?pan=guangya` 只在用户点「立即授权」时检查 Node 20+；缺失则返回安装提示，不创建授权会话。未使用光鸭时 `/api/state` 轮询不会启动 Node。
 
 网页 `POST /api/auth/qr/start` 返回 `session_id`；`POST /api/auth/qr/check` 返回会话快照并补 `ok` 字段。会话保存在 `auth.SESSIONS`，**目前没有过期清理**，长期运行会缓慢累积小对象；改动时可加 TTL 清理。
 
@@ -470,7 +472,7 @@ chmod +x install.sh && ./install.sh
 .venv/bin/python kuaiying.py ui --host 0.0.0.0 --port 8765
 ```
 
-`install.sh` 会：建 venv、装 `requirements.txt`、检查系统 Node ≥20，否则下载 `20.18.3` 到 `.runtime/node`（不修改系统 Node），最后 `kuaiying.py init`。
+`install.sh` 默认只建 venv、装 `requirements.txt` 并 `kuaiying.py init`，**不下载 Node**。只有显式 `INSTALL_GUANGYA=1 ./install.sh` 时才检查系统 Node ≥20，缺失则下载 `20.18.3` 到 `.runtime/node`（不修改系统 Node）。飞牛应用版同理，启动时不探测 Node，用户点光鸭授权时才检测。
 
 `systemd/` 样例默认写 `/opt/kuaiying/nas`，**部署前必须改成实际目录**。当前实例使用用户级 unit 和 Linger，路径为 `/vol1/1000/apps/kuaiying/nas`：
 

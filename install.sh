@@ -151,7 +151,7 @@ install_native_services() {
 
 install_native() {
   command -v python3 >/dev/null 2>&1 || die "需要 Python 3.10+（命令 python3 不可用）"
-  say "安装 Python 依赖与光鸭运行环境"
+  say "安装 Python 依赖（光鸭 Node 运行环境按需安装）"
   bash "$ROOT/nas/install.sh"
 
   local service

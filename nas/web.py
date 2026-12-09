@@ -298,6 +298,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route == "/api/state":
                 self.json(state_payload())
+            elif route == "/api/auth/preflight":
+                pan = parse_qs(parsed.query).get("pan", [""])[0]
+                self.json(auth.preflight(pan))
             elif route == "/api/subscription":
                 sub_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
                 if not sub_id:
