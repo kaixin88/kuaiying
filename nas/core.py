@@ -41,6 +41,13 @@ def candidate_sort_key(item: dict) -> tuple:
     return (quality, source_priority(item), -coverage_end(item), -(item.get("size_bytes") or 0))
 
 
+def quality_distance(item: dict, qualities: list[str]) -> int:
+    """片源清晰度和订阅设置的距离，用来在没命中时挑最接近的一条。"""
+    rank = QUALITY_RANK.get(str(item.get("quality") or ""), 9)
+    wanted = [QUALITY_RANK.get(q, 9) for q in (qualities or [])] or [QUALITY_RANK["1080p"]]
+    return min(abs(rank - target) for target in wanted)
+
+
 def pansou_source(raw: str) -> tuple[str, str]:
     """把 Pansou 的 plugin:xxx 标记变成可存储、可展示的来源。"""
     value = str(raw or "").strip()
@@ -499,8 +506,29 @@ def list_subscriptions() -> list[dict]:
         item["local_count"] = local_count
         item["episode_label"] = (f"全 {end} 集" if end and end < 999 else "全集") if full else (
             f"更新至 {end} 集" if end else "")
+        item["last_note"] = _subscription_last_note(db, item.get("title") or "")
         out.append(item)
     return out
+
+
+def _subscription_last_note(db: sqlite3.Connection, title: str) -> str:
+    """最近一次这条追剧的运行记录，用在卡片「上次检查」后面说明干了什么。"""
+    title = str(title or "").strip()
+    if not title:
+        return ""
+    like = title.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    try:
+        hits = db.execute("SELECT message FROM activity WHERE message LIKE ? ESCAPE '\\' "
+                          "ORDER BY id DESC LIMIT 20", (like,)).fetchall()
+    except sqlite3.Error:
+        return ""
+    for hit in hits:
+        text = str(hit["message"] or "")
+        if text.startswith(title + " "):
+            return text[len(title) + 1:].strip()
+        if text.startswith(title + "："):
+            return text[len(title) + 1:].strip()
+    return ""
 
 
 def create_transfer_job(candidate: dict, title: str, action: str, target_drive: str,
@@ -1114,12 +1142,18 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     active = store_resources(db, int(row["id"]), candidates, bool(cfg.get("verify_links", True)))
     saved, failed = 0, 0
     owned = _owned_episodes(db, int(row["id"]))
-    pool = []
-    for quality in sub_cfg["qualities"]:
-        pool.extend([r for r in active if r.get("quality") == quality])
-    skipped = len(pool) - len([r for r in pool if not _already_covered(r, owned)])
-    pool = [r for r in pool if not _already_covered(r, owned)]
-    pool.sort(key=candidate_sort_key)
+    uncovered = [r for r in active if not _already_covered(r, owned)]
+    skipped = len(active) - len(uncovered)
+    pool = [r for quality in sub_cfg["qualities"] for r in uncovered if r.get("quality") == quality]
+    fallback = False
+    if not pool and uncovered:
+        # 一条都没命中设置清晰度时，退回最接近的那条，别整轮空转。
+        pool = sorted(uncovered,
+                      key=lambda r: (quality_distance(r, sub_cfg["qualities"]),) + candidate_sort_key(r))
+        fallback = True
+    else:
+        pool.sort(key=candidate_sort_key)
+    note = "未命中设置清晰度，退回最接近的片源：" if fallback else ""
     for item in pool:
         quality = item.get("quality") or ""
         resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
@@ -1144,7 +1178,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                 db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
-                record_activity(db, f"{title} {quality}：已提交下载到 NAS（任务 #{job['id']}）")
+                record_activity(db, f"{title} {quality}：{note}已提交下载到 NAS（任务 #{job['id']}）")
                 break
             except Exception as exc:
                 failed += 1
@@ -1160,7 +1194,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
             job_id = int(auto_job["id"]) if auto_job else create_transfer_job(
                 item, title, "transfer", sub_cfg["target_drive"], False,
                 subscription_id=int(row["id"]))
-            record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[transfer['drive']]}")
+            record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
             cloud_count = 0
             try:
                 import library
@@ -1178,7 +1212,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     if not saved and not failed:
         if not active:
             record_activity(db, f"{title}：本轮没有找到可用片源")
-        elif skipped:
+        elif skipped and not uncovered:
             record_activity(db, f"{title}：已是最新，现有片源都已转存过")
         else:
             record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")

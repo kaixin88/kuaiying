@@ -407,7 +407,7 @@ function renderSubs(){
         <div class="sub-progress"><i style="width:${progress}%"></i></div>
         <div class="sub-counts"><strong>${owned}</strong>${total?`<span>/ ${total} 集</span>`:'<span> 集已入库</span>'}${total&&owned<total?`<span class="sub-gap">还差 ${total-owned} 集</span>`:''}</div>
         <div class="sub-storage"><span class="storage-chip cloud">网盘端 ${Number(s.cloud_count||0)} 集</span><span class="storage-chip local">本地 ${Number(s.local_count||0)} 集</span></div>
-        <p class="muted sub-last">上次检查：${esc(timeText(s.last_run_at)||'尚未检查')}</p>
+        <p class="muted sub-last">上次检查：${esc(timeText(s.last_run_at)||'尚未检查')}${s.last_note?` · ${esc(s.last_note)}`:''}</p>
       </div>
       <div class="sub-actions"><button class="soft" type="button" data-sub-open="${s.id}">查看文件</button><button class="text-btn" type="button" data-sub-search="${esc(s.title)}">找片</button><button class="text-btn danger" type="button" data-remove-sub="${s.id}">移除</button></div>
     </article>`}).join(''):'<div class="empty"><b>还没有追剧</b><p>在「搜剧」的豆瓣影片右侧点「＋ 追剧」，后台会按你的设置持续查找。</p></div>';

@@ -213,6 +213,58 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[2], "download")
         core.remove_subscription(sub_id)
 
+    def test_falls_back_to_closest_quality_when_nothing_matches(self):
+        sub_id = core.add_subscription("测试剧", ["2160p"], "quark")
+        row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        candidates = [
+            {"signature": "quark:720", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/720",
+             "passcode": "", "raw_title": "测试剧 720p 全10集", "quality": "720p", "coverage": [{"end": 10}]},
+            {"signature": "quark:1080", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/1080",
+             "passcode": "", "raw_title": "测试剧 1080p 全10集", "quality": "1080p", "coverage": [{"end": 10}]},
+        ]
+        cfg = core.load_config()
+        cfg["verify_links"] = False
+        seen = []
+
+        def fake_save(drive, item, title, cfg):
+            seen.append(item["signature"])
+            return {"drive": drive, "share_url": "", "passcode": "", "folder": "/快影自动追剧"}
+
+        with mock.patch.object(core, "aggregate_search", return_value=candidates), \
+             mock.patch.object(core, "save_to_drive", side_effect=fake_save):
+            result = core.run_subscription(row, cfg)
+        self.assertEqual(result["saved"], 1)
+        self.assertEqual(seen, ["quark:1080"])  # 2160p 设置下 1080p 比 720p 更接近
+        message = core.db_connect().execute(
+            "SELECT message FROM activity ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("退回最接近", message)
+        core.remove_subscription(sub_id)
+
+    def test_no_fallback_when_everything_already_transferred(self):
+        sub_id = core.add_subscription("测试剧", ["1080p"], "quark")
+        row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        candidates = [{"signature": "quark:a", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/a",
+                       "passcode": "", "raw_title": "测试剧 720p 全10集", "quality": "720p",
+                       "coverage": [{"end": 10}]}]
+        cfg = core.load_config()
+        cfg["verify_links"] = False
+        with mock.patch.object(core, "aggregate_search", return_value=candidates), \
+             mock.patch.object(core, "save_to_drive", side_effect=lambda *a: {
+                 "drive": a[0], "share_url": "", "passcode": "", "folder": "/快影自动追剧"}):
+            self.assertEqual(core.run_subscription(row, cfg)["saved"], 1)
+            again = core.run_subscription(row, cfg)
+        self.assertEqual(again["saved"], 0)  # 已转存过的不再重复提交
+        core.remove_subscription(sub_id)
+
+    def test_subscription_card_shows_last_run_note(self):
+        sub_id = core.add_subscription("测试剧", ["1080p"], "quark")
+        db = core.db_connect()
+        core.record_activity(db, "测试剧 1080p：已转存到夸克")
+        core.record_activity(db, "测试剧第二季：不应命中")
+        target = [r for r in core.list_subscriptions() if r["id"] == sub_id][0]
+        self.assertEqual(target["last_note"], "1080p：已转存到夸克")
+        core.remove_subscription(sub_id)
+
     def test_subscription_and_local_records(self):
         sub_id = core.add_subscription("测试剧", ["2160p", "1080p"], "quark")
         row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
