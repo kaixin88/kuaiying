@@ -3,6 +3,7 @@
   "target_drive": "quark",
   "qualities": ["2160p", "1080p"],
   "search_services": [],
+  "search_services_configured": false,
   "save_root": "/快影自动追剧",
   "interval_minutes": 60,
   "request_timeout": 25,

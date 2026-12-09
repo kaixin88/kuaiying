@@ -454,6 +454,7 @@ class Handler(BaseHTTPRequestHandler):
                         value = value if isinstance(value, list) else []
                     elif key == "search_services":
                         value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
+                        cfg["search_services_configured"] = True
                     elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
                         value = bool(value)
                     elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",

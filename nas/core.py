@@ -52,6 +52,7 @@ DEFAULT_CONFIG = {
     "target_drive": "quark",
     "qualities": ["2160p", "1080p"],
     "search_services": [],
+    "search_services_configured": False,
     "kuaisou_enabled": True,
     "kuaisou_base_url": "https://kuaisou.us.ci",
     "kuaisou_timeout": 20,
@@ -74,6 +75,7 @@ DEFAULT_CONFIG = {
     "ai_min_candidates": 3,
     "ai_timeout": 30,
 }
+LOCAL_PANSO_URLS = ("http://127.0.0.1:8898", "http://127.0.0.1:8888")
 PAN_HOSTS = {
     "pan.quark.cn": "quark", "drive.quark.cn": "quark",
     "pan.baidu.com": "baidu", "yun.baidu.com": "baidu",
@@ -171,10 +173,41 @@ def safe_filename(value: str, fallback: str = "未命名") -> str:
     return (value or fallback)[:120]
 
 
+def discover_local_pansou() -> str:
+    """探测 NAS 本机已经运行的 Pansou，返回可用的 base URL。"""
+    for base in LOCAL_PANSO_URLS:
+        try:
+            data = http_json(base + "/api/health", timeout=2)
+        except Exception:
+            continue
+        if isinstance(data, dict) and (data.get("status") == "ok"
+                                       or data.get("channels") or data.get("plugins")):
+            return base
+    return ""
+
+
 def init_config(force: bool = False) -> None:
     if CONFIG_FILE.exists() and not force:
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        # 只在用户从未配置过搜索服务时探测本机 Pansou；空配置不再静默填公网地址。
+        if not cfg.get("search_services") and not cfg.get("search_services_configured"):
+            url = discover_local_pansou()
+            if url:
+                cfg["search_services"] = [url]
+                cfg["search_services_configured"] = True
+                save_config(cfg)
         return
-    save_config(dict(DEFAULT_CONFIG))
+    cfg = dict(DEFAULT_CONFIG)
+    url = discover_local_pansou()
+    if url:
+        cfg["search_services"] = [url]
+        cfg["search_services_configured"] = True
+    save_config(cfg)
 
 
 def load_auth() -> dict:

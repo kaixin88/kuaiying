@@ -53,6 +53,33 @@ class CoreTests(unittest.TestCase):
         cfg = core.load_config()
         self.assertEqual(cfg["search_services"], [])
 
+    def test_init_config_discovers_local_pansou(self):
+        with mock.patch.object(core, "discover_local_pansou",
+                               return_value="http://127.0.0.1:8898"):
+            core.init_config()
+        cfg = core.load_config()
+        self.assertEqual(cfg["search_services"], ["http://127.0.0.1:8898"])
+        self.assertTrue(cfg["search_services_configured"])
+
+    def test_init_config_migrates_unconfigured_empty_services(self):
+        core.CONFIG_FILE.write_text(json.dumps({"search_services": []}), encoding="utf-8")
+        with mock.patch.object(core, "discover_local_pansou",
+                               return_value="http://127.0.0.1:8898"):
+            core.init_config()
+        cfg = core.load_config()
+        self.assertEqual(cfg["search_services"], ["http://127.0.0.1:8898"])
+        self.assertTrue(cfg["search_services_configured"])
+
+    def test_init_config_respects_explicit_empty_services(self):
+        core.CONFIG_FILE.write_text(json.dumps({
+            "search_services": [], "search_services_configured": True}), encoding="utf-8")
+        with mock.patch.object(core, "discover_local_pansou",
+                               return_value="http://127.0.0.1:8898"):
+            core.init_config()
+        cfg = core.load_config()
+        self.assertEqual(cfg["search_services"], [])
+        self.assertTrue(cfg["search_services_configured"])
+
     def test_empty_search_services_still_uses_kuaisou(self):
         core.CONFIG_FILE.write_text(
             json.dumps({"search_services": [], "kuaisou_enabled": True}), encoding="utf-8")

@@ -103,7 +103,8 @@ nas/
 | `source_drives` | `["quark","guangya","baidu"]` | 仅作配置兼容；网页搜索会用 `auth.configured()` 的已授权列表覆盖它，不再由用户勾选 |
 | `target_drive` | `quark` | 接收转存的网盘；非法值回退 `quark` |
 | `qualities` | `["2160p","1080p"]` | 目标清晰度；非法值被过滤，全空回退 `1080p` |
-| `search_services` | `[]` | 聚合搜索服务，字符串或 `{url, headers, token, name}` |
+| `search_services` | `[]` | 聚合搜索服务，字符串或 `{url, headers, token, name}`；为空时只靠内置快搜 |
+| `search_services_configured` | `false` | 用户是否主动保存过搜索服务；为 `false` 且列表为空时，启动可探测本机 Pansou，不填公网地址 |
 | `save_root` | `/快影自动追剧` | 网盘保存根目录，必须 `/` 开头且不含 `..` 段 |
 | `interval_minutes` | `60` | 自动追剧间隔，读取时下限 5 |
 | `request_timeout` | `25` | 单次搜索请求超时，仅配置文件可改 |
@@ -167,7 +168,7 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 `POST /api/search {title}` 同时做两件事，再用验活结果决定资源列表：
 
 1. **豆瓣影片**：`core.douban_search()` 请求 `m.douban.com/rexxar/api/v2/search/subjects?q=&type=movie`，返回片名、海报、评分、地区/类型；不跟用户点击，前端只在右侧给「追剧」按钮。结果在进程内缓存 10 分钟，避免豆瓣限流；失败只提示，不影响资源搜索。
-2. **资源聚合**：`core.aggregate_search()` 默认先聚合内置快搜，再按 `search_services` 顺序请求 Pansou；单服务异常不阻断后续，`search_services` 为空也不影响快搜。
+2. **资源聚合**：`core.aggregate_search()` 默认先聚合内置快搜，再按 `search_services` 顺序请求 Pansou；单服务异常不阻断后续，`search_services` 为空也不影响快搜。启动时 `init_config()` 会探测 NAS 本机 Pansou（8898/8888），探测到就写入 `search_services`，不会默认填公网地址。
 3. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
 4. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词；`clean_note()` 去掉标题里的分享链接和「【标题】：」前缀。
 5. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
