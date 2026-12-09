@@ -12,10 +12,18 @@ from pathlib import Path
 
 import gy_share
 from baidu_share import Baidu, cookie_str
-from core import auth_env, load_auth, safe_filename
+from core import auth_env, load_auth, load_config, safe_filename
 from drives.quark_cli import QuarkClient
 
 Progress = None
+
+
+def _download_threads() -> int:
+    """夸克下载分片数，默认 4；服务端不支持分段时会自动退回单连接。"""
+    try:
+        return max(1, min(8, int(load_config().get("download_threads") or 4)))
+    except Exception:
+        return 4
 
 
 def fresh_destination(root: Path, title: str) -> Path:
@@ -86,6 +94,7 @@ def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dic
     destination.mkdir(parents=True)
     total = sum(x["size"] for x in files)
     done = 0
+    threads = _download_threads()
     for item in files:
         target = destination.joinpath(*item["relative"].split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -95,7 +104,7 @@ def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dic
         part = target.with_name(target.name + ".part")
         if progress:
             progress(done, total, item["relative"])
-        client.download_file(item["id"], str(part),
+        client.download_file(item["id"], str(part), threads=threads,
             progress=(lambda written, base=done, name=item["relative"]: progress(base + written, total, name)) if progress else None)
         actual = part.stat().st_size
         if item["size"] and actual != item["size"]:
@@ -253,7 +262,7 @@ def _download_quark_one(remote_path: str, root: Path, title: str, progress) -> d
     part = target.with_name(target.name + ".part")
     if progress:
         progress(0, 0, name)
-    client.download_file(fid, str(part),
+    client.download_file(fid, str(part), threads=_download_threads(),
         progress=(lambda written, _name=name: progress(written, 0, _name)) if progress else None)
     part.replace(target)
     size = target.stat().st_size

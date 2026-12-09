@@ -474,6 +474,15 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(cfg["target_drive"], "quark")
         self.assertEqual(cfg["qualities"], ["1080p"])
 
+    def test_download_threads_are_clamped(self):
+        self.assertEqual(core.load_config()["download_threads"], 4)
+        core.save_config({"download_threads": 99})
+        self.assertEqual(core.load_config()["download_threads"], 8)
+        core.save_config({"download_threads": 1})
+        self.assertEqual(core.load_config()["download_threads"], 1)
+        core.save_config({"download_threads": "abc"})
+        self.assertEqual(core.load_config()["download_threads"], 4)
+
     def test_first_authorized_drive_becomes_default_receiver(self):
         core.remember_first_drive("baidu")
         cfg = core.load_config()

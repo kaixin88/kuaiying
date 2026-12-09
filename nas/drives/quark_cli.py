@@ -33,6 +33,10 @@ DRIVE_DOMAIN = "https://drive-pc.quark.cn"
 DRIVE_H_DOMAIN = "https://drive-h.quark.cn"
 UOP_DOMAIN = "https://uop.quark.cn"
 
+
+class _RangeUnsupported(Exception):
+    """服务端忽略 Range 请求（回 200），需要退回单连接下载。"""
+
 # API 端点
 API_ENDPOINTS = {
     # 用户信息
@@ -467,10 +471,112 @@ class QuarkClient:
         
         return result["data"][0]["download_url"]
     
-    def download_file(self, file_id: str, save_path: str, progress=None) -> str:
-        """流式下载；requests 保留夸克签名 URL 的服务端兼容行为。"""
+    def _probe_download(self, url: str) -> int:
+        """探测文件总大小；拿不到或服务端不支持 Range 时返回 0。"""
+        import requests
+        headers = dict(self.DOWNLOAD_HEADERS, Range="bytes=0-0")
+        with requests.get(url, headers=headers, cookies=self.client.cookies,
+                          stream=True, allow_redirects=True, timeout=(30, 60)) as response:
+            if response.status_code != 206:
+                return 0
+            match = re.search(r"/\s*(\d+)\s*$", response.headers.get("Content-Range") or "")
+            return int(match.group(1)) if match else 0
+
+    @staticmethod
+    def split_ranges(total: int, threads: int) -> List[tuple]:
+        """按线程数把文件切成闭区间；小文件或单线程不分段。"""
+        if total <= 0:
+            return []
+        threads = max(1, min(8, int(threads or 1)))
+        if threads == 1 or total < (8 << 20):
+            return [(0, total - 1)]
+        size = (total + threads - 1) // threads
+        ranges = []
+        start = 0
+        while start < total:
+            end = min(start + size - 1, total - 1)
+            ranges.append((start, end))
+            start = end + 1
+        return ranges
+
+    def _parallel_download(self, url: str, save_path: str, total: int, threads: int, progress) -> bool:
+        """多个 Range 分片并发写同一个文件；服务端不回 206 时返回 False，让上层退回单连接。"""
+        import requests
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        ranges = self.split_ranges(total, threads)
+        if len(ranges) <= 1:
+            return False
+        file_lock = threading.Lock()
+        progress_lock = threading.Lock()
+        written = [0]
+        last_report = [0.0]
+
+        def bump(count: int) -> None:
+            with progress_lock:
+                written[0] += count
+                now = time.time()
+                if progress and (now - last_report[0] >= 0.3 or written[0] >= total):
+                    last_report[0] = now
+                    progress(written[0])
+
+        def fetch(part: tuple) -> None:
+            start, end = part
+            pos = start
+            for attempt in range(1, 4):
+                headers = dict(self.DOWNLOAD_HEADERS, Range=f"bytes={pos}-{end}")
+                try:
+                    with requests.get(url, headers=headers, cookies=self.client.cookies,
+                                      stream=True, allow_redirects=True, timeout=(30, 120)) as response:
+                        if response.status_code != 206:
+                            raise _RangeUnsupported()
+                        for block in response.iter_content(1 << 20):
+                            if not block:
+                                continue
+                            take = min(len(block), end - pos + 1)
+                            with file_lock:
+                                handle.seek(pos)
+                                handle.write(block[:take])
+                            pos += take
+                            bump(take)
+                            if pos > end:
+                                break
+                    if pos <= end:
+                        raise RuntimeError(f"分段下载提前结束：{pos}/{end}")
+                    return
+                except _RangeUnsupported:
+                    raise
+                except Exception:
+                    if attempt >= 3:
+                        raise
+                    time.sleep(attempt)
+
+        try:
+            with open(save_path, "wb") as handle:
+                handle.truncate(total)
+                with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                    futures = [pool.submit(fetch, part) for part in ranges]
+                    for future in futures:
+                        future.result()
+        except _RangeUnsupported:
+            if os.path.exists(save_path):
+                os.remove(save_path)
+            return False
+        return True
+
+    def download_file(self, file_id: str, save_path: str, progress=None, threads: int = 4) -> str:
+        """优先 4~6 个分片并发下载，服务端不支持分段时退回单连接流式下载。"""
         import requests
         url = self.get_download_url(file_id)
+        total = 0
+        if int(threads or 0) > 1:
+            try:
+                total = self._probe_download(url)
+            except Exception:
+                total = 0
+        if total and self._parallel_download(url, save_path, total, threads, progress):
+            return save_path
         written = 0
         with requests.get(url, headers=self.DOWNLOAD_HEADERS, cookies=self.client.cookies,
                           stream=True, allow_redirects=True, timeout=(30, 300)) as response:

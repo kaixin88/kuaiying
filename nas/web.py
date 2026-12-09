@@ -496,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = core.load_config()
                 previous_target = cfg["target_drive"]
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
-                           "download_root", "cleanup_after_download", "subscription_save_mode",
+                           "download_root", "download_threads", "cleanup_after_download", "subscription_save_mode",
                            "interval_minutes", "verify_sample",
                            "auto_clean_partials", "partial_min_age_hours", "ai_base_url", "ai_model",
                            "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
@@ -511,6 +511,8 @@ class Handler(BaseHTTPRequestHandler):
                         value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
                     elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
                         value = bool(value)
+                    elif key == "download_threads":
+                        value = max(1, min(8, int(value)))
                     elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",
                                  "ai_min_candidates", "ai_timeout"):
                         floor = core.MIN_INTERVAL_MINUTES if key == "interval_minutes" else 1

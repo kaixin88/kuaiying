@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261209f">
+<link rel="stylesheet" href="static/style.css?v=20261210a">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -107,6 +107,8 @@
               <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
               <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
               <small id="resolvedDownloadRoot" class="field-help"></small>
+              <label>下载分片数</label><select id="settingThreads"><option value="1">1（单连接，最慢）</option><option value="2">2</option><option value="4">4（默认）</option><option value="6">6（推荐提速）</option><option value="8">8（最快，易被限速）</option></select>
+              <small class="field-help">夸克下载时同时开几个分片并发拉取。默认 4；觉得慢就调到 6。服务端不支持分段时会自动退回单连接。</small>
               <div class="storage-helper">
                 <div class="storage-helper-head"><b>多盘 NAS 找不到目录？</b><button id="detectStorageBtn" type="button" class="text-btn">检测可用磁盘</button></div>
                 <div id="storageRoots" class="storage-roots hidden"></div>
@@ -217,5 +219,6 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261209f"></script>
+<script src="static/app.js?v=20261210a"></script>
 </body></html>
+

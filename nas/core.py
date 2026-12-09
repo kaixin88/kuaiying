@@ -72,6 +72,7 @@ DEFAULT_CONFIG = {
     "verify_links": True,
     "verify_sample": 40,
     "download_root": "downloads",
+    "download_threads": 4,
     "cleanup_after_download": False,
     "subscription_save_mode": "cloud",
     "auto_clean_partials": True,
@@ -174,6 +175,11 @@ def load_config() -> dict:
     qualities = cfg.get("qualities") or ["1080p"]
     cfg["qualities"] = [q for q in qualities if q in QUALITY_RANK] or ["1080p"]
     cfg["interval_minutes"] = max(MIN_INTERVAL_MINUTES, int(cfg.get("interval_minutes") or 60))
+    try:
+        threads = int(cfg.get("download_threads") or 4)
+    except (TypeError, ValueError):
+        threads = 4
+    cfg["download_threads"] = max(1, min(8, threads))
     cfg["partial_min_age_hours"] = max(1, int(cfg.get("partial_min_age_hours") or 24))
     cfg["ai_min_candidates"] = max(1, int(cfg.get("ai_min_candidates") or 3))
     cfg["ai_timeout"] = max(10, int(cfg.get("ai_timeout") or 30))
