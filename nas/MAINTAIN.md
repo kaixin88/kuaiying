@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 37 项自动化测试（含清理、AI 清洗与账号资料）
+├── tests/               # 73 项自动化测试（含清理、AI 清洗、账号资料、百度进度与任务删除）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -332,12 +332,19 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度密码登�
 | GET | `/static/<file>` | — | 仅允许 `static/` 内文件，防目录穿越 |
 | GET | `/api/health` | — | `{ok:true}`，用于探活 |
 | GET | `/api/state` | — | 配置、授权状态、追剧（含已收/总集数与网盘/本地集数）、资源、任务、活动 |
+| GET | `/api/auth/preflight?pan=` | — | 授权前置检查；仅光鸭检查 Node 20+ |
+| GET | `/api/search/progress?title=` | — | 该剧片源校验进度 `{checked,total,done}` |
 | GET | `/api/jobs` | — | `{jobs:[...]}` |
+| GET | `/api/storage` | — | 当前可见磁盘与目录概览 |
+| GET | `/api/mcp/config` | — | 本地 AI 接入配置片段 |
 | GET | `/api/subscription?id=` | — | 实时扫网盘/本地，返回该追剧按集文件列表 |
 | GET | `/api/fs?path=` | — | 目录列表；缺省为下载根；只列子目录，最多 300 |
 | POST | `/api/search` | `{title}` | `{title, douban:[{id,title,cover,rating,region,genre}], results:[{id,raw_title,quality,pan,share_url,passcode,coverage_label,size_bytes}], douban_error, resource_error, clean_meta}` |
-| POST | `/api/jobs` | `{id,title,action,drive?,cleanup?,download_root?}` | `{ok, job}`；`id` 来自搜索缓存；省略项走设置默认值 |
+| POST | `/api/search/resources/fast` | `{title}` | 先返回内置快搜结果，供前端立即出片源 |
+| POST | `/api/search/resources` | `{title}` | 完整聚合搜索，结果并入搜索缓存并返回校验后的可用资源 |
+| POST | `/api/jobs` | `{id,title,action,drive?,cleanup?,download_root?}` | `{ok, job, duplicate}`；`id` 来自搜索缓存；`drive` 缺省取候选来源网盘；同剧同链接进行中任务直接复用 |
 | POST | `/api/jobs/<id>/cleanup` | `{}` | 重试清理 |
+| POST | `/api/jobs/<id>/delete` | `{scope:"cloud"\|"local"\|"all",confirm:true}` | 删除该任务（追剧任务按整部剧）云端/本地文件并移除记录；返回 `{cloud,local,notes}`，找不到的一边跳过 |
 | POST | `/api/cleanup/scan` | `{}` | 扫描下载根，返回残留分片/重复集预览 |
 | POST | `/api/cleanup/clean` | `{mode:"partials"\|"duplicates",confirm:true}` | 逐条复验后删除，返回 removed/skipped/errors |
 | POST | `/api/ai/test` | `{}` | 用已保存 AI 配置发测试请求；未启用/未配置报错 |
@@ -432,13 +439,18 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 26 项：
+当前 73 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
-| `test_core.py`（5） | 三网盘解析与清晰度、集数标签（更新至/全 N 集/全集/全 N 季、年份区间不误判）、追剧落库与转存去重标记、非法配置归一化、多服务补全 |
-| `test_web_jobs.py`（7） | 页面/鉴权/搜索（含豆瓣字段）/目录/设置、转存不建分享、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝 |
+| `test_core.py`（24） | 三网盘解析与清晰度、集数标签（更新至/全 N 集/全集/全 N 季、年份区间不误判）、追剧落库与转存去重标记、非法配置归一化、多服务补全、巡检间隔下限 |
+| `test_web_jobs.py`（11） | 页面/鉴权/搜索（含豆瓣字段）/目录/设置、转存不建分享、下载后清理顺序、下载失败不清理、清理失败可重试、光鸭与危险路径拒绝、手动任务只拦进行中 |
 | `test_cleanup_ai.py`（14） | 分片 24h 新鲜度、同剧同集保大弃小、接近体积不删、跨季不误判、AI 过滤/失败降级/未配置不请求/缓存/冷却/空结果保护、本地去重保留最大 |
+| `test_kuaisou.py`（7） | 内置快搜解析、来源优先级与去重 |
+| `test_job_delete.py`（6） | 本地目录删除与订阅文件行清理、下载目录外拒删、进行中任务拒删、百度按剧目录删除且不碰根目录、无授权只报告 |
+| `test_library_baidu.py`（3） | 百度追剧进度统计、重复集清理、保存目录外拒删、光鸭不报云端文件 |
+| `test_account.py`（5） | 网盘账号昵称头像读取与缓存 |
+| `test_mcp.py`（3） | MCP 工具清单与安全边界 |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 
@@ -526,7 +538,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 37 项测试，记录基线。
+3. 跑本地 73 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。
