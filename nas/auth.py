@@ -18,7 +18,7 @@ import account
 import baidu_auth
 import gy_share
 from core import (AUTH_FILE, BASE_DIR, DATA_DIR, DRIVE_NAMES, auth_env, clear_drive_auth,
-                  load_auth, save_drive_cookie)
+                  load_auth, remember_first_drive, save_drive_cookie)
 
 SESSIONS: dict[str, dict] = {}
 SESSION_LOCK = threading.Lock()
@@ -93,6 +93,7 @@ def start_guangya_qr(session_id: str) -> None:
         data = result.get("data") or {}
         if data.get("logged_in") is True or result.get("code") == "OK":
             PRESENCE_CACHE["guangya"] = (time.time(), True)
+            remember_first_drive("guangya")
             _set_session(session_id, state="success", message="光鸭网盘已授权")
             return
         qr_path = data.get("qr_code_path")
@@ -109,6 +110,7 @@ def start_guangya_qr(session_id: str) -> None:
             if value.get("logged_in") is True:
                 PRESENCE_CACHE["guangya"] = (time.time(), True)
                 account.forget("guangya")
+                remember_first_drive("guangya")
                 _set_session(session_id, state="success", message="光鸭网盘授权成功", qr=None)
                 return
             if status.get("code") == "LOGIN_DENIED" or value.get("state") == "CANCELLED":

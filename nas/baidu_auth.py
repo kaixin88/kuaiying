@@ -198,8 +198,8 @@ def _login_attempt(state: dict) -> dict:
                 return {"ok": False, "need_captcha": True, "sid": sid,
                         "image": "data:image/png;base64," + base64.b64encode(image).decode()}
         if "switchtobind=1" in text:
-            raise RuntimeError("百度要求这个账号先绑定手机号（安全验证）；"
-                               "请先在百度 App 完成绑定，或改用扫码登录")
+            raise RuntimeError("百度要求这个账号先做一次安全验证（常见是短信或设备确认）；"
+                               "这一步只能在百度 App 或网页里完成，请改用扫码登录")
         raise RuntimeError("账号或密码不正确；如果确认无误，说明百度触发了安全风控，请改用扫码")
     if errno in ("400023", "400101", "400031"):
         raise RuntimeError("百度要求手机或邮箱二次验证，请改用扫码登录")

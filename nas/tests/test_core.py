@@ -316,6 +316,21 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(cfg["target_drive"], "quark")
         self.assertEqual(cfg["qualities"], ["1080p"])
 
+    def test_first_authorized_drive_becomes_default_receiver(self):
+        core.remember_first_drive("baidu")
+        cfg = core.load_config()
+        self.assertEqual(cfg["target_drive"], "baidu")
+        self.assertEqual(cfg["source_drives"], ["baidu"])
+        self.assertEqual(cfg["first_drive"], "baidu")
+        # 之后再授权别的网盘，不会改掉用户已经定下的默认
+        core.remember_first_drive("quark")
+        self.assertEqual(core.load_config()["target_drive"], "baidu")
+
+    def test_saving_cookie_sets_first_drive(self):
+        core.save_drive_cookie("baidu", "BDUSS=abc")
+        cfg = core.load_config()
+        self.assertEqual((cfg["target_drive"], cfg["source_drives"]), ("baidu", ["baidu"]))
+
     def test_second_aggregator_fills_missing_result(self):
         SearchHandler.calls = []
         servers = [ThreadingHTTPServer(("127.0.0.1", 0), SearchHandler) for _ in range(2)]

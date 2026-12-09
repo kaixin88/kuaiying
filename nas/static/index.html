@@ -103,7 +103,7 @@
                 <label><input type="radio" name="submode" value="local"> NAS 本地</label>
               </div>
               <small class="field-help">云端：只转存到下面的网盘目录；本地：先转存到网盘，再自动下载到 NAS 下载目录。手动「下载到 NAS」不受这个开关限制。</small>
-              <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select>
+              <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select><p class="field-help">默认是你第一次授权的网盘，搜索也只找这个网盘的片源。改了这里，搜索来源会一起改成这个网盘，避免源和接收不一致。</p>
               <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
               <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
               <small id="resolvedDownloadRoot" class="field-help"></small>

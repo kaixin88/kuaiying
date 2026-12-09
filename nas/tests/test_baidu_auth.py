@@ -124,7 +124,7 @@ class LoginAttemptTests(unittest.TestCase):
         })
         with self.assertRaises(RuntimeError) as ctx:
             baidu_auth._login_attempt(state)
-        self.assertIn("绑定手机", str(ctx.exception))
+        self.assertIn("安全验证", str(ctx.exception))
 
     def test_resume_sends_user_captcha_and_expires(self):
         state = self.make_state({

@@ -51,6 +51,7 @@ def pansou_source(raw: str) -> tuple[str, str]:
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
     "target_drive": "quark",    "qualities": ["2160p", "1080p"],
+    "first_drive": "",
     "search_services": [],
     "internal_search_services": [],
     "kuaisou_enabled": True,
@@ -240,6 +241,20 @@ def load_auth() -> dict:
         return {}
 
 
+def remember_first_drive(drive: str) -> None:
+    """第一次授权网盘时，把它设为默认接收盘与搜索来源；之后用户可在设置里改。"""
+    if drive not in DRIVES:
+        return
+    cfg = load_config()
+    if cfg.get("first_drive"):
+        return
+    cfg["first_drive"] = drive
+    cfg["target_drive"] = drive
+    cfg["source_drives"] = [drive]
+    save_config(cfg)
+    log_activity(f"默认接收网盘设为 {DRIVE_NAMES.get(drive, drive)}（第一次授权的网盘）")
+
+
 def save_drive_cookie(drive: str, cookie: str) -> None:
     if drive not in ("quark", "baidu"):
         raise ValueError("该网盘不使用 Cookie 授权")
@@ -251,6 +266,7 @@ def save_drive_cookie(drive: str, cookie: str) -> None:
     data = load_auth()
     data[drive] = {"cookie": cookie, "updated_at": int(time.time())}
     atomic_json(AUTH_FILE, data, private=True)
+    remember_first_drive(drive)
 
 
 def clear_drive_auth(drive: str) -> None:

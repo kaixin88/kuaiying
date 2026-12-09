@@ -475,6 +475,7 @@ class Handler(BaseHTTPRequestHandler):
                            "elapsed_ms": int((time.time() - started) * 1000)})
             elif route == "/api/settings":
                 cfg = core.load_config()
+                previous_target = cfg["target_drive"]
                 allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
                            "download_root", "cleanup_after_download", "subscription_save_mode",
                            "interval_minutes", "verify_sample",
@@ -500,6 +501,10 @@ class Handler(BaseHTTPRequestHandler):
                     if key == "ai_api_key" and not value:
                         continue
                     cfg[key] = value
+                # 接收盘一旦被用户改过，搜索来源跟着收窄到同一个网盘，避免来源和接收不一致。
+                if str(data.get("target_drive") or "") and cfg["target_drive"] != previous_target:
+                    cfg["source_drives"] = [cfg["target_drive"]]
+                    cfg["first_drive"] = cfg["target_drive"]
                 if not cfg["source_drives"]:
                     raise ValueError("至少选择一个来源网盘")
                 if cfg["target_drive"] not in core.DRIVES:
@@ -600,8 +605,24 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}", flush=True)
 
 
+def adopt_first_drive() -> None:
+    """老用户升级：只授权了一个网盘时，把它当作默认接收盘与唯一来源。"""
+    try:
+        cfg = core.load_config()
+        if cfg.get("first_drive"):
+            return
+        auth = core.load_auth()
+        drives = [d for d in ("quark", "baidu")
+                  if isinstance(auth.get(d), dict) and str(auth[d].get("cookie") or "").strip()]
+        if len(drives) == 1:
+            core.remember_first_drive(drives[0])
+    except Exception:
+        pass
+
+
 def serve(host: str = "0.0.0.0", port: int = 8765):
     token = ui_token()
+    adopt_first_drive()
     core.log_activity("NAS 用户网页已启动")
     print(f"快影用户网页：http://127.0.0.1:{port}/?key={token}", flush=True)
     ThreadingHTTPServer((host, port), Handler).serve_forever()

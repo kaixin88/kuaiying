@@ -76,6 +76,13 @@ class WebTests(unittest.TestCase):
             raw = response.read()
             return response.status, json.loads(raw) if "json" in response.headers.get("Content-Type", "") else raw.decode()
 
+    def test_settings_target_drive_narrows_source(self):
+        self.assertEqual(core.load_config()["source_drives"], ["quark"])
+        self.request("/api/settings", "POST", {"target_drive": "baidu"})
+        cfg = core.load_config()
+        self.assertEqual(cfg["target_drive"], "baidu")
+        self.assertEqual(cfg["source_drives"], ["baidu"])
+
     def test_page_search_settings_and_directory_picker(self):
         status, page = self.request("/")
         self.assertEqual(status, 200)
@@ -85,7 +92,8 @@ class WebTests(unittest.TestCase):
             self.request("/api/state", authorized=False)
         self.assertEqual(denied.exception.code, 401)
         _, state = self.request("/api/state")
-        self.assertEqual(state["config"]["source_drives"], ["quark", "guangya", "baidu"])
+        # 授权的第一个网盘会成为默认接收盘与唯一搜索来源
+        self.assertEqual(state["config"]["source_drives"], ["quark"])
         candidate = {"title": "测试剧", "raw_title": "测试剧 1080p 全集", "quality": "1080p",
                      "pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc", "passcode": "",
                      "trusted": True}
