@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261209a">
+<link rel="stylesheet" href="static/style.css?v=20261209b">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -37,7 +37,7 @@
     <div id="followTip" class="follow-tip">点击「＋追剧」后，后台会按设置巡检，有新集就更新并下载。</div>
   </div>
   <div id="setupHint" class="setup-hint hidden"></div>
-  <div id="searchLoading" class="loading-panel hidden"><span class="spinner"></span><b id="loadingText">正在搜索</b><p>正在逐条校验片源是否还能打开，网盘响应慢时会多等一会儿。</p><p class="loading-tip">不必等在这里：左侧「豆瓣影片」可以直接点「追剧」，查找、转存或下载由后台自动完成。</p></div>
+  <div id="searchLoading" class="loading-panel hidden"><span class="spinner"></span><b id="loadingText">正在搜索</b><p>正在搜索豆瓣影片，马上就好。</p><p class="loading-tip">豆瓣结果出来后，左侧影片可以直接点「追剧」，片源校验由后台继续。</p></div>
   <div id="resultArea" class="hidden search-layout">
     <section class="panel">
       <div class="section-head"><div><h2>豆瓣影片</h2><p>点右侧「追剧」，后台会持续找片源并补新集。</p></div><span id="doubanCount" class="muted"></span></div>
@@ -79,12 +79,12 @@
   <div class="page-title"><div><h1>设置</h1></div></div>
   <div class="settings-shell">
     <aside class="settings-sidebar" aria-label="设置分类">
-      <button type="button" class="settings-nav-item active" data-settings-tab="basic"><span class="settings-nav-icon">⌕</span><span class="settings-nav-copy"><b>搜索与下载</b></span></button>
+      <button type="button" class="settings-nav-item active" data-settings-tab="auth"><span class="settings-nav-icon">◎</span><span class="settings-nav-copy"><b>网盘授权</b><small>先授权，才能搜索和转存</small></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="basic"><span class="settings-nav-icon">⌕</span><span class="settings-nav-copy"><b>搜索与下载</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="follow"><span class="settings-nav-icon">↻</span><span class="settings-nav-copy"><b>自动追剧</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="ai"><span class="settings-nav-icon">✦</span><span class="settings-nav-copy"><b>AI 清洗</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="aiControl"><span class="settings-nav-icon">⌘</span><span class="settings-nav-copy"><b>AI 操控</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="cleanup"><span class="settings-nav-icon">⌫</span><span class="settings-nav-copy"><b>本地清理</b></span></button>
-      <button type="button" class="settings-nav-item" data-settings-tab="auth"><span class="settings-nav-icon">◎</span><span class="settings-nav-copy"><b>网盘授权</b></span></button>
     </aside>
     <div class="settings-main">
       <form id="settingsForm">
@@ -163,6 +163,7 @@
       </form>
       <div id="settingsAuthPane" class="settings-pane" data-settings-pane="auth">
         <div class="section-head"><div><h2>网盘授权</h2><p>凭据仅保存在这台 NAS，不会提交到代码仓库；授权后才能搜到对应网盘的资源。</p></div></div>
+        <div id="authNotice" class="notice compact auth-notice hidden"><b>还没有授权网盘。</b>授权至少一个网盘后，才能搜索片源、转存和下载。下面选一个你有的网盘，点「立即授权」。</div>
         <div id="authList" class="auth-grid"></div>
       </div>
     </div>
@@ -194,5 +195,5 @@
   <div class="modal-actions"><button id="cleanSubBtn" class="soft" type="button">清洗重复集</button><button class="primary" type="button" data-close="subDialog">关闭</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261209a"></script>
+<script src="static/app.js?v=20261209b"></script>
 </body></html>

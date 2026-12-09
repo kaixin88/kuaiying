@@ -6,9 +6,23 @@ if(new URLSearchParams(location.search).get('key')){localStorage.setItem('kuaiyi
 let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
 let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',searchSeq=0,
     authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,storageInfo=null,
-    settingsTab=localStorage.getItem('kuaiying_settings_tab')||'basic';
-if(!['basic','follow','ai','aiControl','cleanup','auth'].includes(settingsTab))settingsTab='basic';
-let settingsDirty=false;
+    settingsTab=localStorage.getItem('kuaiying_settings_tab')||'auth';
+if(!['basic','follow','ai','aiControl','cleanup','auth'].includes(settingsTab))settingsTab='auth';
+let settingsDirty=false,authPrompted=false;
+// 进入应用后一个网盘都没授权：直接带到「设置 → 网盘授权」，只提示一次。
+function promptAuthorizeIfNeeded(){
+  const authed=Object.keys(PAN).filter(authorized);
+  if(authed.length||authPrompted)return;
+  authPrompted=true;
+  switchTab('settings');switchSettingsTab('auth');
+  toast('还没有授权网盘，先授权一个网盘才能搜索和转存资源',true);
+}
+// 第一次授权成功后直接回到搜剧页。
+function afterAuthSuccess(){
+  const wasFirst=authPrompted;
+  authPrompted=true;
+  if(wasFirst)switchTab('search');
+}
 // 用户正在设置页填写时，后台轮询不能把没保存的内容冲掉。
 document.querySelectorAll('#settingsForm input,#settingsForm textarea').forEach(el=>{
   el.addEventListener('input',()=>{settingsDirty=true});
@@ -116,6 +130,7 @@ async function copyText(value,okText){
   catch(err){toast('复制失败，请手动选中文本',true)}
 }
 function renderAuth(){
+  $('authNotice').classList.toggle('hidden',Object.keys(PAN).some(authorized));
   $('authList').innerHTML=Object.keys(PAN).map(pan=>{
     const ok=authorized(pan),profile=appState.auth?.[pan]?.profile||{},methods=pan==='baidu'?'扫码、密码或 Cookie':pan==='quark'?'扫码或 Cookie':'官方 App 扫码授权';
     const name=profile.name||'',avatar=profile.avatar?`<img src="${esc(profile.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`:'';
@@ -140,7 +155,7 @@ async function unlinkAccount(pan){
 }
 function renderActivity(){$('activity').innerHTML=appState.activity?.length?appState.activity.map(x=>`<div class="activity-row"><time>${esc(timeText(x.created_at))}</time>${esc(x.message)}</div>`).join(''):'<div class="empty">还没有运行记录</div>'}
 function renderAll(){renderSetup();if(!settingsDirty)renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults()}
-async function loadState(){const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll()}
+async function loadState(){const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll();promptAuthorizeIfNeeded()}
 $('loginForm').onsubmit=async e=>{e.preventDefault();KEY=$('loginKey').value.trim();localStorage.setItem('kuaiying_key',KEY);$('loginError').textContent='';try{await loadState()}catch(err){$('loginError').textContent=err.message}};
 
 let searchPhaseText='',searchStartedAt=0,searchTicker=null;
@@ -148,14 +163,20 @@ function loadingLine(){
   const seconds=searchStartedAt?Math.max(1,Math.round((Date.now()-searchStartedAt)/1000)):0;
   return `${searchPhaseText}（已用 ${seconds} 秒）`;
 }
-function setLoading(text){searchPhaseText=text;$('loadingText').textContent=loadingLine()}
+function setLoading(text){
+  searchPhaseText=text;
+  const line=loadingLine();
+  // 豆瓣回来前显示整屏加载；回来后豆瓣列表直接可用，进度显示在右侧资源栏。
+  $('loadingText').textContent=line;
+  if(!$('resultArea').classList.contains('hidden'))$('resultCount').textContent=line;
+}
 async function pollVerifyProgress(){
-  if(!searchTitle||$('searchLoading').classList.contains('hidden'))return;
+  if(!searchTitle||!searchTicker)return;
   try{
     const data=await api('/api/search/progress?title='+encodeURIComponent(searchTitle));
-    const p=data.progress;
-    if(p&&p.total>0&&!p.done)$('loadingText').textContent=`${searchPhaseText}（已校验 ${p.checked} / ${p.total} 条）`;
-    else $('loadingText').textContent=loadingLine();
+    const p=data.progress,line=(p&&p.total>0&&!p.done)?`${searchPhaseText}（已校验 ${p.checked} / ${p.total} 条）`:loadingLine();
+    $('loadingText').textContent=line;
+    if(!$('resultArea').classList.contains('hidden'))$('resultCount').textContent=line;
   }catch(e){}
 }
 $('searchForm').onsubmit=async e=>{
@@ -170,7 +191,11 @@ $('searchForm').onsubmit=async e=>{
     const data=await api('/api/search',{method:'POST',body:{title}});
     if(seq!==searchSeq)return;
     doubanResults=data.douban||[];searchDrives=data.drives||[];
+    // 豆瓣已出：立刻显示左右两栏，左侧可以直接追剧，右侧原位显示校验进度。
+    $('searchLoading').classList.add('hidden');$('resultArea').classList.remove('hidden');
+    renderDouban(data.douban_error||'');
     setLoading('豆瓣已返回，正在查找并校验片源…');
+    renderResourceLoading(loadingLine());
     let fastDone=false,fullDone=false,fullNote='';
     const fastReq=api('/api/search/resources/fast',{method:'POST',body:{title}}).then(quick=>{
       if(seq!==searchSeq)return;
@@ -219,7 +244,7 @@ $('searchForm').onsubmit=async e=>{
 };
 function renderResourceLoading(message='豆瓣结果已返回，正在查找网盘资源…'){
   $('resultCount').textContent=message;
-  $('results').innerHTML='<div class="empty resource-loading"><span class="spinner"></span><b>正在查找网盘资源</b><p>豆瓣影片已经可以看了，片源会随后显示。</p></div>';
+  $('results').innerHTML='<div class="empty resource-loading"><span class="spinner"></span><b>正在查找并校验片源</b><p>左边豆瓣影片的「追剧」现在就可以点，查找、转存或下载由后台完成。</p></div>';
   $('noFiltered').classList.add('hidden');$('resourceEmpty').classList.add('hidden');
 }
 function mergeResourceResults(){
@@ -278,6 +303,7 @@ function buildFilters(){
 }
 $('filterQuality').onchange=()=>renderResults();
 function renderResults(note=''){
+  if(searchTicker){renderResourceLoading(loadingLine());return}
   const quality=$('filterQuality')?.value||'all';
   const items=searchResults.filter(x=>(panFilter==='all'||x.pan===panFilter)&&(quality==='all'||x.quality===quality));
   const scope=searchDrives.length?`已搜 ${searchDrives.map(p=>PAN[p]?.name||p).join('、')} · `:'';
@@ -465,12 +491,12 @@ async function startQr(){
 }
 async function pollQr(sessionId){
   if(authMethod!=='qr'||!sessionId)return;
-  try{const data=await api('/api/auth/qr/check',{method:'POST',body:{session_id:sessionId}});if(data.qr)$('qrImage').src=data.qr;$('qrMessage').textContent=data.message||'等待扫码…';if(data.ok){$('authDialog').close();await loadState();toast(PAN[authPan].name+'网盘授权成功');return}if(data.state==='error')return}catch(e){$('qrMessage').textContent=e.message}
+  try{const data=await api('/api/auth/qr/check',{method:'POST',body:{session_id:sessionId}});if(data.qr)$('qrImage').src=data.qr;$('qrMessage').textContent=data.message||'等待扫码…';if(data.ok){$('authDialog').close();await loadState();afterAuthSuccess();toast(PAN[authPan].name+'网盘授权成功');return}if(data.state==='error')return}catch(e){$('qrMessage').textContent=e.message}
   if($('authDialog').open&&authMethod==='qr')qrTimer=setTimeout(()=>pollQr(sessionId),1500);
 }
 $('refreshQr').onclick=startQr;
-$('saveCookie').onclick=async()=>{try{await api('/api/auth/cookie',{method:'POST',body:{pan:authPan,cookie:$('cookieInput').value}});$('cookieInput').value='';$('authDialog').close();await loadState();toast('Cookie 已保存')}catch(e){toast(e.message,true)}};
-$('passwordLogin').onclick=async()=>{const b=$('passwordLogin');b.disabled=true;b.textContent='正在登录…';try{const data=await api('/api/auth/baidu/password',{method:'POST',body:{username:$('baiduUser').value,password:$('baiduPassword').value}});if(data.ok){$('baiduPassword').value='';$('authDialog').close();await loadState();toast('百度网盘授权成功')}}catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='登录百度网盘'}};
+$('saveCookie').onclick=async()=>{try{await api('/api/auth/cookie',{method:'POST',body:{pan:authPan,cookie:$('cookieInput').value}});$('cookieInput').value='';$('authDialog').close();await loadState();afterAuthSuccess();toast('Cookie 已保存')}catch(e){toast(e.message,true)}};
+$('passwordLogin').onclick=async()=>{const b=$('passwordLogin');b.disabled=true;b.textContent='正在登录…';try{const data=await api('/api/auth/baidu/password',{method:'POST',body:{username:$('baiduUser').value,password:$('baiduPassword').value}});if(data.ok){$('baiduPassword').value='';$('authDialog').close();await loadState();afterAuthSuccess();toast('百度网盘授权成功')}}catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='登录百度网盘'}};
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{const d=$(b.dataset.close);d.close();if(d.id==='authDialog')clearTimeout(qrTimer)});
 async function openFs(target){fsTarget=target;$('fsDialog').showModal();await loadFs(target.value||'')}
 async function loadFs(path){try{const data=await api('/api/fs'+(path?'?path='+encodeURIComponent(path):''));fsPath=data.path;$('fsCurrent').textContent=fsPath;$('fsUp').disabled=!data.parent;$('fsUp').dataset.parent=data.parent||'';$('fsDirs').innerHTML=data.directories.length?data.directories.map(d=>`<button type="button" class="fs-entry" data-path="${esc(d.path)}"><span>▰</span>${esc(d.name)}</button>`).join(''):'<div class="empty">当前目录没有子文件夹</div>';$('fsDirs').querySelectorAll('[data-path]').forEach(b=>b.onclick=()=>loadFs(b.dataset.path))}catch(e){toast(e.message,true);if(path)loadFs('')}}
