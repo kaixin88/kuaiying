@@ -444,6 +444,11 @@ class Handler(BaseHTTPRequestHandler):
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
                 job_id = int(route.split("/")[3])
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})
+            elif route.startswith("/api/jobs/") and route.endswith("/delete"):
+                job_id = int(route.split("/")[3])
+                if not data.get("confirm"):
+                    raise ValueError("请选择删除范围后再确认")
+                self.json({"ok": True, "result": library.delete_job_files(job_id, str(data.get("scope") or "all"))})
             elif route == "/api/cleanup/scan":
                 cfg = core.load_config()
                 root = core.download_root_path(cfg)

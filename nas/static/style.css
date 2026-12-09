@@ -266,3 +266,8 @@
 .follow-guide b{font-size:21px;line-height:1.4}
 .follow-guide p{margin:8px 0 0;color:#5b53d9;font-size:15px}
 .follow-guide .follow-guide-sub{font-size:13px;color:#7b84a3}
+
+/* ---- 2026-12-09 任务删除范围选择 ---- */
+.delete-job-note{color:#b54708;font-size:13px;margin:10px 0 0}
+.delete-job-options{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:22px}
+.delete-job-options button{width:100%;padding:14px 8px}

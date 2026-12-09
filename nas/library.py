@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 import core
@@ -153,6 +154,16 @@ def _baidu_delete(client, paths: list[str], root: str) -> int:
     """只允许删除快影自己保存目录下的文件；返回删除数量。"""
     prefix = root.rstrip("/") + "/"
     safe = [p for p in paths if str(p).startswith(prefix) and str(p) != prefix.rstrip("/")]
+    return _baidu_delete_paths(client, safe)
+
+
+def _baidu_delete_paths(client, paths: list[str]) -> int:
+    """删除指定目录/文件；根目录和一级目录一律不碰。"""
+    safe = []
+    for path in paths:
+        text = str(path or "").strip()
+        if text.startswith("/") and len([x for x in text.split("/") if x]) >= 2:
+            safe.append(text)
     removed = 0
     for start in range(0, len(safe), 100):
         batch = safe[start:start + 100]
@@ -399,4 +410,156 @@ def detail(sub_id: int, refresh: bool = True, prune: bool = False) -> dict:
 def clean(sub_id: int) -> dict:
     result = sync(sub_id, core.load_config(), prune=True)
     core.log_activity(f"清理 {sub_id} 的重复集：删除 {result['removed'].get('removed', 0)} 个文件")
+    return result
+
+
+# ---------- 任务删除：用户不必记得文件在云端还是本地，逐个尝试，找不到就跳过 ----------
+
+JOB_RUNNING = ("queued", "transferring", "downloading", "cleaning")
+
+
+def _sub_of_job(job: dict) -> dict | None:
+    if not job.get("subscription_id"):
+        return None
+    row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?",
+                                     (int(job["subscription_id"]),)).fetchone()
+    return dict(row) if row else None
+
+
+def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list[str]]:
+    drive = str(job.get("target_drive") or "")
+    folder = str(job.get("remote_folder") or "").strip()
+    name = core.DRIVE_NAMES.get(drive, drive) or "该"
+    if drive == "guangya":
+        return 0, [f"光鸭网盘的文件需要在光鸭客户端里删除"]
+    client = _baidu_client() if drive == "baidu" else (_client() if drive == "quark" else None)
+    if not client:
+        return 0, [f"没有{name}网盘的授权，云端文件没有删除"]
+    targets: dict[str, int] = {}
+
+    def add_folder(path: str) -> None:
+        """按目录路径定位；找不到（已被删）就跳过。"""
+        try:
+            if drive == "baidu":
+                targets.setdefault(path, 0)
+            else:
+                fid = _find_folder(client, path)
+                if fid:
+                    targets.setdefault(fid, 0)
+        except Exception:
+            pass
+
+    if sub:
+        # 追剧产生的文件按整部剧处理：各清晰度目录一起删（目录名和转存时保持一致）。
+        try:
+            qualities = json.loads(sub.get("qualities_json") or "[]")
+        except json.JSONDecodeError:
+            qualities = []
+        qualities = qualities or list(cfg.get("qualities") or [])
+        root = "/" + str(cfg.get("save_root") or "/快影自动追剧").strip("/")
+        for quality in qualities:
+            folder_name = f"{sub['title']} {quality}".strip()
+            if drive == "baidu":
+                folder_name = re.sub(r'[\\/:*?"<>|]+', " ", folder_name).strip()
+            if folder_name:
+                add_folder(f"{root}/{folder_name}")
+    if folder:
+        add_folder(folder)
+    removed = 0
+    for key in targets:
+        files, dirs = [], []
+        try:
+            if drive == "baidu":
+                _walk_baidu(client, key, "", 1, files, dirs)
+                if not files:
+                    continue  # 目录不存在或已经是空的
+                ok = _baidu_delete_paths(client, [key]) > 0
+            else:
+                _walk(client, key, "", 1, files, dirs)
+                ok = client.delete_files([key]).get("status") == 200
+            if ok:
+                removed += len(files)
+        except Exception:
+            continue
+    notes = [] if removed else [f"{name}网盘里没有找到这个任务的文件（可能已删除，或当时选的是下载到 NAS）"]
+    return removed, notes
+
+
+def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list[str]]:
+    paths: set[Path] = set()
+    allowed: set[Path] = {core.download_root_path(cfg)}
+    if str(job.get("download_root") or "").strip():
+        allowed.add(Path(job["download_root"]).expanduser().resolve())
+    if str(job.get("local_path") or "").strip():
+        paths.add(Path(job["local_path"]))
+    if sub:
+        for row in core.db_connect().execute("""SELECT local_path,download_root FROM transfer_jobs
+          WHERE subscription_id=? AND action='download'""", (int(sub["id"]),)).fetchall():
+            if str(row["local_path"] or "").strip():
+                paths.add(Path(row["local_path"]))
+            if str(row["download_root"] or "").strip():
+                allowed.add(Path(row["download_root"]).expanduser().resolve())
+        try:
+            for path in core.download_root_path(cfg).iterdir():
+                # 和入库扫描用同一规则：只认本剧自己的下载目录（“剧名 清晰度”）。
+                if path.is_dir() and (path.name == sub["title"] or path.name.startswith(sub["title"] + " ")):
+                    paths.add(path)
+        except OSError:
+            pass
+    removed, skipped, failed = 0, [], []
+    for path in sorted(paths):
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            continue
+        if not resolved.is_dir():
+            continue
+        if not any(resolved != root and resolved.is_relative_to(root) for root in allowed):
+            skipped.append(str(resolved))
+            continue
+        count = sum(len(names) for _, _, names in os.walk(resolved))
+        shutil.rmtree(resolved, ignore_errors=True)
+        if resolved.exists():
+            failed.append(str(resolved))
+            continue
+        removed += count
+    notes = [] if removed else ["NAS 上没有找到这个任务的文件（可能已删除，或当时选的是转存到网盘）"]
+    if skipped:
+        notes.append("为安全起见没有删除下载目录以外的文件夹：" + "、".join(skipped))
+    if failed:
+        notes.append("有文件没能删除（可能正在被播放或占用）：" + "、".join(failed))
+    return removed, notes
+
+
+def delete_job_files(job_id: int, scope: str = "all") -> dict:
+    """删除一个任务（追剧任务则按整部剧）的云端和/或本地文件，并移除这条任务记录。"""
+    if scope not in ("cloud", "local", "all"):
+        raise ValueError("未知的删除范围")
+    job = core.get_transfer_job(int(job_id))
+    if not job:
+        raise ValueError("任务不存在")
+    if job.get("status") in JOB_RUNNING:
+        raise ValueError("任务还在进行中，结束后才能删除")
+    cfg = core.load_config()
+    sub = _sub_of_job(job)
+    result = {"cloud": 0, "local": 0, "notes": []}
+    if scope in ("cloud", "all"):
+        result["cloud"], notes = _delete_job_cloud(job, sub, cfg)
+        result["notes"] += notes
+    if scope in ("local", "all"):
+        result["local"], notes = _delete_job_local(job, sub, cfg)
+        result["notes"] += notes
+    db = core.db_connect()
+    if sub and (result["cloud"] or result["local"]):
+        locations = [loc for loc, key in (("cloud", "cloud"), ("local", "local")) if result[key]]
+        db.execute(f"""DELETE FROM subscription_files WHERE subscription_id=? AND location IN
+          ({','.join('?' * len(locations))})""", (int(sub["id"]), *locations))
+        # 撤销「已处理」标记：还在追剧的剧，下次巡检发现缺集会重新转存或下载。
+        db.execute("UPDATE resources SET transferred_at=NULL WHERE subscription_id=?", (int(sub["id"]),))
+    db.execute("DELETE FROM transfer_jobs WHERE id=?", (int(job_id),))
+    db.commit()
+    if result["cloud"] or result["local"]:
+        core.log_activity(f"删除「{job['title']}」的文件：云端 {result['cloud']} 个，本地 {result['local']} 个")
+    else:
+        core.log_activity(f"移除任务记录「{job['title']}」：没有找到可删除的文件")
     return result

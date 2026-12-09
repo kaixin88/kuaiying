@@ -355,9 +355,33 @@ function renderJobs(){
     const running=['queued','transferring','downloading','cleaning'].includes(j.status),progress=j.status==='completed'?100:Math.max(0,Math.min(100,j.progress||0));
     const flow=j.action==='download'?`${PAN[j.source_pan]?.name||esc(j.source_pan)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
     const meta=[j.quality,j.status==='completed'?null:j.episode_label,j.source_label,flow,j.action==='download'?'下载到 NAS':'转存',timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
-    return `<article class="job-card"><div class="job-top"><div><div class="job-headline"><h3>${esc(j.title)}</h3><span class="place-badge ${j.action==='download'?'local':'cloud'}">${j.action==='download'?'⬇ 本地':'☁ 云端'}</span></div><div class="job-meta">${esc(meta)}</div></div><div class="job-badges"><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
+    return `<article class="job-card"><div class="job-top"><div><div class="job-headline"><h3>${esc(j.title)}</h3><span class="place-badge ${j.action==='download'?'local':'cloud'}">${j.action==='download'?'⬇ 本地':'☁ 云端'}</span></div><div class="job-meta">${esc(meta)}</div></div><div class="job-badges"><span class="status ${running?'active':j.status}">${STATUS[j.status]||esc(j.status)}</span></div></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-path">${j.local_path?'本地位置：'+esc(j.local_path):j.remote_folder?'网盘目录：'+esc(j.remote_folder):''}</div><div class="job-actions">${j.cleanup_status==='failed'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}${running?'':'<button class="text-btn danger" data-delete-job="'+j.id+'">删除</button>'}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>自动追剧成功转存后，会在这里留下记录；手动下载也会显示进度。</p></div>';
   $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async()=>{try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(e){toast(e.message,true)}});
+  $('jobs').querySelectorAll('[data-delete-job]').forEach(b=>b.onclick=()=>{
+    const j=(appState.jobs||[]).find(x=>String(x.id)===b.dataset.deleteJob);if(!j)return;
+    deleteJobId=j.id;
+    $('deleteJobMeta').textContent=`${j.title} · ${j.action==='download'?'下载到 NAS':'转存到网盘'}`;
+    $('deleteJobNote').textContent=j.subscription_id?'这部剧还在追剧：删除后，下次巡检发现缺集会重新下载。不想自动补回，请先在「我的追剧」里移除。':'';
+    $('deleteJobDialog').showModal();
+  });
 }
+// 删除范围由用户选；云端和本地都只是「尝试删除」，没有的就跳过。
+let deleteJobId=null;
+document.querySelectorAll('[data-delete-scope]').forEach(b=>b.onclick=async()=>{
+  const scope=b.dataset.deleteScope,buttons=[...document.querySelectorAll('[data-delete-scope]')];
+  buttons.forEach(x=>x.disabled=true);
+  try{
+    const data=await api(`/api/jobs/${deleteJobId}/delete`,{method:'POST',body:{scope,confirm:true}});
+    const r=data.result||{},parts=[];
+    if(scope!=='local')parts.push(r.cloud?`云端 ${r.cloud} 个文件`:'云端没有找到文件');
+    if(scope!=='cloud')parts.push(r.local?`本地 ${r.local} 个文件`:'本地没有找到文件');
+    const failed=(r.notes||[]).filter(x=>!x.includes('没有找到'));
+    $('deleteJobDialog').close();
+    toast(((r.cloud||r.local)?'已删除：':'')+parts.join('，')+(failed.length?'；'+failed.join('；'):''),!r.cloud&&!r.local);
+    await refreshJobs();await loadState();
+  }catch(e){toast(e.message,true)}
+  finally{buttons.forEach(x=>x.disabled=false)}
+});
 async function refreshJobs(){try{const d=await api('/api/jobs');appState.jobs=d.jobs||[];renderJobs()}catch(e){}}
 $('refreshJobs').onclick=refreshJobs;
 $('taskFilters').querySelectorAll('button').forEach(b=>b.onclick=()=>{taskFilter=b.dataset.status;$('taskFilters').querySelectorAll('button').forEach(x=>x.classList.toggle('active',x===b));renderJobs()});

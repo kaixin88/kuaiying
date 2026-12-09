@@ -508,7 +508,8 @@ def update_transfer_job(job_id: int, **fields) -> None:
     values = {k: v for k, v in fields.items() if k in allowed}
     if not values:
         return
-    values["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    # 库里的时间统一按 UTC 存，网页再换算成本地时间。
+    values["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
     columns = ",".join(f"{k}=?" for k in values)
     db = db_connect()
     db.execute(f"UPDATE transfer_jobs SET {columns} WHERE id=?", (*values.values(), job_id))

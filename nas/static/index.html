@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261209d">
+<link rel="stylesheet" href="static/style.css?v=20261209e">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -202,6 +202,14 @@
  <p class="muted">只有想自己挑片源时，才看右侧的资源列表，点「转存」或「下载到 NAS」。</p>
  <div class="modal-actions"><button id="guideAuth" class="soft hidden" type="button">去授权</button><button id="guideDone" class="primary" type="button">知道了</button></div>
 </dialog>
+<dialog id="deleteJobDialog" class="modal">
+ <button type="button" class="modal-close" data-close="deleteJobDialog">×</button>
+ <h2>删除这个任务的文件</h2>
+ <p id="deleteJobMeta" class="muted"></p>
+ <p>不确定文件在哪，就直接点「全部删除」。找不到的会自动跳过，不会动其它文件。</p>
+ <p id="deleteJobNote" class="delete-job-note"></p>
+ <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
+</dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261209d"></script>
+<script src="static/app.js?v=20261209e"></script>
 </body></html>
