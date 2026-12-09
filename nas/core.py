@@ -1184,6 +1184,8 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     skipped = last_uncovered = 0
     owned_count, total_count, summary = 0, 0, ""
     for attempt in range(max_rounds):
+        if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+            break  # 用户中途删了这部剧，不再继续复检
         candidates = aggregate_search(title, sub_cfg,
             douban_id=str((row["douban_id"] if isinstance(row, sqlite3.Row) else row.get("douban_id")) or ""))
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
