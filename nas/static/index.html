@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261209b">
+<link rel="stylesheet" href="static/style.css?v=20261209d">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -194,6 +194,14 @@
   <div id="subFiles" class="sub-files"></div>
   <div class="modal-actions"><button id="cleanSubBtn" class="soft" type="button">清洗重复集</button><button class="primary" type="button" data-close="subDialog">关闭</button></div>
 </dialog>
+<dialog id="guideDialog" class="modal">
+ <button type="button" class="modal-close" data-close="guideDialog">×</button>
+ <h2>第一次用？两步就够了</h2>
+ <div class="guide-step"><i>1</i><div><b>先授权网盘</b><p>到「设置 → 网盘授权」，授权一个你有的网盘。</p></div></div>
+ <div class="guide-step"><i>2</i><div><b>搜剧名，点「追剧」</b><p>后台会自动找片源、转存或下载，有新集自动更新，不用你盯着。</p></div></div>
+ <p class="muted">只有想自己挑片源时，才看右侧的资源列表，点「转存」或「下载到 NAS」。</p>
+ <div class="modal-actions"><button id="guideAuth" class="soft hidden" type="button">去授权</button><button id="guideDone" class="primary" type="button">知道了</button></div>
+</dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261209b"></script>
+<script src="static/app.js?v=20261209d"></script>
 </body></html>

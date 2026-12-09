@@ -155,7 +155,17 @@ async function unlinkAccount(pan){
 }
 function renderActivity(){$('activity').innerHTML=appState.activity?.length?appState.activity.map(x=>`<div class="activity-row"><time>${esc(timeText(x.created_at))}</time>${esc(x.message)}</div>`).join(''):'<div class="empty">还没有运行记录</div>'}
 function renderAll(){renderSetup();if(!settingsDirty)renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults()}
-async function loadState(){const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll();promptAuthorizeIfNeeded()}
+// 首次使用引导弹窗：只弹一次。未授权时页面本身已带到授权页，不再叠加弹窗。
+function showGuideOnce(){
+  const dialog=$('guideDialog');
+  if(localStorage.getItem('kuaiying_guide_done')||dialog.open)return;
+  if(!Object.keys(PAN).some(authorized))return;
+  $('guideAuth').classList.add('hidden');
+  dialog.showModal();
+}
+$('guideDialog').addEventListener('close',()=>localStorage.setItem('kuaiying_guide_done','1'));
+$('guideDone').onclick=()=>$('guideDialog').close();
+async function loadState(){const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll();promptAuthorizeIfNeeded();showGuideOnce()}
 $('loginForm').onsubmit=async e=>{e.preventDefault();KEY=$('loginKey').value.trim();localStorage.setItem('kuaiying_key',KEY);$('loginError').textContent='';try{await loadState()}catch(err){$('loginError').textContent=err.message}};
 
 let searchPhaseText='',searchStartedAt=0,searchTicker=null;
@@ -244,7 +254,7 @@ $('searchForm').onsubmit=async e=>{
 };
 function renderResourceLoading(message='豆瓣结果已返回，正在查找网盘资源…'){
   $('resultCount').textContent=message;
-  $('results').innerHTML='<div class="empty resource-loading"><span class="spinner"></span><b>正在查找并校验片源</b><p>左边豆瓣影片的「追剧」现在就可以点，查找、转存或下载由后台完成。</p></div>';
+  $('results').innerHTML='<div class="follow-guide"><b>想省事：直接点左边影片的「＋ 追剧」</b><p>后台会自动找片源、转存或下载，有新集自动更新，不用在这里等。</p><p class="follow-guide-sub">只有想自己挑片源，才等校验完成后点「转存」或「下载到 NAS」。</p></div><div class="empty resource-loading"><span class="spinner"></span><b>正在查找并校验片源</b></div>';
   $('noFiltered').classList.add('hidden');$('resourceEmpty').classList.add('hidden');
 }
 function mergeResourceResults(){
