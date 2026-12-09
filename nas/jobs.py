@@ -21,6 +21,8 @@ def _candidate(job: dict) -> dict:
 
 
 def _progress(job_id: int, done: int, total: int, current: str) -> None:
+    if core.job_canceled(job_id):
+        raise RuntimeError("任务已取消")
     now = time.monotonic()
     if now - _last_progress.get(job_id, 0) < 0.7 and (not total or done < total):
         return
@@ -46,6 +48,8 @@ def run_job(job_id: int) -> None:
     job = core.get_transfer_job(job_id)
     if not job:
         return
+    if core.job_canceled(job_id):
+        return
     cfg = core.load_config()
     os.environ.update(core.auth_env())
     core.update_transfer_job(job_id, status="transferring", progress=2, message="正在转存到 " + job["target_drive"])
@@ -64,6 +68,8 @@ def run_job(job_id: int) -> None:
         if job["action"] == "transfer":
             core.update_transfer_job(job_id, status="completed", progress=100, message="已转存到网盘")
             core.log_activity(f"网页转存成功：{job['title']}")
+            return
+        if core.job_canceled(job_id):
             return
         root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
@@ -91,7 +97,7 @@ def run_job(job_id: int) -> None:
 
 
 def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: bool,
-              download_root: str = "") -> dict:
+              download_root: str = "", subscription_id: int | None = None) -> dict:
     if action not in ("transfer", "download"):
         raise ValueError("未知任务类型")
     if drive not in core.DRIVES:
@@ -107,7 +113,11 @@ def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: boo
     else:
         cleanup = False
         download_root = ""
-    job_id = core.create_transfer_job(candidate, title, action, drive, cleanup, download_root)
+    duplicate = core.find_duplicate_job(title, candidate.get("share_url") or "", action)
+    if duplicate:
+        return duplicate
+    job_id = core.create_transfer_job(candidate, title, action, drive, cleanup, download_root,
+                                      subscription_id=subscription_id)
     threading.Thread(target=run_job, args=(job_id,), daemon=True).start()
     return core.get_transfer_job(job_id)
 

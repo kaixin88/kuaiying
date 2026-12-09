@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import gc
+import os
 import tempfile
 import threading
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import jobs
 
 
 class SearchHandler(BaseHTTPRequestHandler):
@@ -53,32 +55,68 @@ class CoreTests(unittest.TestCase):
         cfg = core.load_config()
         self.assertEqual(cfg["search_services"], [])
 
-    def test_init_config_discovers_local_pansou(self):
-        with mock.patch.object(core, "discover_local_pansou",
-                               return_value="http://127.0.0.1:8898"):
-            core.init_config()
-        cfg = core.load_config()
-        self.assertEqual(cfg["search_services"], ["http://127.0.0.1:8898"])
-        self.assertTrue(cfg["search_services_configured"])
-
-    def test_init_config_migrates_unconfigured_empty_services(self):
-        core.CONFIG_FILE.write_text(json.dumps({"search_services": []}), encoding="utf-8")
-        with mock.patch.object(core, "discover_local_pansou",
-                               return_value="http://127.0.0.1:8898"):
-            core.init_config()
-        cfg = core.load_config()
-        self.assertEqual(cfg["search_services"], ["http://127.0.0.1:8898"])
-        self.assertTrue(cfg["search_services_configured"])
-
-    def test_init_config_respects_explicit_empty_services(self):
+    def test_init_config_removes_local_search_services(self):
         core.CONFIG_FILE.write_text(json.dumps({
-            "search_services": [], "search_services_configured": True}), encoding="utf-8")
-        with mock.patch.object(core, "discover_local_pansou",
-                               return_value="http://127.0.0.1:8898"):
-            core.init_config()
+            "search_services": ["http://127.0.0.1:8898", "https://remote.example"],
+            "search_services_configured": True}), encoding="utf-8")
+        core.init_config()
         cfg = core.load_config()
-        self.assertEqual(cfg["search_services"], [])
-        self.assertTrue(cfg["search_services_configured"])
+        self.assertEqual(cfg["search_services"], ["https://remote.example"])
+        self.assertFalse(cfg["internal_search_services"])
+
+    def test_internal_search_services_env_not_persisted(self):
+        core.CONFIG_FILE.write_text(json.dumps({"search_services": []}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {
+                "KUAIYING_INTERNAL_SEARCH_SERVICES": "http://127.0.0.1:18899"}, clear=False):
+            cfg = core.load_config()
+            self.assertEqual(cfg["internal_search_services"], ["http://127.0.0.1:18899"])
+            core.save_config(cfg)
+        saved = json.loads(core.CONFIG_FILE.read_text(encoding="utf-8"))
+        self.assertNotIn("internal_search_services", saved)
+
+    def test_aggregate_search_uses_internal_search_services(self):
+        core.CONFIG_FILE.write_text(json.dumps({
+            "search_services": [], "kuaisou_enabled": False,
+            "source_drives": ["quark"], "qualities": ["1080p"]}), encoding="utf-8")
+        row = {"signature": "quark:abc", "pan_type": "quark",
+               "share_url": "https://pan.quark.cn/s/abc", "passcode": "",
+               "raw_title": "测试剧 1080p 全10集", "quality": "1080p",
+               "coverage": [{"end": 10}]}
+        with mock.patch.dict(os.environ, {
+                "KUAIYING_INTERNAL_SEARCH_SERVICES": "http://127.0.0.1:18899"}, clear=False), \
+                mock.patch.object(core, "search_one", return_value=[row]) as search_one:
+            rows = core.aggregate_search("测试剧", core.load_config())
+        self.assertEqual(len(rows), 1)
+        search_one.assert_called_once()
+        self.assertEqual(search_one.call_args.args[0], "http://127.0.0.1:18899")
+
+    def test_load_config_dedupes_search_services(self):
+        core.CONFIG_FILE.write_text(json.dumps({
+            "search_services": ["https://pansou.example", "https://pansou.example/",
+                                "https://other.example"]}), encoding="utf-8")
+        cfg = core.load_config()
+        self.assertEqual(cfg["search_services"], ["https://pansou.example", "https://other.example"])
+
+    def test_remove_subscription_cancels_its_jobs(self):
+        sub_id = core.add_subscription("测试剧", ["1080p"], "quark")
+        candidate = {"pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc",
+                     "passcode": "", "raw_title": "测试剧 1080p", "quality": "1080p"}
+        job_id = core.create_transfer_job(candidate, "测试剧", "download", "quark", False,
+                                          subscription_id=sub_id)
+        self.assertIsNotNone(core.find_duplicate_job("测试剧", candidate["share_url"], "download"))
+        core.remove_subscription(sub_id)
+        db = core.db_connect()
+        self.assertIsNone(db.execute("SELECT * FROM transfer_jobs WHERE id=?", (job_id,)).fetchone())
+        self.assertTrue(core.job_canceled(job_id))
+
+    def test_start_job_dedupes_same_title_and_link(self):
+        candidate = {"pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc?pwd=1234",
+                     "passcode": "1234", "raw_title": "测试剧 1080p", "quality": "1080p"}
+        with mock.patch.object(jobs.threading, "Thread") as thread:
+            first = jobs.start_job(candidate, "测试剧", "transfer", "quark", False)
+            second = jobs.start_job(candidate, "测试剧", "transfer", "quark", False)
+        self.assertEqual(second["id"], first["id"])
+        thread.assert_called_once()
 
     def test_empty_search_services_still_uses_kuaisou(self):
         core.CONFIG_FILE.write_text(
@@ -246,3 +284,4 @@ class CoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

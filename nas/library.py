@@ -222,7 +222,8 @@ def _ensure_auto_job(sub: dict, cfg: dict, episodes: int) -> None:
     candidate = {"pan_type": sub.get("target_drive") or "quark", "share_url": "",
                  "passcode": "", "quality": quality, "raw_title": sub["title"]}
     job_id = core.create_transfer_job(candidate, sub["title"], "transfer",
-                                      sub.get("target_drive") or "quark", False)
+                                      sub.get("target_drive") or "quark", False,
+                                      subscription_id=int(sub["id"]))
     core.update_transfer_job(job_id, status="completed", remote_folder=folder, message=marker)
 
 

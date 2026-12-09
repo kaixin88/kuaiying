@@ -1,5 +1,5 @@
 appname = KuaiyingAuto
-version = 1.0.3
+version = 1.0.4
 display_name = 快影自动追剧-影视助手
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：搜豆瓣和多网盘资源，校验后转存或下载；点「追剧」后定时巡检，有新集自动更新。
 source = thirdparty
@@ -14,5 +14,5 @@ desktop_applaunchname = KuaiyingAuto.Application
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
-changelog = 光鸭 Node 运行时改为按需：未使用光鸭不检测、不启动 Node；点光鸭授权时才检查 Node 20+，缺失时提示到应用中心安装。修复 Python 版本提示为 3.10+；未使用光鸭的用户不再产生 Node 进程。修复应用商店全新安装后搜索无结果：完整搜索同时聚合内置快搜；启动时探测 NAS 本机 Pansou 并写入配置，未装 Pansou 仍可用快搜，设置页可配远程地址；不再默认填公网地址。
+changelog = 光鸭 Node 运行时改为按需：未使用光鸭不检测、不启动 Node；点光鸭授权时才检查 Node 20+，缺失时提示到应用中心安装。修复 Python 版本提示为 3.10+；未使用光鸭的用户不再产生 Node 进程。修复应用商店全新安装后搜索无结果：应用自带搜片服务（Pansou），随应用启动，不依赖 NAS 上是否已有同类服务；完整搜索同时聚合自带搜片与内置快搜。搜索过程保持加载提示直到校验完成，不再中途显示空结果。同一部剧、同一条分享链接不会重复建任务；删除追剧时同步停止并移除该追剧的任务。
 

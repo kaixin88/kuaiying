@@ -52,7 +52,7 @@ DEFAULT_CONFIG = {
     "target_drive": "quark",
     "qualities": ["2160p", "1080p"],
     "search_services": [],
-    "search_services_configured": False,
+    "internal_search_services": [],
     "kuaisou_enabled": True,
     "kuaisou_base_url": "https://kuaisou.us.ci",
     "kuaisou_timeout": 20,
@@ -75,7 +75,6 @@ DEFAULT_CONFIG = {
     "ai_min_candidates": 3,
     "ai_timeout": 30,
 }
-LOCAL_PANSO_URLS = ("http://127.0.0.1:8898", "http://127.0.0.1:8888")
 PAN_HOSTS = {
     "pan.quark.cn": "quark", "drive.quark.cn": "quark",
     "pan.baidu.com": "baidu", "yun.baidu.com": "baidu",
@@ -106,6 +105,37 @@ def atomic_json(path: Path, value: dict, private: bool = False) -> None:
             pass
 
 
+def _dedupe_services(items) -> list:
+    out = []
+    seen = set()
+    for item in items if isinstance(items, list) else [items]:
+        key = json.dumps(item, sort_keys=True, ensure_ascii=False) if isinstance(item, dict) else str(item).strip().rstrip("/")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def dedupe_search_services(items) -> list:
+    return _dedupe_services(items)
+
+
+def _parse_search_services(raw: str) -> list:
+    value = str(raw or "").strip()
+    if not value:
+        return []
+    if value.startswith("["):
+        try:
+            parsed = json.loads(value)
+            items = parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            items = [item.strip() for item in value.split(",") if item.strip()]
+    else:
+        items = [item.strip() for item in value.split(",") if item.strip()]
+    return _dedupe_services(items)
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_FILE.exists():
@@ -115,17 +145,13 @@ def load_config() -> dict:
                 cfg.update(user)
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"config.json 无法读取：{exc}") from exc
+    cfg["search_services"] = _dedupe_services(cfg.get("search_services") or [])
     services_env = os.environ.get("KUAIYING_SEARCH_SERVICES")
     if services_env is not None:
-        raw = services_env.strip()
-        if raw.startswith("["):
-            try:
-                parsed = json.loads(raw)
-                cfg["search_services"] = parsed if isinstance(parsed, list) else []
-            except json.JSONDecodeError:
-                cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
-        else:
-            cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
+        cfg["search_services"] = _parse_search_services(services_env)
+    internal_env = os.environ.get("KUAIYING_INTERNAL_SEARCH_SERVICES")
+    if internal_env is not None:
+        cfg["internal_search_services"] = _parse_search_services(internal_env)
     # 搜索服务允许为空：完整搜索仍会聚合内置快搜。只有快搜关闭且没有 Pansou 时才报错。
     if os.environ.get("KUAIYING_DOWNLOAD_ROOT"):
         cfg["download_root"] = os.environ["KUAIYING_DOWNLOAD_ROOT"].strip()
@@ -154,7 +180,8 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    clean = {k: cfg[k] for k in DEFAULT_CONFIG if k in cfg}
+    # 内置搜索服务由应用生命周期注入，不写进用户配置。
+    clean = {k: cfg[k] for k in DEFAULT_CONFIG if k in cfg and k != "internal_search_services"}
     atomic_json(CONFIG_FILE, clean, private=True)
 
 
@@ -173,17 +200,18 @@ def safe_filename(value: str, fallback: str = "未命名") -> str:
     return (value or fallback)[:120]
 
 
-def discover_local_pansou() -> str:
-    """探测 NAS 本机已经运行的 Pansou，返回可用的 base URL。"""
-    for base in LOCAL_PANSO_URLS:
-        try:
-            data = http_json(base + "/api/health", timeout=2)
-        except Exception:
-            continue
-        if isinstance(data, dict) and (data.get("status") == "ok"
-                                       or data.get("channels") or data.get("plugins")):
-            return base
-    return ""
+def _service_url(service) -> str:
+    if isinstance(service, dict):
+        return str(service.get("url") or "").strip()
+    return str(service or "").strip()
+
+
+def is_local_search_service(service) -> bool:
+    """本机回环地址属于应用自己的 Pansou，不再作为用户配置保存或展示。"""
+    url = _service_url(service).lower()
+    return url.startswith(("http://127.0.0.1", "https://127.0.0.1",
+                           "http://localhost", "https://localhost",
+                           "http://[::1]", "https://[::1]"))
 
 
 def init_config(force: bool = False) -> None:
@@ -194,20 +222,15 @@ def init_config(force: bool = False) -> None:
             cfg = {}
         if not isinstance(cfg, dict):
             cfg = {}
-        # 只在用户从未配置过搜索服务时探测本机 Pansou；空配置不再静默填公网地址。
-        if not cfg.get("search_services") and not cfg.get("search_services_configured"):
-            url = discover_local_pansou()
-            if url:
-                cfg["search_services"] = [url]
-                cfg["search_services_configured"] = True
-                save_config(cfg)
+        services = list(cfg.get("search_services") or [])
+        cleaned = _dedupe_services([item for item in services if not is_local_search_service(item)])
+        changed = cleaned != services or "search_services_configured" in cfg
+        cfg["search_services"] = cleaned
+        cfg.pop("search_services_configured", None)
+        if changed:
+            save_config(cfg)
         return
-    cfg = dict(DEFAULT_CONFIG)
-    url = discover_local_pansou()
-    if url:
-        cfg["search_services"] = [url]
-        cfg["search_services_configured"] = True
-    save_config(cfg)
+    save_config(dict(DEFAULT_CONFIG))
 
 
 def load_auth() -> dict:
@@ -311,6 +334,7 @@ def db_connect() -> sqlite3.Connection:
       own_url TEXT NOT NULL DEFAULT '', own_passcode TEXT NOT NULL DEFAULT '', remote_folder TEXT NOT NULL DEFAULT '',
       download_root TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '',
       cleanup_requested INTEGER NOT NULL DEFAULT 0, cleanup_status TEXT NOT NULL DEFAULT 'not_requested',
+      cancel_requested INTEGER NOT NULL DEFAULT 0, subscription_id INTEGER,
       progress INTEGER NOT NULL DEFAULT 0, downloaded_bytes INTEGER NOT NULL DEFAULT 0,
       total_bytes INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -333,8 +357,13 @@ def db_connect() -> sqlite3.Connection:
         if name not in resource_columns:
             db.execute(f"ALTER TABLE resources ADD COLUMN {name} {ddl}")
     job_columns = {r["name"] for r in db.execute("PRAGMA table_info(transfer_jobs)")}
-    if "source_label" not in job_columns:
-        db.execute("ALTER TABLE transfer_jobs ADD COLUMN source_label TEXT NOT NULL DEFAULT ''")
+    for name, ddl in (
+        ("source_label", "TEXT NOT NULL DEFAULT ''"),
+        ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+        ("subscription_id", "INTEGER"),
+    ):
+        if name not in job_columns:
+            db.execute(f"ALTER TABLE transfer_jobs ADD COLUMN {name} {ddl}")
     db.execute("""UPDATE resources SET transferred_at=(SELECT o.created_at FROM own_shares o
       WHERE o.resource_id=resources.id) WHERE transferred_at IS NULL
       AND EXISTS (SELECT 1 FROM own_shares o WHERE o.resource_id=resources.id)""")
@@ -459,14 +488,15 @@ def list_subscriptions() -> list[dict]:
 
 
 def create_transfer_job(candidate: dict, title: str, action: str, target_drive: str,
-                        cleanup: bool, download_root: str = "") -> int:
+                        cleanup: bool, download_root: str = "", subscription_id: int | None = None) -> int:
     db = db_connect()
     cur = db.execute("""INSERT INTO transfer_jobs(title,raw_title,quality,source_pan,source_url,source_passcode,
-      source_label,target_drive,action,cleanup_requested,cleanup_status,download_root,message)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+      source_label,target_drive,action,cleanup_requested,cleanup_status,download_root,message,subscription_id)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
       (title, candidate.get("raw_title") or "", candidate.get("quality") or "", candidate["pan_type"],
        candidate["share_url"], candidate.get("passcode") or "", candidate.get("source_label") or "",
-       target_drive, action, int(cleanup), "pending" if cleanup else "not_requested", download_root, "等待开始"))
+       target_drive, action, int(cleanup), "pending" if cleanup else "not_requested", download_root, "等待开始",
+       int(subscription_id) if subscription_id else None))
     db.commit()
     return int(cur.lastrowid)
 
@@ -503,10 +533,12 @@ def list_transfer_jobs(limit: int = 60) -> list[dict]:
 def remove_subscription(sub_id: int) -> None:
     db = db_connect()
     row = db.execute("SELECT title FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+    cancelled = cancel_subscription_jobs(int(sub_id))
     db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
     db.commit()
     if row:
-        record_activity(db, f"已移除追剧：{row['title']}（不删除网盘文件）")
+        suffix = f"，已停止 {cancelled} 个任务" if cancelled else ""
+        record_activity(db, f"已移除追剧：{row['title']}（不删除网盘文件{suffix}）")
 
 
 def detect_pan(url: str, fallback: str | None = None) -> str | None:
@@ -522,6 +554,48 @@ def signature(pan: str, url: str) -> str:
     clean = url.split("?")[0].rstrip("/")
     key = [p for p in clean.split("/") if p][-1] if clean else clean
     return f"{pan}:{key}"
+
+
+def normalize_share_url(url: str) -> str:
+    """同一分享链接不同参数/末尾斜杠归一化，用于任务幂等判断。"""
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+    return text.split("?")[0].rstrip("/")
+
+
+def find_duplicate_job(title: str, share_url: str, action: str | None = None) -> dict | None:
+    """同一部剧、同一条分享链接已有排队/运行/完成任务时返回它。"""
+    key = normalize_share_url(share_url)
+    if not key:
+        return None
+    db = db_connect()
+    sql = """SELECT * FROM transfer_jobs WHERE title=? AND status IN
+      ('queued','transferring','downloading','cleaning','completed')"""
+    args = [title]
+    if action:
+        sql += " AND action=?"
+        args.append(action)
+    sql += " ORDER BY id DESC LIMIT 100"
+    for row in db.execute(sql, args).fetchall():
+        if normalize_share_url(row["source_url"]) == key:
+            return dict(row)
+    return None
+
+
+def job_canceled(job_id: int) -> bool:
+    db = db_connect()
+    row = db.execute("SELECT cancel_requested FROM transfer_jobs WHERE id=?", (job_id,)).fetchone()
+    return row is None or bool(row["cancel_requested"])
+
+
+def cancel_subscription_jobs(sub_id: int) -> int:
+    db = db_connect()
+    rows = db.execute("SELECT id FROM transfer_jobs WHERE subscription_id=?", (int(sub_id),)).fetchall()
+    db.execute("DELETE FROM transfer_jobs WHERE subscription_id=?", (int(sub_id),))
+    db.commit()
+    return len(rows)
 
 
 def quality_of(text: str) -> str | None:
@@ -858,7 +932,14 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             kuaisou_error = str(exc)
             errors.append(f"快搜源: {exc}")
             log(f"快搜源不可用，回退 Pansou：{exc}")
-    services = cfg.get("search_services") or []
+    services = []
+    seen_services = set()
+    for service in list(cfg.get("internal_search_services") or []) + list(cfg.get("search_services") or []):
+        service_key = json.dumps(service, sort_keys=True, ensure_ascii=False) if isinstance(service, dict) else str(service)
+        if service_key in seen_services:
+            continue
+        seen_services.add(service_key)
+        services.append(service)
     for service in services:
         try:
             rows = search_one(service, title, cfg["source_drives"], int(cfg.get("request_timeout", 25)))
@@ -873,7 +954,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
             continue
     if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
-        raise RuntimeError("还没有可用的搜索源：内置快搜未启用，且未配置 Pansou 地址")
+        raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪，且内置快搜未启用")
     if not found and errors:
         log("部分聚合服务不可用：" + "；".join(errors))
     merged = list(found.values())
@@ -1000,12 +1081,21 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                               (int(row["id"]), item["signature"])).fetchone()
         if not resource or resource["transferred_at"]:
             continue
+        if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (int(row["id"]),)).fetchone():
+            break
+        action = "download" if sub_cfg.get("subscription_save_mode") == "local" else "transfer"
+        duplicate = find_duplicate_job(title, item.get("share_url") or "", action)
+        if duplicate:
+            db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
+            db.commit()
+            record_activity(db, f"{title} {quality}：已有相同任务 #{duplicate['id']}，跳过重复提交")
+            continue
         if sub_cfg.get("subscription_save_mode") == "local":
             try:
                 import jobs
                 cleanup = bool(cfg.get("cleanup_after_download")) and sub_cfg["target_drive"] != "guangya"
                 job = jobs.start_job(item, title, "download", sub_cfg["target_drive"], cleanup,
-                                     str(cfg.get("download_root") or ""))
+                                     str(cfg.get("download_root") or ""), int(row["id"]))
                 db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
@@ -1023,7 +1113,8 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
             auto_job = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
               AND message LIKE '网盘端已入库%' ORDER BY id DESC LIMIT 1""", (title,)).fetchone()
             job_id = int(auto_job["id"]) if auto_job else create_transfer_job(
-                item, title, "transfer", sub_cfg["target_drive"], False)
+                item, title, "transfer", sub_cfg["target_drive"], False,
+                subscription_id=int(row["id"]))
             record_activity(db, f"{title} {quality}：已转存到{DRIVE_NAMES[transfer['drive']]}")
             cloud_count = 0
             try:

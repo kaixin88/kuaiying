@@ -65,7 +65,10 @@ def public_config(cfg: dict) -> dict:
     value["ai_api_key"] = ""
     value["ai_api_key_set"] = bool(key)
     value["ai_ready"] = ai.configured(cfg)
-    value["search_ready"] = bool(cfg.get("search_services") or cfg.get("kuaisou_enabled"))
+    value["search_ready"] = bool(cfg.get("search_services") or cfg.get("internal_search_services")
+                                  or cfg.get("kuaisou_enabled"))
+    value.pop("internal_search_services", None)
+    value.pop("search_services_configured", None)
     for name in list(value):
         if name.startswith("kuaisou_"):
             value.pop(name, None)
@@ -454,7 +457,7 @@ class Handler(BaseHTTPRequestHandler):
                         value = value if isinstance(value, list) else []
                     elif key == "search_services":
                         value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
-                        cfg["search_services_configured"] = True
+                        value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
                     elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
                         value = bool(value)
                     elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",

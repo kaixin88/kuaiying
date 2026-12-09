@@ -10,6 +10,9 @@ TOKEN_FILE="${DATA_ROOT}/data/ui-token.txt"
 WEB_PID="${DATA_ROOT}/web.pid"
 GATEWAY_PID="${DATA_ROOT}/gateway.pid"
 AGENT_PID="${DATA_ROOT}/agent.pid"
+PANSOU_PID="${DATA_ROOT}/pansou.pid"
+PANSOU_PORT="${KUAIYING_PANSOU_PORT:-18899}"
+PANSOU_BIN=""
 UI_PORT="${KUAIYING_UI_PORT:-18765}"
 GATEWAY_PREFIX="/app/KuaiyingAuto"
 
@@ -57,6 +60,17 @@ prepare_env() {
         fail "应用运行文件不完整，请重新安装。"
     fi
 
+    case "$(uname -m)" in
+        x86_64|amd64) PANSOU_BIN="${APP_DIR}/pansou/pansou-linux-amd64" ;;
+        aarch64|arm64) PANSOU_BIN="${APP_DIR}/pansou/pansou-linux-arm64" ;;
+        *) PANSOU_BIN="" ;;
+    esac
+    if [ -n "$PANSOU_BIN" ] && [ -f "$PANSOU_BIN" ]; then
+        chmod +x "$PANSOU_BIN" 2>/dev/null || true
+    else
+        log "内置搜片服务二进制缺失：${PANSOU_BIN:-当前架构不支持}"
+    fi
+
     SHARE_ROOT="${TRIM_DATA_SHARE_PATHS%%:*}"
     if [ -n "$SHARE_ROOT" ] && [ -d "$SHARE_ROOT" ]; then
         DOWNLOAD_ROOT="$SHARE_ROOT"
@@ -91,18 +105,49 @@ check_pid() {
 }
 
 status_app() {
-    check_pid "$WEB_PID" && check_pid "$GATEWAY_PID" && check_pid "$AGENT_PID" && [ -S "$SOCKET_PATH" ]
+    check_pid "$WEB_PID" && check_pid "$GATEWAY_PID" && check_pid "$AGENT_PID" \
+        && check_pid "$PANSOU_PID" && [ -S "$SOCKET_PATH" ]
+}
+
+start_pansou() {
+    if check_pid "$PANSOU_PID"; then
+        export KUAIYING_INTERNAL_SEARCH_SERVICES="http://127.0.0.1:${PANSOU_PORT}"
+        return 0
+    fi
+    if [ -z "$PANSOU_BIN" ] || [ ! -x "$PANSOU_BIN" ]; then
+        log "内置搜片服务未启动：缺少当前架构的二进制。"
+        return 1
+    fi
+    mkdir -p "${DATA_ROOT}/pansou-cache"
+    log "启动内置搜片服务：127.0.0.1:${PANSOU_PORT}"
+    PORT="$PANSOU_PORT" \
+        CHANNELS="${PANSOU_CHANNELS:-tgsearchers7}" \
+        ENABLED_PLUGINS="${PANSOU_PLUGINS:-labi,zhizhen,shandian,duoduo,muou,wanou,xiaokupan,yingso}" \
+        CACHE_ENABLED=true \
+        CACHE_PATH="${DATA_ROOT}/pansou-cache" \
+        "$PANSOU_BIN" >> "$LOG_FILE" 2>&1 &
+    echo $! > "$PANSOU_PID"
+    for _ in $(seq 1 15); do
+        if curl -fsS --max-time 1 "http://127.0.0.1:${PANSOU_PORT}/api/health" >/dev/null 2>&1; then
+            export KUAIYING_INTERNAL_SEARCH_SERVICES="http://127.0.0.1:${PANSOU_PORT}"
+            log "内置搜片服务就绪。"
+            return 0
+        fi
+        sleep 1
+    done
+    log "内置搜片服务启动超时，请查看日志。"
+    return 1
 }
 
 stop_app() {
-    for pidfile in "$WEB_PID" "$GATEWAY_PID" "$AGENT_PID"; do
+    for pidfile in "$PANSOU_PID" "$WEB_PID" "$GATEWAY_PID" "$AGENT_PID"; do
         if [ -f "$pidfile" ]; then
             pid="$(head -n 1 "$pidfile" | tr -d '[:space:]')"
             [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
         fi
     done
     sleep 1
-    for pidfile in "$WEB_PID" "$GATEWAY_PID" "$AGENT_PID"; do
+    for pidfile in "$PANSOU_PID" "$WEB_PID" "$GATEWAY_PID" "$AGENT_PID"; do
         if [ -f "$pidfile" ]; then
             pid="$(head -n 1 "$pidfile" | tr -d '[:space:]')"
             [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
@@ -118,6 +163,7 @@ start_app() {
     fi
     stop_app
     prepare_env
+    start_pansou
 
     cd "$CODE_DIR" || fail "无法进入应用目录。"
 

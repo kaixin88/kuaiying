@@ -11,6 +11,10 @@ $Dist = Join-Path $Root "dist"
 $Fnpack = Join-Path $Root ".fnos\fnpack.exe"
 
 if (-not (Test-Path $Fnpack)) { throw "缺少 fnpack.exe，请先下载到 .fnos\fnpack.exe" }
+foreach ($arch in @("amd64", "arm64")) {
+    $bin = Join-Path $PSScriptRoot "package\app\pansou\pansou-linux-$arch"
+    if (-not (Test-Path $bin)) { throw "缺少内置 Pansou 二进制：$bin" }
+}
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Stage, $Dist | Out-Null
 

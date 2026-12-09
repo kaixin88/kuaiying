@@ -90,13 +90,13 @@
       <form id="settingsForm">
         <div class="settings-pane active" data-settings-pane="basic">
           <div class="settings-grid">
-            <section class="settings-card"><div class="card-title"><span>⌕</span><div><h2>清晰度与搜索范围</h2><p>内置快搜会直接参与资源搜索；会自动探测 NAS 本机 Pansou，也可填远程地址。</p></div></div>
+            <section class="settings-card"><div class="card-title"><span>⌕</span><div><h2>清晰度与搜索范围</h2><p>应用自带搜片服务，并同时使用内置快搜；无需额外配置。</p></div></div>
               <div class="notice compact">资源搜索自动使用「网盘授权」里已授权的网盘：授权了哪个就搜哪个，未授权的不搜。豆瓣影片不受影响。</div>
               <label>需要的清晰度</label><div class="check-row">
                 <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
               </div>
-              <label>Pansou 搜索服务（可选）</label><input id="settingSearchServices" placeholder="https://pansou.example.com">
-              <small class="field-help">检测到本机 Pansou 会自动填入；没有则只使用内置快搜。也可以填公开或自建地址，多个地址用逗号分隔。</small>
+              <label>额外片源地址（可选）</label><input id="settingSearchServices" placeholder="留空即可">
+              <small class="field-help">应用已自带搜片服务，通常不用填；只有需要额外来源时才填公开或自建地址，多个用逗号分隔。</small>
             </section>
             <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
               <label>自动追剧默认保存位置</label>
