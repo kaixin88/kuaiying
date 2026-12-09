@@ -225,4 +225,4 @@ volumes:
 - [nas/MAINTAIN.md](nas/MAINTAIN.md)：开发维护、数据模型和 API
 - [LICENSE](LICENSE)：原创代码 MIT；第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
-验证情况：79 项自动化测试通过；Docker Compose 已在飞牛 NAS 实际构建并启动；NAS 上完成过真实搜索、追剧、下载和授权验收（百度扫码在真实账号上验证通过）。
+验证情况：83 项自动化测试通过；Docker Compose 已在飞牛 NAS 实际构建并启动；NAS 上完成过真实搜索、追剧、下载和授权验收（百度扫码在真实账号上验证通过）。
