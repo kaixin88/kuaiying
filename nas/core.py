@@ -1153,7 +1153,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         fallback = True
     else:
         pool.sort(key=candidate_sort_key)
-    note = "未命中设置清晰度，退回最接近的片源：" if fallback else ""
+    note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
     for item in pool:
         quality = item.get("quality") or ""
         resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
