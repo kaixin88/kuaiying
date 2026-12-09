@@ -118,6 +118,61 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(second["id"], first["id"])
         thread.assert_called_once()
 
+    def test_start_job_allows_redo_after_completed(self):
+        candidate = {"pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc",
+                     "passcode": "", "raw_title": "测试剧 1080p", "quality": "1080p"}
+        done = core.create_transfer_job(candidate, "测试剧", "download", "quark", False)
+        core.update_transfer_job(done, status="completed")
+        with mock.patch.object(jobs.threading, "Thread") as thread:
+            again = jobs.start_job(candidate, "测试剧", "download", "quark", False)
+        self.assertNotEqual(again["id"], done)
+        self.assertFalse(again.get("duplicate"))
+        thread.assert_called_once()
+
+    def test_remove_subscription_keeps_finished_jobs(self):
+        sub_id = core.add_subscription("测试剧", ["1080p"], "quark")
+        candidate = {"pan_type": "quark", "share_url": "https://pan.quark.cn/s/abc",
+                     "passcode": "", "raw_title": "测试剧 1080p", "quality": "1080p"}
+        running = core.create_transfer_job(candidate, "测试剧", "download", "quark", False,
+                                           subscription_id=sub_id)
+        finished = core.create_transfer_job(candidate, "测试剧", "transfer", "quark", False,
+                                            subscription_id=sub_id)
+        core.update_transfer_job(finished, status="completed")
+        core.remove_subscription(sub_id)
+        db = core.db_connect()
+        self.assertIsNone(db.execute("SELECT id FROM transfer_jobs WHERE id=?", (running,)).fetchone())
+        self.assertIsNotNone(db.execute("SELECT id FROM transfer_jobs WHERE id=?", (finished,)).fetchone())
+
+    def test_failed_auto_download_releases_resource(self):
+        sub_id = core.add_subscription("测试剧", ["1080p"], "quark")
+        db = core.db_connect()
+        db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,
+          raw_title,quality,availability,transferred_at) VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+          (sub_id, "quark:abc", "quark", "https://pan.quark.cn/s/abc?pwd=1", "1",
+           "测试剧 1080p", "1080p", "active"))
+        db.commit()
+        core.release_subscription_resource(sub_id, "https://pan.quark.cn/s/abc")
+        row = db.execute("SELECT transferred_at FROM resources WHERE subscription_id=?", (sub_id,)).fetchone()
+        self.assertIsNone(row["transferred_at"])
+
+    def test_run_once_reruns_after_new_subscription(self):
+        core._request_rerun()
+        with mock.patch.object(core, "_acquire_run_lock", return_value=("thread", None)), \
+             mock.patch.object(core, "_release_run_lock"), \
+             mock.patch.object(core, "_run_once_unlocked", return_value=[]) as once:
+            core.run_once()
+        self.assertEqual(once.call_count, 2)
+        self.assertFalse(core._take_rerun())
+
+    def test_run_once_busy_round_registers_rerun(self):
+        with mock.patch.object(core, "_acquire_run_lock", return_value=None):
+            self.assertEqual(core.run_once(), [])
+        self.assertTrue(core._take_rerun())
+
+    def test_interval_has_twenty_minute_floor(self):
+        core.CONFIG_FILE.write_text(json.dumps({"interval_minutes": 3}), encoding="utf-8")
+        self.assertEqual(core.load_config()["interval_minutes"], 20)
+
     def test_empty_search_services_still_uses_kuaisou(self):
         core.CONFIG_FILE.write_text(
             json.dumps({"search_services": [], "kuaisou_enabled": True}), encoding="utf-8")

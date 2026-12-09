@@ -25,6 +25,7 @@ DATA_DIR = Path(os.environ.get("KUAIYING_DATA_DIR") or HOME_DIR / "data").expand
 DB_FILE = DATA_DIR / "kuaiying.db"
 AUTH_FILE = DATA_DIR / "auth" / "cookies.json"
 DRIVES = ("quark", "guangya", "baidu")
+MIN_INTERVAL_MINUTES = 20  # 巡检间隔下限：过低会频繁请求网盘和搜索服务，容易触发风控
 DRIVE_NAMES = {"quark": "夸克", "guangya": "光鸭", "baidu": "百度"}
 QUALITY_RANK = {"remux": 0, "2160p": 1, "1080p": 2, "720p": 3}
 SOURCE_KUAISOU = "kuaisou"
@@ -49,8 +50,7 @@ def pansou_source(raw: str) -> tuple[str, str]:
     return f"pansou:{channel}", f"Pansou · {channel}"
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
-    "target_drive": "quark",
-    "qualities": ["2160p", "1080p"],
+    "target_drive": "quark",    "qualities": ["2160p", "1080p"],
     "search_services": [],
     "internal_search_services": [],
     "kuaisou_enabled": True,
@@ -165,7 +165,7 @@ def load_config() -> dict:
         cfg["target_drive"] = "quark"
     qualities = cfg.get("qualities") or ["1080p"]
     cfg["qualities"] = [q for q in qualities if q in QUALITY_RANK] or ["1080p"]
-    cfg["interval_minutes"] = max(5, int(cfg.get("interval_minutes") or 60))
+    cfg["interval_minutes"] = max(MIN_INTERVAL_MINUTES, int(cfg.get("interval_minutes") or 60))
     cfg["partial_min_age_hours"] = max(1, int(cfg.get("partial_min_age_hours") or 24))
     cfg["ai_min_candidates"] = max(1, int(cfg.get("ai_min_candidates") or 3))
     cfg["ai_timeout"] = max(10, int(cfg.get("ai_timeout") or 30))
@@ -565,14 +565,17 @@ def normalize_share_url(url: str) -> str:
     return text.split("?")[0].rstrip("/")
 
 
-def find_duplicate_job(title: str, share_url: str, action: str | None = None) -> dict | None:
-    """同一部剧、同一条分享链接已有排队/运行/完成任务时返回它。"""
+def find_duplicate_job(title: str, share_url: str, action: str | None = None,
+                       include_completed: bool = True) -> dict | None:
+    """同一部剧、同一条分享链接已有排队/运行（可选含完成）任务时返回它。"""
     key = normalize_share_url(share_url)
     if not key:
         return None
     db = db_connect()
-    sql = """SELECT * FROM transfer_jobs WHERE title=? AND status IN
-      ('queued','transferring','downloading','cleaning','completed')"""
+    statuses = "'queued','transferring','downloading','cleaning'"
+    if include_completed:
+        statuses += ",'completed'"
+    sql = f"""SELECT * FROM transfer_jobs WHERE title=? AND status IN ({statuses})"""
     args = [title]
     if action:
         sql += " AND action=?"
@@ -591,11 +594,30 @@ def job_canceled(job_id: int) -> bool:
 
 
 def cancel_subscription_jobs(sub_id: int) -> int:
+    """只停止并移除还在排队/运行的任务；已完成和失败的记录保留给用户查看。"""
     db = db_connect()
-    rows = db.execute("SELECT id FROM transfer_jobs WHERE subscription_id=?", (int(sub_id),)).fetchall()
-    db.execute("DELETE FROM transfer_jobs WHERE subscription_id=?", (int(sub_id),))
+    rows = db.execute("""SELECT id FROM transfer_jobs WHERE subscription_id=? AND status IN
+      ('queued','transferring','downloading','cleaning')""", (int(sub_id),)).fetchall()
+    db.execute("""DELETE FROM transfer_jobs WHERE subscription_id=? AND status IN
+      ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
     db.commit()
     return len(rows)
+
+
+def release_subscription_resource(subscription_id: int, share_url: str) -> None:
+    """自动追剧的下载任务失败后撤销「已处理」标记，下一轮巡检才会重试。"""
+    if not subscription_id or not share_url:
+        return
+    try:
+        db = db_connect()
+        rows = db.execute("SELECT id,share_url FROM resources WHERE subscription_id=? AND transferred_at IS NOT NULL",
+                          (int(subscription_id),)).fetchall()
+        ids = [r["id"] for r in rows if normalize_share_url(r["share_url"]) == normalize_share_url(share_url)]
+        if ids:
+            db.execute(f"UPDATE resources SET transferred_at=NULL WHERE id IN ({','.join('?' * len(ids))})", ids)
+            db.commit()
+    except Exception as exc:
+        log(f"撤销资源处理标记失败：{exc}")
 
 
 def quality_of(text: str) -> str | None:
@@ -1208,13 +1230,36 @@ def trigger_run_now() -> bool:
     return True
 
 
+_rerun_lock = threading.Lock()
+_rerun_requested = False
+
+
+def _request_rerun() -> None:
+    """已有巡检在跑时记下「还要再跑一轮」，当前轮结束后立即补跑，不让新加的追剧等到下个周期。"""
+    global _rerun_requested
+    with _rerun_lock:
+        _rerun_requested = True
+
+
+def _take_rerun() -> bool:
+    global _rerun_requested
+    with _rerun_lock:
+        pending, _rerun_requested = _rerun_requested, False
+        return pending
+
+
 def run_once() -> list[dict]:
     lock = _acquire_run_lock()
     if lock is None:
-        log("已有巡检在运行，本次触发跳过")
+        _request_rerun()
+        log("已有巡检在运行，已登记为本轮结束后立即补跑")
         return []
     try:
-        return _run_once_unlocked()
+        results = _run_once_unlocked()
+        while _take_rerun():
+            log("补跑巡检：处理本轮运行期间新加的追剧")
+            results.extend(_run_once_unlocked())
+        return results
     finally:
         _release_run_lock(lock)
 

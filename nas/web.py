@@ -31,6 +31,8 @@ SEARCH_CACHE = {}
 SEARCH_LOCK = threading.Lock()
 VERIFY_CACHE = {}
 VERIFY_LOCK = threading.Lock()
+VERIFY_PROGRESS = {}   # 片名 -> [已校验, 总数, 是否结束]
+PROGRESS_LOCK = threading.Lock()
 
 
 def ui_token() -> str:
@@ -96,18 +98,32 @@ def state_payload() -> dict:
             "activity": core.list_activity()}
 
 
-def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8) -> list[dict]:
+def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
+                      progress_key: str = "") -> list[dict]:
     """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。"""
     now = time.time()
     items = items[:limit]
+    if progress_key:
+        with PROGRESS_LOCK:
+            VERIFY_PROGRESS[progress_key] = [0, len(items), False]
+
+    def done_one() -> None:
+        if not progress_key:
+            return
+        with PROGRESS_LOCK:
+            entry = VERIFY_PROGRESS.get(progress_key)
+            if entry:
+                entry[0] += 1
 
     def check(candidate: dict) -> bool:
         if candidate.get("source") == core.SOURCE_KUAISOU and candidate.get("trusted"):
+            done_one()
             return True
         signature = core.signature(candidate["pan_type"], candidate["share_url"])
         with VERIFY_LOCK:
             hit = VERIFY_CACHE.get(signature)
         if hit and now - hit[0] < 900:
+            done_one()
             return hit[1]
         try:
             ok = core.verify_link(candidate["pan_type"], candidate["share_url"],
@@ -120,23 +136,30 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8) -> 
                 stale = [k for k, v in VERIFY_CACHE.items() if now - v[0] > 3600]
                 for key in stale:
                     VERIFY_CACHE.pop(key, None)
+        done_one()
         return ok
 
     kept = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(check, item): item for item in items}
-        for future in as_completed(futures):
-            if future.result():
-                kept.append(futures[future])
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(check, item): item for item in items}
+            for future in as_completed(futures):
+                if future.result():
+                    kept.append(futures[future])
+    finally:
+        if progress_key:
+            with PROGRESS_LOCK:
+                VERIFY_PROGRESS[progress_key] = [(VERIFY_PROGRESS.get(progress_key) or [0, 0])[0],
+                                                 len(items), True]
     kept.sort(key=core.candidate_sort_key)
     return kept
 
 
-def build_search_results(items: list[dict], cfg: dict) -> list[dict]:
+def build_search_results(items: list[dict], cfg: dict, progress_key: str = "") -> list[dict]:
     """过滤清晰度、验活，并把可操作片源放进短期缓存。"""
     items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
     if cfg.get("verify_links", True):
-        items = verify_candidates(items)
+        items = verify_candidates(items, progress_key=progress_key)
     else:
         items = items[:100]
     result = []
@@ -312,6 +335,12 @@ class Handler(BaseHTTPRequestHandler):
                 summary = next((x for x in core.list_subscriptions() if int(x["id"]) == sub_id), {})
                 self.json({"ok": True, "subscription": summary or data["subscription"],
                            "files": data["files"], "summary": data["summary"]})
+            elif route == "/api/search/progress":
+                title = str(parse_qs(parsed.query).get("title", [""])[0])
+                with PROGRESS_LOCK:
+                    entry = VERIFY_PROGRESS.get(title)
+                    progress = {"checked": entry[0], "total": entry[1], "done": entry[2]} if entry else None
+                self.json({"progress": progress})
             elif route == "/api/jobs":
                 self.json({"jobs": core.list_transfer_jobs()})
             elif route == "/api/storage":
@@ -387,14 +416,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.json({"ok": True, "title": title, "results": [], "drives": [],
                                "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
                     return
-                if not (cfg.get("search_services") or cfg.get("kuaisou_enabled")):
-                    self.json({"ok": True, "title": title, "results": [], "drives": drives,
-                               "resource_error": "还没有配置聚合搜索服务，请到「设置」添加"})
-                    return
                 clean_meta = {}
                 try:
                     items, clean_meta = core.aggregate_search(title, search_cfg, True, include_fast=True)
-                    result = build_search_results(items, cfg)
+                    result = build_search_results(items, cfg, progress_key=title)
                     resource_error = ""
                 except Exception as exc:
                     result, resource_error = [], str(exc)
@@ -410,11 +435,12 @@ class Handler(BaseHTTPRequestHandler):
                 candidate = cached[1]
                 cfg = core.load_config()
                 action = str(data.get("action") or "transfer")
-                drive = str(data.get("drive") or cfg.get("target_drive") or "quark")
+                # 分享链接属于哪个网盘，就只能存进同一个网盘；不能套用设置里的默认接收盘。
+                drive = str(candidate.get("pan_type") or data.get("drive") or cfg.get("target_drive") or "quark")
                 cleanup = bool(data["cleanup"]) if "cleanup" in data else bool(cfg.get("cleanup_after_download"))
                 job = jobs.start_job(candidate, str(data.get("title") or candidate["title"]), action,
                     drive, cleanup, str(data.get("download_root") or ""))
-                self.json({"ok": True, "job": job})
+                self.json({"ok": True, "job": job, "duplicate": bool(job.get("duplicate"))})
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
                 job_id = int(route.split("/")[3])
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})
@@ -462,7 +488,8 @@ class Handler(BaseHTTPRequestHandler):
                         value = bool(value)
                     elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",
                                  "ai_min_candidates", "ai_timeout"):
-                        value = max(5 if key == "interval_minutes" else 1, int(value))
+                        floor = core.MIN_INTERVAL_MINUTES if key == "interval_minutes" else 1
+                        value = max(floor, int(value))
                     else:
                         value = str(value).strip()
                     if key == "ai_api_key" and not value:
@@ -492,7 +519,10 @@ class Handler(BaseHTTPRequestHandler):
                     root = Path(cfg["download_root"]).expanduser()
                     if not root.is_absolute():
                         root = core.HOME_DIR / root
-                    root.mkdir(parents=True, exist_ok=True)
+                    try:
+                        root.mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        raise ValueError(f"下载目录无法使用：{root}。请确认这个目录存在，且允许本应用写入（{exc.strerror or exc}）")
                 core.save_config(cfg)
                 self.json({"ok": True, "resolved_download_root": str(core.download_root_path(cfg))})
             elif route == "/api/fs/mkdir":

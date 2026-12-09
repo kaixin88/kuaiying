@@ -94,6 +94,8 @@ def run_job(job_id: int) -> None:
     except Exception as exc:
         core.update_transfer_job(job_id, status="error", error=str(exc), message=str(exc))
         core.log_activity(f"网页任务失败：{job['title']}，{exc}")
+        # 自动追剧提交的下载失败：撤销已处理标记，下一轮巡检重新尝试。
+        core.release_subscription_resource(job.get("subscription_id"), job.get("source_url") or "")
 
 
 def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: bool,
@@ -113,8 +115,12 @@ def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: boo
     else:
         cleanup = False
         download_root = ""
-    duplicate = core.find_duplicate_job(title, candidate.get("share_url") or "", action)
+    duplicate = core.find_duplicate_job(title, candidate.get("share_url") or "", action,
+                                        include_completed=False)
     if duplicate:
+        # 进行中的相同任务直接复用；已完成的不拦，允许用户重新转存或重新下载。
+        duplicate = dict(duplicate)
+        duplicate["duplicate"] = True
         return duplicate
     job_id = core.create_transfer_job(candidate, title, action, drive, cleanup, download_root,
                                       subscription_id=subscription_id)

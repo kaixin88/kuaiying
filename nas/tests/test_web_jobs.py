@@ -135,6 +135,25 @@ class WebTests(unittest.TestCase):
         self.assertTrue(saved_blank["ok"])
         self.assertTrue(core.load_config()["ai_api_key"])
 
+    def test_job_uses_share_pan_not_default_target(self):
+        candidate = {"title": "测试剧", "raw_title": "测试剧 1080p 全集", "quality": "1080p",
+                     "pan_type": "baidu", "share_url": "https://pan.baidu.com/s/1def456", "passcode": "",
+                     "trusted": True}
+        with mock.patch.object(web, "authorized_drives", return_value=["baidu"]), \
+             mock.patch.object(core, "fast_search", return_value=[candidate]), \
+             mock.patch.object(core, "verify_link", return_value=True), \
+             mock.patch.object(web.jobs, "start_job", return_value={"id": 1, "status": "queued"}) as start:
+            _, found = self.request("/api/search/resources/fast", "POST", {"title": "测试剧"})
+            self.assertEqual(found["results"][0]["pan"], "baidu")
+            self.request("/api/jobs", "POST", {"id": found["results"][0]["id"], "title": "测试剧",
+                                              "action": "transfer", "drive": "quark"})
+        self.assertEqual(start.call_args.args[3], "baidu")
+
+    def test_settings_interval_floor_is_twenty_minutes(self):
+        _, saved = self.request("/api/settings", "POST", {"interval_minutes": 3})
+        self.assertTrue(saved["ok"])
+        self.assertEqual(core.load_config()["interval_minutes"], 20)
+
     def test_add_subscription_triggers_immediate_run(self):
         with mock.patch.object(core, "trigger_run_now") as trigger, \
              mock.patch.object(core, "douban_episode_total", return_value=30):

@@ -149,7 +149,8 @@ def _scan_local(sub: dict, cfg: dict) -> list[dict]:
         base = core.download_root_path(cfg)
         if base.is_dir():
             for path in base.iterdir():
-                if path.is_dir() and sub["title"] in path.name:
+                # 只认本剧自己的下载目录（“剧名 清晰度”），不把《剧名 第二季》等其它剧算进来。
+                if path.is_dir() and (path.name == sub["title"] or path.name.startswith(sub["title"] + " ")):
                     roots.append(path)
     except Exception:
         pass

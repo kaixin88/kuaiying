@@ -7,7 +7,13 @@ let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
 let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',searchSeq=0,
     authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,storageInfo=null,
     settingsTab=localStorage.getItem('kuaiying_settings_tab')||'basic';
-if(!['basic','follow','ai','cleanup','auth'].includes(settingsTab))settingsTab='basic';
+if(!['basic','follow','ai','aiControl','cleanup','auth'].includes(settingsTab))settingsTab='basic';
+let settingsDirty=false;
+// 用户正在设置页填写时，后台轮询不能把没保存的内容冲掉。
+document.querySelectorAll('#settingsForm input,#settingsForm textarea').forEach(el=>{
+  el.addEventListener('input',()=>{settingsDirty=true});
+  el.addEventListener('change',()=>{settingsDirty=true});
+});
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(message,error=false){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').className='toast'+(error?' error':'');toastTimer=setTimeout(()=>$('toast').classList.add('hidden'),error?6500:3500)}
 const API_BASE=(location.pathname.match(/^\/app\/[^/]+/)||[''])[0];
@@ -45,7 +51,7 @@ function updateFollowTip(cfg){
 function renderSetup(){
   const hint=$('setupHint'),cfg=appState.config||{};
   updateFollowTip(cfg);
-  if(cfg.search_ready===false){hint.innerHTML='NAS 本机搜索服务未就绪，暂时只能搜豆瓣影片。';hint.classList.remove('hidden');return}
+  if(cfg.search_ready===false){hint.innerHTML='NAS 本机搜索服务未就绪，暂时只能搜豆瓣影片，请重启应用后再试。';hint.classList.remove('hidden');return}
   const authed=Object.keys(PAN).filter(authorized);
   if(!authed.length){hint.innerHTML='豆瓣影片可以搜，但还没有授权任何网盘，资源搜索不会返回结果。<button class="soft" id="hintAuth">去授权</button>';hint.classList.remove('hidden');$('hintAuth').onclick=()=>{switchTab('settings');switchSettingsTab('auth')};return}
   if(cfg.target_drive&&!authorized(cfg.target_drive)){hint.innerHTML=`资源搜索会用已授权的${authed.map(p=>PAN[p].name).join('、')}，但接收转存的${PAN[cfg.target_drive]?.name||'网盘'}还没授权。<button class="soft" id="hintAuth">去授权</button>`;hint.classList.remove('hidden');$('hintAuth').onclick=()=>{switchTab('settings');switchSettingsTab('auth');openAuth(cfg.target_drive)};return}
@@ -57,7 +63,6 @@ function renderSettings(){
   const saveMode=c.subscription_save_mode||'cloud';
   document.querySelectorAll('[name=submode]').forEach(x=>x.checked=x.value===saveMode);
   $('settingTarget').value=c.target_drive||'quark';$('settingSaveRoot').value=c.save_root||'/快影自动追剧';
-  $('settingSearchServices').value=(c.search_services||[]).join(', ');
   $('settingDownloadRoot').value=c.download_root||'downloads';$('resolvedDownloadRoot').textContent='实际保存到：'+(appState.resolved_download_root||'');
   $('settingCleanup').checked=!!c.cleanup_after_download;$('settingInterval').value=c.interval_minutes||60;$('settingVerify').value=c.verify_sample||40;
   $('settingAutoClean').checked=c.auto_clean_partials!==false;$('settingPartialAge').value=c.partial_min_age_hours||24;
@@ -134,20 +139,38 @@ async function unlinkAccount(pan){
   }catch(err){toast(err.message,true)}
 }
 function renderActivity(){$('activity').innerHTML=appState.activity?.length?appState.activity.map(x=>`<div class="activity-row"><time>${esc(timeText(x.created_at))}</time>${esc(x.message)}</div>`).join(''):'<div class="empty">还没有运行记录</div>'}
-function renderAll(){renderSetup();renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults()}
+function renderAll(){renderSetup();if(!settingsDirty)renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults()}
 async function loadState(){const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll()}
 $('loginForm').onsubmit=async e=>{e.preventDefault();KEY=$('loginKey').value.trim();localStorage.setItem('kuaiying_key',KEY);$('loginError').textContent='';try{await loadState()}catch(err){$('loginError').textContent=err.message}};
 
+let searchPhaseText='',searchStartedAt=0,searchTicker=null;
+function loadingLine(){
+  const seconds=searchStartedAt?Math.max(1,Math.round((Date.now()-searchStartedAt)/1000)):0;
+  return `${searchPhaseText}（已用 ${seconds} 秒）`;
+}
+function setLoading(text){searchPhaseText=text;$('loadingText').textContent=loadingLine()}
+async function pollVerifyProgress(){
+  if(!searchTitle||$('searchLoading').classList.contains('hidden'))return;
+  try{
+    const data=await api('/api/search/progress?title='+encodeURIComponent(searchTitle));
+    const p=data.progress;
+    if(p&&p.total>0&&!p.done)$('loadingText').textContent=`${searchPhaseText}（已校验 ${p.checked} / ${p.total} 条）`;
+    else $('loadingText').textContent=loadingLine();
+  }catch(e){}
+}
 $('searchForm').onsubmit=async e=>{
-  e.preventDefault();const title=$('q').value.trim();if(!title)return;
+  e.preventDefault();if($('searchBtn').disabled)return;
+  const title=$('q').value.trim();if(!title)return;
   const seq=++searchSeq;
   searchTitle=title;doubanResults=[];searchResults=[];searchDrives=[];searchCleanMeta={};panFilter='all';
-  $('welcome').classList.add('hidden');$('resultArea').classList.add('hidden');$('searchLoading').classList.remove('hidden');$('loadingText').textContent='正在搜索豆瓣…';$('searchBtn').disabled=true;
+  $('welcome').classList.add('hidden');$('resultArea').classList.add('hidden');$('searchLoading').classList.remove('hidden');$('searchBtn').disabled=true;
+  searchStartedAt=Date.now();setLoading('正在搜索豆瓣…');
+  clearInterval(searchTicker);searchTicker=setInterval(pollVerifyProgress,1000);
   try{
     const data=await api('/api/search',{method:'POST',body:{title}});
     if(seq!==searchSeq)return;
     doubanResults=data.douban||[];searchDrives=data.drives||[];
-    $('loadingText').textContent='豆瓣已返回，正在查找并校验片源…';
+    setLoading('豆瓣已返回，正在查找并校验片源…');
     let fastDone=false,fullDone=false,fullNote='';
     const fastReq=api('/api/search/resources/fast',{method:'POST',body:{title}}).then(quick=>{
       if(seq!==searchSeq)return;
@@ -155,17 +178,17 @@ $('searchForm').onsubmit=async e=>{
       if(quick.drives)searchDrives=quick.drives;
       if((quick.results||[]).length){
         searchResults=mergeResourceResults(quick.results,searchResults);
-        if(!fullDone)$('loadingText').textContent=`已找到 ${quick.results.length} 条快搜片源，正在补全并校验…`;
+        if(!fullDone)setLoading(`已找到 ${quick.results.length} 条快搜片源，正在补全并校验…`);
       }
     }).catch(()=>{
       if(seq!==searchSeq)return;
       fastDone=true;
-      if(!fullDone)$('loadingText').textContent='快搜暂未返回，正在查找更多片源…';
+      if(!fullDone)setLoading('快搜暂未返回，正在查找更多片源…');
     });
     const fullReq=api('/api/search/resources',{method:'POST',body:{title}}).then(res=>{
       if(seq!==searchSeq)return;
       fullDone=true;searchDrives=res.drives||searchDrives;searchCleanMeta=res.clean_meta||{};
-      $('loadingText').textContent='片源已返回，正在整理并校验…';
+      setLoading('片源已返回，正在整理并校验…');
       if((res.results||[]).length){
         searchResults=mergeResourceResults(searchResults,res.results);
         fullNote=res.resource_error||'';
@@ -182,6 +205,7 @@ $('searchForm').onsubmit=async e=>{
     });
     await Promise.allSettled([fastReq,fullReq]);
     if(seq!==searchSeq)return;
+    clearInterval(searchTicker);searchTicker=null;
     $('searchLoading').classList.add('hidden');
     $('resultArea').classList.remove('hidden');
     renderDouban(data.douban_error||'');
@@ -189,6 +213,7 @@ $('searchForm').onsubmit=async e=>{
     $('searchBtn').disabled=false;
   }catch(err){
     if(seq!==searchSeq)return;
+    clearInterval(searchTicker);searchTicker=null;
     toast(err.message,true);$('searchLoading').classList.add('hidden');$('welcome').classList.remove('hidden');$('searchBtn').disabled=false;
   }
 };
@@ -272,14 +297,15 @@ function renderResults(note=''){
     return `<article class="result-card"><a class="result-main" href="${esc(x.share_url)}" target="_blank" rel="noopener noreferrer" title="打开原分享"><span class="pan-logo ${esc(x.pan)}">${PAN[x.pan]?.short||'盘'}</span><div class="result-info"><h3>${esc(x.raw_title||x.title)}</h3><div class="tags">${tags.join('')}</div></div><span class="open-hint">查看 ↗</span></a><div class="result-actions"><button class="soft" data-id="${x.id}" data-action="transfer">转存</button><button class="primary" data-id="${x.id}" data-action="download">下载到 NAS</button></div></article>`}).join('');
   $('noFiltered').classList.toggle('hidden',items.length>0||!searchResults.length);
   $('resourceEmpty').classList.toggle('hidden',!!searchResults.length);
-  if(!searchResults.length)$('resourceEmpty').innerHTML=`<b>暂时没有可用片源</b><p>${esc(note||'失效的链接不会展示。可以换个关键词、增加搜索服务，或到设置里授权更多网盘。')}</p>`;
+  if(!searchResults.length)$('resourceEmpty').innerHTML=`<b>暂时没有可用片源</b><p>${esc(note||'失效的链接不会展示。可以换个关键词，或到设置里授权更多网盘、调整清晰度。')}</p>`;
   $('results').querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>quickAction(b.dataset.id,b.dataset.action,b));
 }
 async function quickAction(id,action,button){
   button.disabled=true;const old=button.textContent;button.textContent='提交中…';
   try{
-    await api('/api/jobs',{method:'POST',body:{id,title:searchTitle||undefined,action}});
-    toast(action==='download'?'已开始下载，去「我的追剧」看进度':'已开始转存，去「我的追剧」看进度');
+    const res=await api('/api/jobs',{method:'POST',body:{id,title:searchTitle||undefined,action}});
+    if(res.duplicate)toast(action==='download'?'这条资源已有正在进行的下载任务，无需重复提交':'这条资源已有正在进行的转存任务，无需重复提交');
+    else toast(action==='download'?'已开始下载，去「我的追剧」看进度':'已开始转存，去「我的追剧」看进度');
     button.textContent='已提交';setTimeout(()=>{button.disabled=false;button.textContent=old},2500);
     await refreshJobs();updateBadge();
   }catch(err){toast(err.message,true);button.disabled=false;button.textContent=old}
@@ -376,8 +402,8 @@ $('cleanSubBtn').onclick=async()=>{
 };
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,search_services:$('settingSearchServices').value.split(/[\n,]+/).map(x=>x.trim()).filter(Boolean),save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
-  try{await api('/api/settings',{method:'POST',body});$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
+  try{await api('/api/settings',{method:'POST',body});settingsDirty=false;$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));
 $('detectStorageBtn').onclick=detectStorage;
