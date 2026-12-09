@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import core
@@ -137,6 +138,103 @@ def _prune_cloud(client: QuarkClient, files: list[dict], dirs: list[dict]) -> di
     return {"removed": 0, "removed_bytes": 0}
 
 
+# ---------- 百度网盘：转存目录结构是「保存目录/剧名 清晰度」，和夸克一致 ----------
+
+def _baidu_client():
+    try:
+        from baidu_share import Baidu
+        cookie = (core.load_auth().get("baidu") or {}).get("cookie")
+        return Baidu(cookie) if cookie else None
+    except Exception:
+        return None
+
+
+def _baidu_delete(client, paths: list[str], root: str) -> int:
+    """只允许删除快影自己保存目录下的文件；返回删除数量。"""
+    prefix = root.rstrip("/") + "/"
+    safe = [p for p in paths if str(p).startswith(prefix) and str(p) != prefix.rstrip("/")]
+    removed = 0
+    for start in range(0, len(safe), 100):
+        batch = safe[start:start + 100]
+        try:
+            result = client.req("/api/filemanager", {"opera": "delete", "channel": "chunlei", "web": 1,
+                "app_id": 250528, "bdstoken": client.token(), "clienttype": 0},
+                {"filelist": json.dumps(batch, ensure_ascii=False)})
+        except Exception:
+            continue
+        if result.get("errno") == 0:
+            removed += len(batch)
+    return removed
+
+
+def _walk_baidu(client, path: str, prefix: str, depth: int,
+                files: list[dict], dirs: list[dict], entries: list | None = None) -> None:
+    if entries is None:
+        entries = client.list_own(path)
+    for item in entries or []:
+        name = str(item.get("server_filename") or "未命名")
+        relative = f"{prefix}/{name}" if prefix else name
+        full = str(item.get("path") or (path.rstrip("/") + "/" + name))
+        if int(item.get("isdir") or 0) == 1:
+            dirs.append({"fid": full, "path": relative, "depth": depth})
+            _walk_baidu(client, full, relative, depth + 1, files, dirs)
+        else:
+            files.append({"fid": full, "name": name, "relative": relative,
+                          "size": int(item.get("size") or 0)})
+
+
+def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[dict], bool, list[dict]]:
+    qualities = []
+    try:
+        qualities = json.loads(sub.get("qualities_json") or "[]")
+    except json.JSONDecodeError:
+        pass
+    qualities = qualities or list(cfg.get("qualities") or [])
+    root = str(cfg.get("save_root") or "/快影自动追剧").strip("/")
+    found, all_dirs, junk, ok = [], [], [], False
+    for quality in qualities:
+        # 和转存脚本保持同一套目录名：非法字符替换成空格。
+        folder_name = re.sub(r'[\\/:*?"<>|]+', " ", f"{sub['title']} {quality}").strip()
+        path = f"/{root}/{folder_name}"
+        try:
+            entries = client.list_own(path)
+        except Exception:
+            continue
+        if not entries:
+            continue
+        ok = True
+        files, dirs = [], []
+        _walk_baidu(client, path, f"/{root}/{folder_name}", 1, files, dirs, entries)
+        all_dirs.extend(dirs)
+        for item in files:
+            ext = Path(item["name"]).suffix.lower()
+            if ext not in maintenance.MEDIA_EXTS:
+                if ext in JUNK_EXTS:
+                    junk.append(item)
+                continue
+            episode = maintenance._episode(item["name"])
+            if not episode:
+                continue
+            season, number, explicit = episode
+            if not explicit:
+                season = maintenance._season_hint(item["relative"]) or season
+            item.update({"season": season, "episode": number, "quality": quality,
+                         "path": item["relative"], "location": "cloud", "drive": "baidu"})
+            found.append(item)
+    return found, all_dirs, ok, junk
+
+
+def _prune_baidu(client, dirs: list[dict], root: str) -> int:
+    removed = 0
+    for folder in sorted(dirs, key=lambda x: -x["depth"]):
+        try:
+            if not client.list_own(folder["fid"]):
+                removed += _baidu_delete(client, [folder["fid"]], root)
+        except Exception:
+            continue
+    return removed
+
+
 def _scan_local(sub: dict, cfg: dict) -> list[dict]:
     roots = []
     for job in core.db_connect().execute(
@@ -246,19 +344,31 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     if not sub:
         raise ValueError("追剧不存在")
     sub = dict(sub)
-    client = _client() if (sub.get("target_drive") or cfg.get("target_drive")) == "quark" else None
-    cloud, dirs, cloud_ok, junk = _scan_cloud(sub, cfg, client) if client else ([], [], False, [])
+    drive = sub.get("target_drive") or cfg.get("target_drive")
+    if drive == "baidu":
+        client = _baidu_client()
+        if client:
+            cloud, dirs, cloud_ok, junk = _scan_cloud_baidu(sub, cfg, client)
+        else:
+            cloud, dirs, cloud_ok, junk = [], [], False, []
+    else:
+        client = _client() if drive == "quark" else None
+        cloud, dirs, cloud_ok, junk = _scan_cloud(sub, cfg, client) if client else ([], [], False, [])
     duplicates = []
     if cloud:
         cloud, duplicates = _dedupe(cloud)
     removed = {"removed": 0, "removed_bytes": 0}
     if prune and client and cloud_ok and (duplicates or junk):
         fids = [x["fid"] for x in duplicates] + [x["fid"] for x in junk]
-        removed = _delete_cloud(client, fids)
         removed_bytes = sum(int(x.get("size") or 0) for x in duplicates + junk)
-        empty = _prune_cloud(client, cloud, dirs)
-        removed = {"removed": removed[0], "removed_bytes": removed_bytes,
-                   "empty_folders": empty.get("removed", 0)}
+        if drive == "baidu":
+            root = "/" + str(cfg.get("save_root") or "/快影自动追剧").strip("/")
+            count = _baidu_delete(client, fids, root)
+            empty = _prune_baidu(client, dirs, root)
+        else:
+            count = _delete_cloud(client, fids)[0]
+            empty = _prune_cloud(client, cloud, dirs).get("removed", 0)
+        removed = {"removed": count, "removed_bytes": removed_bytes, "empty_folders": empty}
     local = _scan_local(sub, cfg)
     _store(sub_id, cloud, local, cloud_ok)
     db = core.db_connect()
