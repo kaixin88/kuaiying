@@ -48,6 +48,11 @@ class CoreTests(unittest.TestCase):
         gc.collect()
         self.temp.cleanup()
 
+    def test_load_config_fills_default_search_service(self):
+        core.CONFIG_FILE.write_text(json.dumps({"search_services": []}), encoding="utf-8")
+        cfg = core.load_config()
+        self.assertEqual(cfg["search_services"], core.DEFAULT_SEARCH_SERVICES)
+
     def test_parse_three_drives_and_quality(self):
         data = {"data": {"merged_by_type": {
             "quark": [{"url": "https://pan.quark.cn/s/abc123", "note": "测试剧 2160p 全10集"}],

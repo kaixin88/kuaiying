@@ -3,7 +3,7 @@
   "target_drive": "quark",
   "qualities": ["2160p", "1080p"],
   "search_services": [
-    "http://192.168.1.10:8888"
+    "https://pansou.10181128.xyz"
   ],
   "save_root": "/快影自动追剧",
   "interval_minutes": 60,

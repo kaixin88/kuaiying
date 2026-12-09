@@ -47,11 +47,13 @@ def pansou_source(raw: str) -> tuple[str, str]:
         return "pansou", "Pansou"
     channel = value.split(":")[-1] if value.startswith("plugin:") else value
     return f"pansou:{channel}", f"Pansou · {channel}"
+DEFAULT_SEARCH_SERVICES = ["https://pansou.10181128.xyz"]
+
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
     "target_drive": "quark",
     "qualities": ["2160p", "1080p"],
-    "search_services": [],
+    "search_services": list(DEFAULT_SEARCH_SERVICES),
     "kuaisou_enabled": True,
     "kuaisou_base_url": "https://kuaisou.us.ci",
     "kuaisou_timeout": 20,
@@ -124,6 +126,9 @@ def load_config() -> dict:
                 cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
         else:
             cfg["search_services"] = [x.strip() for x in raw.split(",") if x.strip()]
+    # 应用商店全新安装没有配置搜索服务；内置快搜目录不全时，补一个公开 Pansou 兜底。
+    if not cfg.get("search_services"):
+        cfg["search_services"] = list(DEFAULT_SEARCH_SERVICES)
     if os.environ.get("KUAIYING_DOWNLOAD_ROOT"):
         cfg["download_root"] = os.environ["KUAIYING_DOWNLOAD_ROOT"].strip()
     if os.environ.get("KUAIYING_SUBSCRIPTION_SAVE_MODE"):
