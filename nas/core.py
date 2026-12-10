@@ -1277,6 +1277,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                     import library
                     scanned = library.sync(sub_id, cfg, prune=True)
                     cloud_count = int(scanned.get("cloud") or 0)
+                    unknown = int(scanned.get("unrecognized") or 0)
+                    if unknown:
+                        samples = "、".join(str(x) for x in scanned.get("unrecognized_samples") or [])
+                        record_activity(db, f"{title}：网盘端有 {unknown} 个视频没认出集数"
+                                             f"（{samples}），已按能认出的集数统计")
                 except Exception as exc:
                     log(f"入库扫描失败：{exc}")
                 update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],

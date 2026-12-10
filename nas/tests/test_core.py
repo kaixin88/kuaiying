@@ -13,6 +13,7 @@ from unittest import mock
 
 import core
 import jobs
+import maintenance
 
 
 class SearchHandler(BaseHTTPRequestHandler):
@@ -684,6 +685,33 @@ class CloudFetchJobTests(unittest.TestCase):
     def test_fetch_requires_remote_path(self):
         with self.assertRaises(ValueError):
             jobs.start_fetch("quark", "  ", "file", "测试剧")
+
+
+class EpisodeNamingTests(unittest.TestCase):
+    """网盘里一堆视频只认出 1 集时，问题通常出在文件名里的集数写法。"""
+
+    def test_title_glued_episode_is_recognized(self):
+        for name, expected in [
+            ("后会有期.01.2160p.mkv", 1),
+            ("后会有期 12.mp4", 12),
+            ("后会有期01.mkv", 1),
+            ("后会友期.05.1080p.WEB-DL.mp4", 5),
+            ("后会友期.EP07.2160p.mkv", 7),
+            ("后会有期 1080p 08.mkv", 8),
+            ("后会有期 第08集.mp4", 8),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual((maintenance._episode(name) or (0, 0))[1], expected)
+
+    def test_resolution_year_and_codec_are_not_episodes(self):
+        for name in ["后会有期.2026.1080p.mkv", "后会有期.2026.2160p.HDR.mkv",
+                     "后会有期 4K.mkv", "后会有期 10bit.mkv"]:
+            with self.subTest(name=name):
+                self.assertIsNone(maintenance._episode(name))
+
+    def test_season_and_episode_keeps_season(self):
+        self.assertEqual(maintenance._episode("后会有期.S01E01.2160p.mkv"), (1, 1, True))
+        self.assertEqual(maintenance._season_hint("后会有期 S02/08.mkv"), 2)
 
 
 if __name__ == "__main__":

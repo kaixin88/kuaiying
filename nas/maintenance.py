@@ -34,6 +34,26 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s._·・:：\-]+", "", value)
 
 
+_RESOLUTION_NUMBERS = {360, 480, 540, 576, 720, 1080, 1440, 2160, 4320}
+
+
+def _is_noise_number(value: str, match: re.Match) -> bool:
+    """分辨率、年份、编码这类数字不能当成集数：2160p / 1080 / 2026 / H265。"""
+    number = int(match.group(0))
+    tail = value[match.end():match.end() + 4].lower()
+    if tail.startswith(("p", "i", "bit", "k", "fps", "hz", "ch")):
+        return True
+    if number in _RESOLUTION_NUMBERS:
+        return True
+    if len(match.group(0)) == 4 and 1900 <= number <= 2099:
+        return True
+    if match.start() > 0:
+        prev = value[match.start() - 1]
+        if prev.isascii() and prev.isalpha():
+            return True
+    return False
+
+
 def _episode(name: str) -> tuple[int, int, bool] | None:
     """返回 (季, 集, 是否文件名里明确写了季)。"""
     value = str(name or "")
@@ -53,6 +73,14 @@ def _episode(name: str) -> tuple[int, int, bool] | None:
     match = re.match(r"^\s*(\d{1,4})(?:[\s._-]|$)", value)
     if match and 0 < int(match.group(1)) < 1000:
         return 1, int(match.group(1)), False
+    # 剧名后面紧跟集数（中文剧名最常见）：后会有期.01.2160p.mkv / 后会有期 12.mp4 / 后会有期01.mkv
+    # 只取第一个不是分辨率、年份、编码的数字，避免把 2160p、2026 当成集数。
+    for item in re.finditer(r"(?<!\d)\d{1,4}(?!\d)", value):
+        if _is_noise_number(value, item):
+            continue
+        number = int(item.group(0))
+        if 0 < number < 1000:
+            return 1, number, False
     return None
 
 

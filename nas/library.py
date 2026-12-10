@@ -61,10 +61,10 @@ def _walk(client: QuarkClient, folder_id: str, prefix: str, depth: int,
                           "size": int(item.get("size") or 0)})
 
 
-def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], list[dict], bool, list[dict]]:
-    """返回视频文件、目录、是否扫到目标目录、可清理的非视频文件。"""
+def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], list[dict], bool, list[dict], list[str]]:
+    """返回视频文件、目录、是否扫到目标目录、可清理的非视频文件、没认出集数的文件名样例。"""
     if (sub.get("target_drive") or cfg.get("target_drive")) != "quark":
-        return [], [], False, []
+        return [], [], False, [], []
     qualities = []
     try:
         qualities = json.loads(sub.get("qualities_json") or "[]")
@@ -72,7 +72,7 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
         pass
     qualities = qualities or list(cfg.get("qualities") or [])
     root = str(cfg.get("save_root") or "/快影自动追剧").strip("/")
-    found, all_dirs, junk, ok = [], [], [], False
+    found, all_dirs, junk, ok, unknown = [], [], [], False, []
     for quality in qualities:
         folder_name = f"{sub['title']} {quality}".strip()
         path = f"/{root}/{folder_name}"
@@ -91,6 +91,7 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
                 continue
             episode = maintenance._episode(item["name"])
             if not episode:
+                unknown.append(item["name"])
                 continue
             season, number, explicit = episode
             if not explicit:
@@ -98,7 +99,7 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
             item.update({"season": season, "episode": number, "quality": quality,
                          "path": item["relative"], "location": "cloud", "drive": "quark"})
             found.append(item)
-    return found, all_dirs, ok, junk
+    return found, all_dirs, ok, junk, unknown
 
 
 def _dedupe(files: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -194,7 +195,7 @@ def _walk_baidu(client, path: str, prefix: str, depth: int,
                           "size": int(item.get("size") or 0)})
 
 
-def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[dict], bool, list[dict]]:
+def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[dict], bool, list[dict], list[str]]:
     qualities = []
     try:
         qualities = json.loads(sub.get("qualities_json") or "[]")
@@ -202,7 +203,7 @@ def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[di
         pass
     qualities = qualities or list(cfg.get("qualities") or [])
     root = str(cfg.get("save_root") or "/快影自动追剧").strip("/")
-    found, all_dirs, junk, ok = [], [], [], False
+    found, all_dirs, junk, ok, unknown = [], [], [], False, []
     for quality in qualities:
         # 和转存脚本保持同一套目录名：非法字符替换成空格。
         folder_name = re.sub(r'[\\/:*?"<>|]+', " ", f"{sub['title']} {quality}").strip()
@@ -225,6 +226,7 @@ def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[di
                 continue
             episode = maintenance._episode(item["name"])
             if not episode:
+                unknown.append(item["name"])
                 continue
             season, number, explicit = episode
             if not explicit:
@@ -232,7 +234,7 @@ def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[di
             item.update({"season": season, "episode": number, "quality": quality,
                          "path": item["relative"], "location": "cloud", "drive": "baidu"})
             found.append(item)
-    return found, all_dirs, ok, junk
+    return found, all_dirs, ok, junk, unknown
 
 
 def _prune_baidu(client, dirs: list[dict], root: str) -> int:
@@ -359,12 +361,12 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     if drive == "baidu":
         client = _baidu_client()
         if client:
-            cloud, dirs, cloud_ok, junk = _scan_cloud_baidu(sub, cfg, client)
+            cloud, dirs, cloud_ok, junk, unknown = _scan_cloud_baidu(sub, cfg, client)
         else:
-            cloud, dirs, cloud_ok, junk = [], [], False, []
+            cloud, dirs, cloud_ok, junk, unknown = [], [], False, [], []
     else:
         client = _client() if drive == "quark" else None
-        cloud, dirs, cloud_ok, junk = _scan_cloud(sub, cfg, client) if client else ([], [], False, [])
+        cloud, dirs, cloud_ok, junk, unknown = _scan_cloud(sub, cfg, client) if client else ([], [], False, [], [])
     duplicates = []
     if cloud:
         cloud, duplicates = _dedupe(cloud)
@@ -393,7 +395,8 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     except Exception:
         pass
     return {"cloud": cloud_count, "local": local_count, "duplicates": len(duplicates),
-            "removed": removed, "cloud_ok": cloud_ok}
+            "removed": removed, "cloud_ok": cloud_ok,
+            "unrecognized": len(unknown), "unrecognized_samples": unknown[:3]}
 
 
 def detail(sub_id: int, refresh: bool = True, prune: bool = False) -> dict:
