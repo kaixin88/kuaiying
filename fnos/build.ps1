@@ -1,5 +1,6 @@
 param(
     [switch]$Signed,
+    [switch]$SkipTests,
     [string]$Key = "",
     [string]$Cert = ""
 )
@@ -9,6 +10,23 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Stage = Join-Path $PSScriptRoot "build\KuaiyingAuto"
 $Dist = Join-Path $Root "dist"
 $Fnpack = Join-Path $Root ".fnos\fnpack.exe"
+
+# 0. 打包前跑测试：老用户从低版本升级（旧库补列、旧配置补默认值）必须有回归保护，
+#    测试不过直接中止，不允许把可能升不上去的包发出去。
+if (-not $SkipTests) {
+    $Python = Join-Path $Root "nas\.venv\Scripts\python.exe"
+    if (-not (Test-Path $Python)) {
+        throw "缺少测试用 Python：$Python（临时跳过可加 -SkipTests）"
+    }
+    Write-Output "Running tests before packing..."
+    Push-Location (Join-Path $Root "nas")
+    try {
+        & $Python -m unittest discover -s tests -q
+        if ($LASTEXITCODE -ne 0) { throw "测试未通过，已中止打包（先修好升级兼容或功能问题）" }
+    } finally {
+        Pop-Location
+    }
+}
 
 if (-not (Test-Path $Fnpack)) { throw "缺少 fnpack.exe，请先下载到 .fnos\fnpack.exe" }
 foreach ($arch in @("amd64", "arm64")) {

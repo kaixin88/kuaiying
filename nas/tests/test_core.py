@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import gc
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -518,6 +519,85 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(core.load_config()["download_threads"], 1)
         core.save_config({"download_threads": "abc"})
         self.assertEqual(core.load_config()["download_threads"], 4)
+
+    def test_old_database_upgrades_without_losing_data(self):
+        """老用户从旧版本升级：旧库缺新列时自动补齐，已有数据不能丢。"""
+        if core.DB_FILE.exists():
+            core.DB_FILE.unlink()
+        old = sqlite3.connect(core.DB_FILE)
+        old.executescript("""
+        CREATE TABLE subscriptions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL UNIQUE,
+          enabled INTEGER NOT NULL DEFAULT 1, qualities_json TEXT, target_drive TEXT,
+          last_run_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE subscription_files (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id INTEGER NOT NULL,
+          location TEXT NOT NULL, drive TEXT NOT NULL DEFAULT '', path TEXT NOT NULL,
+          name TEXT NOT NULL, season INTEGER NOT NULL DEFAULT 1, episode INTEGER NOT NULL DEFAULT 0,
+          quality TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0,
+          seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(subscription_id,location,path)
+        );
+        CREATE TABLE resources (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id INTEGER NOT NULL,
+          signature TEXT NOT NULL, pan_type TEXT NOT NULL, share_url TEXT NOT NULL,
+          passcode TEXT NOT NULL DEFAULT '', raw_title TEXT NOT NULL DEFAULT '', quality TEXT,
+          coverage_json TEXT NOT NULL DEFAULT '[]', availability TEXT NOT NULL DEFAULT 'active',
+          last_checked_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(subscription_id,signature)
+        );
+        CREATE TABLE activity (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE transfer_jobs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, raw_title TEXT NOT NULL DEFAULT '',
+          quality TEXT, source_pan TEXT NOT NULL, source_url TEXT NOT NULL,
+          source_passcode TEXT NOT NULL DEFAULT '', target_drive TEXT NOT NULL, action TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'queued', own_url TEXT NOT NULL DEFAULT '',
+          own_passcode TEXT NOT NULL DEFAULT '', remote_folder TEXT NOT NULL DEFAULT '',
+          download_root TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '',
+          cleanup_requested INTEGER NOT NULL DEFAULT 0,
+          cleanup_status TEXT NOT NULL DEFAULT 'not_requested',
+          progress INTEGER NOT NULL DEFAULT 0, downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+          total_bytes INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '',
+          error TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO subscriptions(title, qualities_json, target_drive)
+          VALUES ('老剧', '["1080p"]', 'quark');
+        INSERT INTO subscription_files(subscription_id, location, drive, path, name, season, episode)
+          VALUES (1, 'cloud', 'quark', '/快影自动追剧/S01E01.mp4', 'S01E01.mp4', 1, 1);
+        INSERT INTO resources(subscription_id, signature, pan_type, share_url, raw_title, quality)
+          VALUES (1, 'quark:old', 'quark', 'https://pan.quark.cn/s/old', '老剧 1080p 更新至5集', '1080p');
+        INSERT INTO activity(message) VALUES ('旧版本留下的运行记录');
+        """)
+        old.commit()
+        old.close()
+
+        db = core.db_connect()  # 打开旧库，应自动补列
+        sub = db.execute("SELECT * FROM subscriptions WHERE title='老剧'").fetchone()
+        self.assertIsNotNone(sub)
+        self.assertEqual(sub["douban_id"], "")
+        self.assertEqual(sub["episode_total"], 0)
+        self.assertEqual(sub["qualities_json"], '["1080p"]')
+        files = db.execute("SELECT COUNT(*) n FROM subscription_files").fetchone()["n"]
+        self.assertEqual(files, 1)
+        resource = db.execute("SELECT * FROM resources").fetchone()
+        self.assertIsNone(resource["transferred_at"])
+        self.assertEqual(resource["source_label"], "")
+        self.assertEqual(resource["file_count"], 0)
+        self.assertEqual(db.execute("SELECT COUNT(*) n FROM activity").fetchone()["n"], 1)
+        job_columns = {row["name"] for row in db.execute("PRAGMA table_info(transfer_jobs)")}
+        for name in ("source_label", "cancel_requested", "subscription_id"):
+            self.assertIn(name, job_columns)
+        # 升级后的库要能被正常读取和写回
+        subs = [row for row in core.list_subscriptions() if row["title"] == "老剧"]
+        self.assertEqual(len(subs), 1)
+        core.remove_subscription(subs[0]["id"])
+        self.assertEqual(db.execute("SELECT COUNT(*) n FROM subscriptions").fetchone()["n"], 0)
 
     def test_first_authorized_drive_becomes_default_receiver(self):
         core.remember_first_drive("baidu")
