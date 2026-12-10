@@ -283,3 +283,6 @@
 .tag.warn{background:#fff4e5;color:#b54708}
 .empty .soft{margin-top:16px}
 .empty .follow-guide-sub{margin:10px auto 0;max-width:520px;font-size:12px;line-height:1.6}
+.load-more{text-align:center;margin:16px 0 6px}
+.load-more .soft{padding:10px 26px}
+.load-more p{margin:8px 0 0;font-size:12px}

@@ -5,6 +5,7 @@ let KEY=new URLSearchParams(location.search).get('key')||localStorage.getItem('k
 if(new URLSearchParams(location.search).get('key')){localStorage.setItem('kuaiying_key',KEY);history.replaceState({},'',location.pathname+location.hash)}
 let appState={config:{},auth:{},jobs:[],subscriptions:[],activity:[]};
 let doubanResults=[],searchResults=[],searchDrives=[],searchTitle='',searchCleanMeta={},panFilter='all',taskFilter='all',activeTab='search',searchSeq=0,
+    resultPage=1,resultTotal=0,resultHasMore=false,loadMoreBusy=false,
     authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,storageInfo=null,
     settingsTab=localStorage.getItem('kuaiying_settings_tab')||'auth';
 if(!['basic','follow','ai','aiControl','cleanup','auth'].includes(settingsTab))settingsTab='auth';
@@ -195,6 +196,7 @@ $('searchForm').onsubmit=async e=>{
   const title=$('q').value.trim();if(!title)return;
   const seq=++searchSeq;
   searchTitle=title;doubanResults=[];searchResults=[];searchDrives=[];searchCleanMeta={};panFilter='all';
+  resultPage=1;resultTotal=0;resultHasMore=false;loadMoreBusy=false;
   $('welcome').classList.add('hidden');$('resultArea').classList.add('hidden');$('searchLoading').classList.remove('hidden');$('searchBtn').disabled=true;
   searchStartedAt=Date.now();setLoading('正在搜索豆瓣…');
   clearInterval(searchTicker);searchTicker=setInterval(pollVerifyProgress,1000);
@@ -224,6 +226,7 @@ $('searchForm').onsubmit=async e=>{
     const fullReq=api('/api/search/resources',{method:'POST',body:{title}}).then(res=>{
       if(seq!==searchSeq)return;
       fullDone=true;searchDrives=res.drives||searchDrives;searchCleanMeta=res.clean_meta||{};
+      resultPage=res.page||1;resultTotal=res.total||0;resultHasMore=!!res.has_more;
       setLoading('片源已返回，正在整理并校验…');
       if((res.results||[]).length){
         searchResults=mergeResourceResults(searchResults,res.results);
@@ -235,7 +238,7 @@ $('searchForm').onsubmit=async e=>{
       }
     }).catch(err=>{
       if(seq!==searchSeq)return;
-      fullDone=true;
+      fullDone=true;resultHasMore=false;
       if(searchResults.length){fullNote='网盘资源补全失败，先展示已找到的快搜片源'}
       else{fullNote=err.message||'网盘资源搜索失败'}
     });
@@ -323,7 +326,11 @@ function renderResults(note=''){
   if(clean.ai?.used)bits.push(`AI 清洗剔除 ${clean.ai.dropped} 条`);
   else if(clean.ai?.error)bits.push('AI 清洗失败，已用本地规则');
   const cleanText=bits.length?` · ${bits.join(' · ')}`:'';
-  $('resultCount').textContent=(note||(searchResults.length?`${scope}校验后可用的共 ${searchResults.length} 条`:'没有可展示的资源'))+cleanText;
+  const shown=searchResults.length,totalText=resultTotal>shown?`已显示 ${shown} / 候选共 ${resultTotal} 条`:`共 ${shown} 条`;
+  $('resultCount').textContent=note||(searchResults.length?`${scope}${totalText}`:'没有可展示的资源')+cleanText;
+  const pager=!items.length?'':(resultHasMore
+    ? `<div class="load-more"><button class="soft" data-load-more="1" ${loadMoreBusy?'disabled':''}>${loadMoreBusy?'正在加载…':'加载更多'}</button><p class="muted">${totalText}，每页 20 条，点一次多一页，翻到底就全了</p></div>`
+    : (resultPage>1?`<div class="load-more"><span class="muted">已经到底了，${totalText}</span></div>`:''));
   $('results').innerHTML=items.map(x=>{
     const tags=[`<span class="tag">${PAN[x.pan]?.name||esc(x.pan)}</span>`,`<span class="tag quality">${esc(x.quality||'清晰度未知')}</span>`];
     if(x.source_label)tags.push(`<span class="tag source ${x.source==='kuaisou'?'kuaisou':''}">${esc(x.source_label)}</span>`);
@@ -334,13 +341,36 @@ function renderResults(note=''){
     if(x.size_bytes)tags.push(`<span class="tag">${bytes(x.size_bytes)}</span>`);
     const canUse=!searchDrives.length||searchDrives.includes(x.pan);
     const actions=canUse?`<div class="result-actions"><button class="soft" data-id="${x.id}" data-action="transfer">转存</button><button class="primary" data-id="${x.id}" data-action="download">下载到 NAS</button></div>`:`<div class="result-actions"><span class="muted">未授权${PAN[x.pan]?.name||esc(x.pan)}，到设置授权后可转存</span></div>`;
-    return `<article class="result-card"><a class="result-main" href="${esc(x.share_url)}" target="_blank" rel="noopener noreferrer" title="打开原分享"><span class="pan-logo ${esc(x.pan)}">${PAN[x.pan]?.short||'盘'}</span><div class="result-info"><h3>${esc(x.raw_title||x.title)}</h3><div class="tags">${tags.join('')}</div></div><span class="open-hint">查看 ↗</span></a>${actions}</article>`}).join('');
+    return `<article class="result-card"><a class="result-main" href="${esc(x.share_url)}" target="_blank" rel="noopener noreferrer" title="打开原分享"><span class="pan-logo ${esc(x.pan)}">${PAN[x.pan]?.short||'盘'}</span><div class="result-info"><h3>${esc(x.raw_title||x.title)}</h3><div class="tags">${tags.join('')}</div></div><span class="open-hint">查看 ↗</span></a>${actions}</article>`}).join('')+pager;
   $('noFiltered').classList.toggle('hidden',items.length>0||!searchResults.length);
   $('resourceEmpty').classList.toggle('hidden',!!searchResults.length);
   if(!searchResults.length)$('resourceEmpty').innerHTML=`<b>暂时没有可用片源</b><p>${esc(note||'失效的链接不会展示。可以换个关键词，或到设置里授权更多网盘、调整清晰度。')}</p><button class="soft" data-show-all="1">搜不到？直接放出全部结果</button><p class="follow-guide-sub">会跳过片名匹配、清晰度过滤和链接验活，把搜索源里的原始命中全列出来，自己挑。</p>`;
   const allBtn=$('resourceEmpty').querySelector('[data-show-all]');
   if(allBtn)allBtn.onclick=()=>showAllResults(allBtn);
+  const moreBtn=$('results').querySelector('[data-load-more]');
+  if(moreBtn)moreBtn.onclick=()=>loadMore(moreBtn);
   $('results').querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>quickAction(b.dataset.id,b.dataset.action,b));
+}
+async function loadMore(button){
+  const title=searchTitle;if(!title||loadMoreBusy)return;
+  loadMoreBusy=true;button.disabled=true;button.textContent='正在校验下一批…';
+  const keepQuality=$('filterQuality')?.value||'all',keepPan=panFilter;
+  try{
+    const res=await api('/api/search/resources/more',{method:'POST',body:{title,page:resultPage+1}});
+    resultPage=res.page||resultPage+1;resultTotal=res.total||resultTotal;resultHasMore=!!res.has_more;
+    const rows=res.results||[];
+    if(rows.length)searchResults=mergeResourceResults(searchResults,rows);
+    loadMoreBusy=false;
+    buildFilters();
+    if($('filterQuality')&&[...$('filterQuality').options].some(o=>o.value===keepQuality))$('filterQuality').value=keepQuality;
+    panFilter=[...$('panFilters').children].some(b=>b.dataset.pan===keepPan)?keepPan:'all';
+    $('panFilters').querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.pan===panFilter));
+    renderResults(rows.length?'':`这一页都失效或重复了，${resultHasMore?'可以继续加载':'已经到底'}`);
+    if(!rows.length&&resultHasMore)toast('这一页都失效了，再点一次加载更多');
+  }catch(err){
+    loadMoreBusy=false;toast(err.message,true);
+    button.disabled=false;button.textContent='加载更多';
+  }
 }
 async function showAllResults(button){
   const title=searchTitle;if(!title)return;
@@ -353,10 +383,11 @@ async function showAllResults(button){
       toast(res.resource_error||'搜索源里也没有任何命中，只能换个名字再试',true);
       button.disabled=false;button.textContent=old;return;
     }
+    resultPage=res.page||1;resultTotal=res.total||0;resultHasMore=!!res.has_more;
     searchResults=mergeResourceResults(rows,searchResults);
     buildFilters();
-    renderResults(`已放出全部 ${searchResults.length} 条原始命中：没按片名和清晰度过滤，也没验活，失效的自己跳过`);
-    toast(`已列出 ${searchResults.length} 条原始命中`);
+    renderResults(`已放出全部 ${resultTotal} 条原始命中：没按片名和清晰度过滤，也没验活，失效的自己跳过`);
+    toast(`已列出 ${resultTotal} 条原始命中，翻页继续看`);
   }catch(err){toast(err.message,true);button.disabled=false;button.textContent=old}
 }
 async function quickAction(id,action,button){

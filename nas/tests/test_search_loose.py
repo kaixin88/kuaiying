@@ -18,6 +18,31 @@ class TitleCoreTests(unittest.TestCase):
         # 「电影」单独成词才是类型词，出现在片名里不能被拆掉。
         self.assertEqual(core.title_core("电影往事")[0], "电影往事")
 
+    def test_variants_fall_back_to_text_before_space(self):
+        # 类型词不在词表里也认：空格前那段就是片名。
+        self.assertEqual(core.title_variants("逆徒 古风仙侠双男主"), ["逆徒 古风仙侠双男主", "逆徒"])
+        self.assertEqual(core.title_variants("逆徒 漫剧"), ["逆徒 漫剧", "逆徒"])
+        self.assertEqual(core.title_variants("逆徒"), ["逆徒"])
+        self.assertEqual(core.title_variants("逆 徒"), ["逆 徒"])
+
+    def test_few_results_triggers_relaxed_query(self):
+        cfg = {"kuaisou_enabled": False,
+               "internal_search_services": [{"url": "http://pansou.local"}],
+               "search_services": [], "request_timeout": 5,
+               "source_drives": ["quark"], "qualities": ["1080p"]}
+        payload = {"data": {"merged_by_type": {"quark": [
+            {"note": "逆徒 全 62 集 1080p", "url": "https://pan.quark.cn/s/hit"}]}}}
+        empty = {"data": {"merged_by_type": {}}}
+        with mock.patch.object(core, "http_json", side_effect=[empty, payload]) as http:
+            rows = core.aggregate_search("逆徒 古风仙侠双男主", cfg)
+        self.assertEqual(len(rows), 1)
+        # 第一轮原串没结果，第二轮才用空格前的「逆徒」
+        self.assertIn("kw=%E9%80%86%E5%BE%92&", http.call_args_list[1].args[0])
+
+    def test_type_word_inside_name_is_kept(self):
+        # 「电影」单独成词才是类型词，出现在片名里不能被拆掉。
+        self.assertEqual(core.title_core("电影往事")[0], "电影往事")
+
 
 def _pansou_payload(*notes):
     return {"data": {"merged_by_type": {"quark": [

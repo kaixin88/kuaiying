@@ -6,6 +6,7 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import secrets
 import sys
 import threading
@@ -28,6 +29,11 @@ STATIC = BASE_DIR / "static"
 TOKEN_FILE = core.DATA_DIR / "ui-token.txt"
 SEARCH_CACHE = {}
 SEARCH_LOCK = threading.Lock()
+# 每次搜索的完整候选池，供「加载更多」翻页；不落盘，重启即清空。
+SEARCH_POOLS = {}
+POOL_LOCK = threading.Lock()
+PAGE_SIZE = 20
+POOL_MAX_ROWS = 300
 VERIFY_CACHE = {}
 VERIFY_LOCK = threading.Lock()
 VERIFY_PROGRESS = {}   # 片名 -> [已校验, 总数, 是否结束]
@@ -186,6 +192,51 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
                 "checked_at": candidate.get("checked_at") or ""})
     return result
 
+
+def _pool_key(title: str) -> str:
+    return re.sub(r"\s+", "", str(title or "")).lower()
+
+
+def pool_store(title: str, rows: list[dict], verify: bool) -> int:
+    """把一次搜索的全部候选存进池子，返回可用总条数（超过上限只留前 300 条）。"""
+    rows = [x for x in rows if x.get("pan_type")][:POOL_MAX_ROWS]
+    now = time.time()
+    with POOL_LOCK:
+        for key in [k for k, v in SEARCH_POOLS.items() if now - v["ts"] > 3600]:
+            SEARCH_POOLS.pop(key, None)
+        SEARCH_POOLS[_pool_key(title)] = {"rows": rows, "verify": verify, "ts": now,
+                                          "total": len(rows)}
+    return len(rows)
+
+
+def pool_page(title: str, page: int) -> tuple[list[dict], dict]:
+    """按页取候选；验活模式下空页自动往后翻，最多连翻 3 页，避免一整页全失效。"""
+    with POOL_LOCK:
+        pool = SEARCH_POOLS.get(_pool_key(title))
+        if pool:
+            pool["ts"] = time.time()
+    if not pool:
+        raise ValueError("搜索结果已过期，请重新搜索后再加载更多")
+    cfg = core.load_config()
+    page = max(1, int(page))
+    total = pool["total"]
+    result: list[dict] = []
+    for _ in range(3):
+        start = (page - 1) * PAGE_SIZE
+        rows = pool["rows"][start:start + PAGE_SIZE]
+        if not rows:
+            break
+        result = build_search_results(rows, cfg, verify=pool["verify"], filter_quality=False,
+                                      limit=PAGE_SIZE, progress_key=title if pool["verify"] else "")
+        if not pool["verify"]:
+            for row in result:
+                row["unverified"] = True
+        has_more = start + PAGE_SIZE < total
+        if result or not has_more:
+            break
+        page += 1
+    has_more = (page - 1) * PAGE_SIZE + PAGE_SIZE < total
+    return result, {"page": page, "total": total, "page_size": PAGE_SIZE, "has_more": has_more}
 
 def storage_overview() -> dict:
     """列出当前进程能看到、且可能用于下载的目录；不执行任何授权。"""
@@ -380,11 +431,11 @@ class Handler(BaseHTTPRequestHandler):
                 douban, douban_error = [], ""
                 try:
                     douban = core.douban_search(title)
-                    # 「逆徒 漫剧」这种带类型词的写法豆瓣搜不到，剥掉类型词再搜一轮。
-                    if not douban:
-                        plain = core.title_core(title)[0]
-                        if plain and plain != title:
-                            douban = core.douban_search(plain)
+                    # 「逆徒 漫剧」这种「片名 + 类型」的写法豆瓣搜不到，退到空格前的片名再搜。
+                    for variant in core.title_variants(title)[1:]:
+                        if douban:
+                            break
+                        douban = core.douban_search(variant)
                 except Exception as exc:
                     douban_error = f"豆瓣搜索暂时不可用：{exc}"
                 core.log_activity(f"网页搜索豆瓣：{title}，{len(douban)} 条")
@@ -424,15 +475,25 @@ class Handler(BaseHTTPRequestHandler):
                                "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
                     return
                 clean_meta = {}
+                page_meta = {"page": 1, "total": 0, "page_size": PAGE_SIZE, "has_more": False}
                 try:
                     items, clean_meta = core.aggregate_search(title, search_cfg, True, include_fast=True)
-                    result = build_search_results(items, cfg, progress_key=title)
+                    pool_store(title, items, verify=True)
+                    result, page_meta = pool_page(title, 1)
                     resource_error = ""
                 except Exception as exc:
                     result, resource_error = [], str(exc)
-                core.log_activity(f"网页搜索资源：{title}，可用 {len(result)} 条")
+                core.log_activity(f"网页搜索资源：{title}，本轮 {len(result)} 条 / 共 {page_meta['total']} 条")
                 self.json({"ok": True, "title": title, "results": result, "drives": drives,
-                           "resource_error": resource_error, "clean_meta": clean_meta})
+                           "resource_error": resource_error, "clean_meta": clean_meta, **page_meta})
+            elif route == "/api/search/resources/more":
+                title = str(data.get("title") or "").strip()
+                if not title:
+                    raise ValueError("请输入剧名或影片名")
+                page = int(data.get("page") or 2)
+                result, page_meta = pool_page(title, page)
+                core.log_activity(f"网页加载更多：{title} 第 {page_meta['page']} 页，{len(result)} 条")
+                self.json({"ok": True, "title": title, "results": result, **page_meta})
             elif route == "/api/search/resources/all":
                 # 「搜不到」时的兜底：不按片名、清晰度过滤，也不验活，把原始命中全倒出来。
                 title = str(data.get("title") or "").strip()
@@ -443,17 +504,16 @@ class Handler(BaseHTTPRequestHandler):
                 search_cfg = dict(cfg)
                 search_cfg["source_drives"] = drives
                 resource_error = ""
+                page_meta = {"page": 1, "total": 0, "page_size": PAGE_SIZE, "has_more": False}
                 try:
                     rows = core.all_results(title, search_cfg)
-                    result = build_search_results(rows, cfg, verify=False,
-                                                  filter_quality=False, limit=60)
-                    for row in result:
-                        row["unverified"] = True
+                    pool_store(title, rows, verify=False)
+                    result, page_meta = pool_page(title, 1)
                 except Exception as exc:
                     result, resource_error = [], str(exc)
-                core.log_activity(f"网页放出全部结果：{title}，{len(result)} 条")
+                core.log_activity(f"网页放出全部结果：{title}，共 {page_meta['total']} 条")
                 self.json({"ok": True, "title": title, "results": result, "drives": drives,
-                           "resource_error": resource_error})
+                           "resource_error": resource_error, **page_meta})
             elif route == "/api/jobs":
                 search_id = str(data.get("id") or "")
                 with SEARCH_LOCK:

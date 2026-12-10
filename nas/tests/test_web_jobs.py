@@ -211,6 +211,31 @@ class WebTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["quality"], "480p")
         self.assertTrue(result["results"][0]["unverified"])
 
+    def test_search_pages_with_load_more(self):
+        candidates = [{"title": "测试剧", "raw_title": f"测试剧 {i:02d} 1080p", "quality": "1080p",
+                       "pan_type": "quark", "share_url": f"https://pan.quark.cn/s/p{i}",
+                       "passcode": "", "coverage": [], "size_bytes": 0, "file_count": 1}
+                      for i in range(45)]
+        with mock.patch.object(core, "aggregate_search", return_value=(candidates, {})), \
+             mock.patch.object(core, "douban_search", return_value=[]):
+            _, first = self.request("/api/search/resources", "POST", {"title": "测试剧"})
+            self.assertEqual(len(first["results"]), 20)
+            self.assertEqual(first["total"], 45)
+            self.assertTrue(first["has_more"])
+            _, second = self.request("/api/search/resources/more", "POST",
+                                     {"title": "测试剧", "page": 2})
+            self.assertEqual(len(second["results"]), 20)
+            self.assertTrue(second["has_more"])
+            _, third = self.request("/api/search/resources/more", "POST",
+                                    {"title": "测试剧", "page": 3})
+            self.assertEqual(len(third["results"]), 5)
+            self.assertFalse(third["has_more"])
+        # 池子被清掉（服务重启/过了一小时）后再翻页要明确报过期，而不是给空列表。
+        web.SEARCH_POOLS.clear()
+        with self.assertRaises(urllib.error.HTTPError) as expired:
+            self.request("/api/search/resources/more", "POST", {"title": "测试剧", "page": 2})
+        self.assertEqual(expired.exception.code, 400)
+
     def test_logout_only_clears_selected_drive(self):
         core.save_drive_cookie("baidu", "BDUSS=test-baidu")
         _, result = self.request("/api/auth/logout", "POST", {"pan": "quark", "confirm": True})

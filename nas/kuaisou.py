@@ -225,7 +225,6 @@ def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dic
     title = str(title or "").strip()
     douban_id = str(douban_id or "").strip()
     cfg = cfg or {}
-    title = core.title_core(title)[0] or title
     ttl = int(cfg.get("kuaisou_cache_seconds") or 600)
     key = f"item:{douban_id}" if douban_id else f"search:{_norm_title(title)}"
     cached = _cache_get(key)
@@ -241,19 +240,22 @@ def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dic
             elif item and not title:
                 candidates = _collect(item)
         if not candidates and title:
-            wanted = _norm_title(title)
             limit = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
-            entries = [x for x in _search_catalog(title, cfg)
-                       if x.get("has_resources") or int(x.get("resource_count") or 0)]
-            # 先精确同名，取不到再放宽成包容匹配，避免「逆徒 漫剧」这种写法直接 0 条。
-            picks = [x for x in entries if _norm_title(x.get("title") or "") == wanted]
-            if not picks:
-                picks = [x for x in entries if _title_hit(x.get("title") or "", wanted)][:limit]
-            for entry in picks[:limit]:
-                item = _item(str(entry.get("douban_id") or ""), cfg) if entry.get("douban_id") else None
-                if item:
-                    candidates.extend(_collect(item))
-                if len(candidates) >= limit * 3:
+            # 从严格到宽松：「逆徒 漫剧」→「逆徒」，逐个查目录，哪个先出结果就用哪个。
+            for query in core.title_variants(title):
+                wanted = _norm_title(query)
+                entries = [x for x in _search_catalog(query, cfg)
+                           if x.get("has_resources") or int(x.get("resource_count") or 0)]
+                picks = [x for x in entries if _norm_title(x.get("title") or "") == wanted]
+                if not picks:
+                    picks = [x for x in entries if _title_hit(x.get("title") or "", wanted)][:limit]
+                for entry in picks[:limit]:
+                    item = _item(str(entry.get("douban_id") or ""), cfg) if entry.get("douban_id") else None
+                    if item:
+                        candidates.extend(_collect(item))
+                    if len(candidates) >= limit * 3:
+                        break
+                if candidates:
                     break
     except KuaiSouError:
         raise

@@ -714,6 +714,25 @@ def title_core(title: str) -> tuple[str, list[str]]:
     return "".join(core) if all(len(x) <= 4 for x in core) else " ".join(core), hints
 
 
+def title_variants(title: str) -> list[str]:
+    """从严格到宽松的查询串：原串 → 剥掉已知类型词 → 空格前的片名。
+
+    用户习惯「片名 + 空格 + 类型」地输入，类型词不一定在我们的词表里，
+    所以空格前那一段也当成候选片名，留给「结果太少」时补搜。
+    """
+    raw = re.sub(r"[\s\u3000]+", " ", str(title or "")).strip()
+    if not raw:
+        return []
+    variants = [raw]
+    core_text = title_core(raw)[0]
+    if core_text and core_text != raw:
+        variants.append(core_text)
+    head = raw.split(" ")[0]
+    if len(raw.split(" ")) > 1 and len(head) >= 2 and head not in variants:
+        variants.append(head)
+    return variants
+
+
 def coverage_of(text: str) -> list[dict]:
     text = re.sub(r"https?://\S+", " ", text or "")
     season_match = re.search(r"(?:第\s*(\d+)\s*季|s(\d{1,2})\b)", text, re.I)
@@ -991,10 +1010,7 @@ def all_results(title: str, cfg: dict) -> list[dict]:
     title = str(title or "").strip()
     if not title:
         return []
-    queries = [title]
-    core_text = title_core(title)[0]
-    if core_text and core_text != title:
-        queries.append(core_text)
+    queries = title_variants(title)
     found: dict[str, dict] = {}
     if cfg.get("kuaisou_enabled", True):
         try:
@@ -1015,7 +1031,7 @@ def all_results(title: str, cfg: dict) -> list[dict]:
                 continue
     rows = list(found.values())
     rows.sort(key=lambda x: (-int(x.get("file_count") or 0), -int(x.get("size_bytes") or 0)))
-    return rows[:60]
+    return rows[:300]
 
 
 def _dedupe_key(row: dict) -> tuple:
@@ -1083,11 +1099,9 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             kuaisou_error = str(exc)
             errors.append(f"快搜源: {exc}")
             log(f"快搜源不可用，回退 Pansou：{exc}")
-    # 用户把类型词一起打进搜索框时，先用原串查一轮，再用剥掉类型词的片名补一轮。
-    queries = [title]
-    plain = title_core(title)[0]
-    if plain and plain != title:
-        queries.append(plain)
+    # 「片名 + 空格 + 类型」是常见写法：先用原串查，结果太少再用空间前的片名补搜。
+    variants = title_variants(title)
+    plain = variants[1] if len(variants) > 1 else title
     services = []
     seen_services = set()
     for service in list(cfg.get("internal_search_services") or []) + list(cfg.get("search_services") or []):
@@ -1096,20 +1110,23 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             continue
         seen_services.add(service_key)
         services.append(service)
-    for service in services:
-        for query in queries:
+    for query in variants:
+        for service in services:
             try:
                 rows = search_one(service, query, cfg["source_drives"], int(cfg.get("request_timeout", 25)))
-                for row in rows:
-                    if row["pan_type"] in cfg["source_drives"]:
-                        found.setdefault(row["signature"], row)
             except Exception as exc:  # 单服务失败不阻断后续服务
                 errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
-                break
+                continue
+            for row in rows:
+                if row["pan_type"] in cfg["source_drives"]:
+                    found.setdefault(row["signature"], row)
             available = {r.get("quality") for r in found.values() if r["pan_type"] in cfg["source_drives"]}
             # 快搜开启时始终补查 Pansou，避免快搜只有一两条就提前截断。
             if not (include_fast and cfg.get("kuaisou_enabled", True)) and found and set(cfg["qualities"]).issubset(available):
                 break
+        # 结果够就用原串收工；只有少得可怜时才退到更宽松的片名再查一轮。
+        if len(found) >= MIN_RESULTS_PER_SEARCH:
+            break
     if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
         raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪，且内置快搜未启用")
     if not found and errors:
@@ -1213,6 +1230,8 @@ def authorized_source_drives() -> list[str]:
 
 MAX_FIRST_ROUNDS = 5
 MAX_CANDIDATES_PER_ROUND = 5
+# 一次搜索拿到这么多条就不再用更宽松的关键词补搜；少于这数才把「空格前的片名」当备选再查。
+MIN_RESULTS_PER_SEARCH = 5
 # 没有集数信息的片源（综艺日期命名等）无法判断是否重复，每轮最多再试两条，
 # 优先体积大的（通常是整期合集），避免一口气转一堆重复资源。
 MAX_UNLABELED_PER_ROUND = 2
