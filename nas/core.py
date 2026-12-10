@@ -751,7 +751,7 @@ def _already_covered(item: dict, owned: dict[int, set[int]]) -> bool:
         # 没有集数信息时，只要已经收过文件，就不再冒险重复转存。
         return bool(owned)
     for part in coverage:
-        season = int(part.get("season") or 0)
+        season = int(part.get("season") or 1)
         start = int(part.get("start") or 1)
         end = int(part.get("end") or 0)
         if end >= 999:
@@ -1134,6 +1134,17 @@ def authorized_source_drives() -> list[str]:
 
 
 MAX_FIRST_ROUNDS = 5
+MAX_CANDIDATES_PER_ROUND = 5
+
+
+def _merge_coverage(owned: dict[int, set[int]], item: dict) -> None:
+    """把一条片源声明的集数记进「已覆盖」，避免同一轮里重复提交相同范围。"""
+    for part in item.get("coverage") or coverage_of(item.get("raw_title") or ""):
+        season = int(part.get("season") or 1)
+        start = int(part.get("start") or 1)
+        end = int(part.get("end") or 0)
+        if end >= start > 0:
+            owned.setdefault(season, set()).update(range(start, end + 1))
 
 
 def _owned_episode_count(db: sqlite3.Connection, sub_id: int) -> int:
@@ -1185,6 +1196,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     # 第一次追这部剧时多复检几轮，尽量一次补齐；之后按巡检周期正常补。
     max_rounds = MAX_FIRST_ROUNDS if not last_run else 1
     saved, failed, rounds = 0, 0, 0
+    checked_total = 0
     candidates: list[dict] = []
     active: list[dict] = []
     skipped = last_uncovered = 0
@@ -1209,12 +1221,20 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         else:
             pool.sort(key=candidate_sort_key)
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
+        checked = 0
         for item in pool:
+            # 每轮都要往后翻几条候选，不能只看排序第一的那条。
+            if checked >= MAX_CANDIDATES_PER_ROUND:
+                break
             quality = item.get("quality") or ""
             resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
                                   (sub_id, item["signature"])).fetchone()
             if not resource or resource["transferred_at"]:
                 continue
+            if _already_covered(item, owned):
+                continue  # 这轮已经拿到同范围，或实际入库已覆盖
+            checked += 1
+            checked_total += 1
             if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
                 break
             action = "download" if sub_cfg.get("subscription_save_mode") == "local" else "transfer"
@@ -1233,9 +1253,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                     db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                     db.commit()
                     saved += 1
+                    _merge_coverage(owned, item)
                     record_activity(db, f"{title} {quality}：{note}已提交下载到 NAS（任务 #{job['id']}）")
-                    break
+                    continue
                 except Exception as exc:
+                    db.rollback()
                     failed += 1
                     record_activity(db, f"{title} {quality}：提交本地下载失败：{exc}")
                     continue
@@ -1260,8 +1282,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                 update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
                                     source_label=item.get("source_label") or "",
                                     message=f"网盘端已入库 {cloud_count} 集" if cloud_count else "网盘端已入库")
-                break
+                # 用真实入库结果判断下一条候选，片源缺集时还能继续补
+                owned = _owned_episodes(db, sub_id)
+                continue
             except Exception as exc:
+                db.rollback()  # 转存中途失败时把未提交的写入放掉，避免后面的日志被锁住
                 failed += 1
                 record_activity(db, f"{title} {quality}：转存失败：{exc}")
         rounds = attempt + 1
@@ -1271,7 +1296,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         if total_count and owned_count >= total_count:
             break
     if saved or failed:
-        record_activity(db, f"{title}：本次复检 {rounds} 次，{summary}")
+        record_activity(db, f"{title}：本次复检 {rounds} 次、尝试 {checked_total} 条候选，{summary}")
     elif not active:
         record_activity(db, f"{title}：本轮没有找到可用片源")
     elif skipped and not last_uncovered:

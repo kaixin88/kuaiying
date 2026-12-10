@@ -402,11 +402,13 @@ class CoreTests(unittest.TestCase):
         with mock.patch.object(core, "aggregate_search", return_value=candidates), \
              mock.patch.object(core, "save_to_drive", side_effect=fake_save):
             result = core.run_subscription(row, cfg)
-        # 第一轮转存第 5-12 集，第二轮补第 1-4 集，两轮拼成完整 12 集
+        # 同一轮里会往后翻候选：先转第 5-12 集，再补第 1-4 集，拼成完整 12 集
         self.assertEqual(result["saved"], 2)
-        self.assertGreaterEqual(result["rounds"], 2)
+        self.assertGreaterEqual(result["rounds"], 1)
         self.assertEqual((result["owned"], result["total"]), (12, 12))
-        self.assertIn("本次复检", core.recent_activity(1)[0]["message"])
+        message = core.recent_activity(1)[0]["message"]
+        self.assertIn("尝试 2 条候选", message)
+        self.assertIn("本次复检", message)
         core.remove_subscription(sub_id)
 
     def test_regular_run_checks_only_once(self):
@@ -452,6 +454,40 @@ class CoreTests(unittest.TestCase):
         self.assertIn("缺第 7、8、9、10、11、12 集", summary)
         self.assertIn("片源最多更新到第 6 集", summary)
         self.assertEqual(core._round_summary(db, sub_id, 0, [])[2], "已入库 6 集，暂时没有总集数信息")
+        core.remove_subscription(sub_id)
+
+    def test_first_round_looks_at_five_candidates(self):
+        sub_id = core.add_subscription("太阳雨", ["2160p"], "quark", episode_total=12)
+        row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        candidates = []
+        for index, start in enumerate(range(1, 13, 2), 1):
+            candidates.append({
+                "signature": f"quark:{index}", "pan_type": "quark",
+                "share_url": f"https://pan.quark.cn/s/{index}", "passcode": "",
+                "raw_title": f"太阳雨 2160p 第{start}-{start + 1}集", "quality": "2160p",
+                "coverage": [{"season": 1, "start": start, "end": start + 1}]})
+
+        def fake_save(drive, item, title, cfg):
+            part = item["coverage"][0]
+            db = core.db_connect()
+            for episode in range(int(part["start"]), int(part["end"]) + 1):
+                db.execute("""INSERT OR IGNORE INTO subscription_files(subscription_id,location,drive,path,name,
+                  season,episode,quality,size_bytes) VALUES (?,?,?,?,?,?,?,?,?)""",
+                  (sub_id, "cloud", drive, f"/快影自动追剧/S01E{episode:02d}.mp4",
+                   f"S01E{episode:02d}.mp4", 1, episode, item["quality"], 100))
+            db.commit()
+            return {"drive": drive, "share_url": "", "passcode": "", "folder": "/快影自动追剧"}
+
+        cfg = core.load_config()
+        cfg["verify_links"] = False
+        with mock.patch.object(core, "aggregate_search", return_value=candidates), \
+             mock.patch.object(core, "save_to_drive", side_effect=fake_save):
+            result = core.run_subscription(row, cfg)
+        # 6 条候选各 2 集：第一轮要看 5 条，第二轮补最后 1 条，不能只看排序第一
+        self.assertEqual(result["saved"], 6)
+        self.assertEqual(result["rounds"], 2)
+        self.assertEqual(result["owned"], 12)
+        self.assertIn("尝试 6 条候选", core.recent_activity(1)[0]["message"])
         core.remove_subscription(sub_id)
 
     def test_coverage_label_speaks_plainly(self):
