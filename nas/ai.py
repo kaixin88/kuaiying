@@ -23,6 +23,7 @@ def reset_runtime_state() -> None:
     """测试或多槽切换时清空进程内缓存。"""
     _CACHE.clear()
     _COOLDOWN.clear()
+    _EP_CACHE.clear()
 
 
 def _endpoint(cfg: dict) -> str:
@@ -206,3 +207,76 @@ def clean_candidates(title: str, rows: list[dict], cfg: dict) -> tuple[list[dict
         _COOLDOWN[endpoint] = time.time() + _FAIL_COOLDOWN
         meta["error"] = str(exc)[:240]
         return rows, meta
+
+
+EPISODE_PROMPT = """你是影视文件名解析器。目标作品：{title}
+
+下面是网盘里已经转存、但文件名没写清第几集或第几期的视频文件：
+{names}
+
+请推断每个文件是第几集或第几期（综艺按「期」）：
+- 文件名里的日期（2024-01-05、20240105）不是集数；同一天拆成多个文件时给同一个编号。
+- 「上」「下」「上集」「下集」只是同一期的两段，编号必须相同。
+- 确实判断不出来的给 0。
+
+只返回 JSON 数组，不要解释。格式：
+[{{"name":"原文件名","no":3}},{{"name":"另一个.mkv","no":0}}]"""
+
+_EP_CACHE: dict[tuple, tuple[float, dict]] = {}
+
+
+def _json_array(text: str) -> list:
+    text = (text or "").strip()
+    if "```" in text:
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    start, end = text.find("["), text.rfind("]")
+    if start < 0 or end <= start:
+        raise RuntimeError("AI 没有返回 JSON 数组")
+    value = json.loads(text[start:end + 1])
+    if not isinstance(value, list):
+        raise RuntimeError("AI 返回的 JSON 不是数组")
+    return value
+
+
+def guess_episodes(cfg: dict, title: str, names: list) -> dict:
+    """让 AI 给认不出集数的文件名补编号；未配置或失败时返回空字典。"""
+    if not configured(cfg):
+        return {}
+    picked = [str(x) for x in names if str(x or "").strip()][:40]
+    if not picked:
+        return {}
+    endpoint = _endpoint(cfg)
+    now = time.time()
+    key = (endpoint, str(cfg.get("ai_model") or ""), title, tuple(picked))
+    hit = _EP_CACHE.get(key)
+    if hit and now - hit[0] < _CACHE_TTL:
+        return dict(hit[1])
+    cool = endpoint + ":episode"
+    if _COOLDOWN.get(cool, 0) > now:
+        return {}
+    prompt = EPISODE_PROMPT.format(title=title, names=json.dumps(picked, ensure_ascii=False, indent=1))
+    try:
+        content = chat(cfg, [{"role": "user", "content": prompt}],
+                       timeout=max(10, int(cfg.get("ai_timeout") or 30)))
+        rows = _json_array(content)
+    except Exception:
+        # AI 只做增强，失败就退回本地规则，不让扫描阻塞。
+        _COOLDOWN[cool] = time.time() + _FAIL_COOLDOWN
+        return {}
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "")
+        try:
+            number = int(row.get("no") or row.get("episode") or 0)
+        except (TypeError, ValueError):
+            continue
+        if name in picked and 0 < number < 1000:
+            result[name] = number
+    if len(_EP_CACHE) > 100:
+        _EP_CACHE.pop(min(_EP_CACHE, key=lambda item: _EP_CACHE[item][0]), None)
+    _EP_CACHE[key] = (now, dict(result))
+    _COOLDOWN.pop(cool, None)
+    return result

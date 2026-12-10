@@ -1,5 +1,5 @@
 appname = KuaiyingAuto
-version = 1.0.12
+version = 1.0.13
 display_name = 快影自动追剧-影视助手
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：支持夸克网盘、百度网盘、光鸭云盘，搜豆瓣片源并校验后转存或下载，点「追剧」后定时巡检、有新集自动更新。夸克与百度用扫码或 Cookie 授权，光鸭用官方客户端扫码授权。
 source = thirdparty
@@ -14,5 +14,5 @@ desktop_applaunchname = KuaiyingAuto.Application
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
-changelog = 修复网盘端集数识别：剧名紧挨集数的文件名（后会有期.01.2160p.mkv、后会有期01.mp4、后会有期 12.mp4）现在能正确认出第几集；1080p/2160p 分辨率、年份、4K、10bit 这类数字不会再被当成集数；确实认不出集数的文件，会在运行记录里列出文件名，方便定位。
+changelog = 综艺类命名也能认了：第X期上/下不会被当成同一期互相删掉，日期命名的照旧转存；标题里没有集数的片源，优先挑视频多、体积大的合集，每轮最多试两条；配了 AI 的用户，认不出集数的文件名会交给 AI 补编号。
 

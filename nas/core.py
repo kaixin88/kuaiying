@@ -38,7 +38,9 @@ def source_priority(item: dict) -> int:
 
 def candidate_sort_key(item: dict) -> tuple:
     quality = QUALITY_RANK.get(item.get("quality") or "", 9)
-    return (quality, source_priority(item), -coverage_end(item), -(item.get("size_bytes") or 0))
+    # 集数覆盖越完整越靠前；同样没有集数信息时，视频文件多、体积大的优先（通常是整期合集）。
+    return (quality, source_priority(item), -coverage_end(item),
+            -int(item.get("file_count") or 0), -(item.get("size_bytes") or 0))
 
 
 def quality_distance(item: dict, qualities: list[str]) -> int:
@@ -748,8 +750,9 @@ def _already_covered(item: dict, owned: dict[int, set[int]]) -> bool:
     """候选片源提到的每一集是否都已有实际文件；缺任何一集就允许再转存。"""
     coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
     if not coverage:
-        # 没有集数信息时，只要已经收过文件，就不再冒险重复转存。
-        return bool(owned)
+        # 没有集数信息（综艺常用日期命名）：不能凭"已经收过文件"就认定覆盖，
+        # 否则第一条转完就把后面更完整的合集全跳过了。
+        return False
     for part in coverage:
         season = int(part.get("season") or 1)
         start = int(part.get("start") or 1)
@@ -1135,6 +1138,9 @@ def authorized_source_drives() -> list[str]:
 
 MAX_FIRST_ROUNDS = 5
 MAX_CANDIDATES_PER_ROUND = 5
+# 没有集数信息的片源（综艺日期命名等）无法判断是否重复，每轮最多再试两条，
+# 优先体积大的（通常是整期合集），避免一口气转一堆重复资源。
+MAX_UNLABELED_PER_ROUND = 2
 
 
 def _merge_coverage(owned: dict[int, set[int]], item: dict) -> None:
@@ -1162,22 +1168,35 @@ def _missing_episodes(db: sqlite3.Connection, sub_id: int, total: int) -> list[i
     return [n for n in range(1, total + 1) if n not in have]
 
 
+def _owned_unit(db: sqlite3.Connection, sub_id: int) -> str:
+    """综艺按「期」说，电视剧按「集」说：看已入库文件名里有没有「第X期」。"""
+    try:
+        rows = db.execute("""SELECT name FROM subscription_files
+          WHERE subscription_id=? AND episode>0 LIMIT 50""", (sub_id,)).fetchall()
+        if any("期" in str(r["name"] or "") for r in rows):
+            return "期"
+    except Exception:
+        pass
+    return "集"
+
+
 def _round_summary(db: sqlite3.Connection, sub_id: int, episode_total: int,
                    active: list[dict]) -> tuple[int, int, str]:
     """返回（已入库集数, 目标集数, 一句人话），用于判断更新到哪、缺哪些。"""
     owned = _owned_episode_count(db, sub_id)
+    unit = _owned_unit(db, sub_id)
     total = int(episode_total or 0)
     end = max([coverage_end(r) for r in active] or [0])
     if not total:
         total = end if 0 < end < 999 else 0
     if not total:
-        return owned, 0, f"已入库 {owned} 集，暂时没有总集数信息"
+        return owned, 0, f"已入库 {owned} {unit}，暂时没有总{unit}数信息"
     missing = _missing_episodes(db, sub_id, total)
     if not missing:
-        return owned, total, f"已收齐 {total} 集"
+        return owned, total, f"已收齐 {total} {unit}"
     shown = "、".join(str(n) for n in missing[:20]) + ("…" if len(missing) > 20 else "")
-    source = f"片源最多更新到第 {end} 集" if 0 < end < 999 else "片源未标注完结集数"
-    return owned, total, f"已入库 {owned}/{total} 集，缺第 {shown} 集（{source}）"
+    source = f"片源最多更新到第 {end} {unit}" if 0 < end < 999 else "片源未标注完结集数"
+    return owned, total, f"已入库 {owned}/{total} {unit}，缺第 {shown} {unit}（{source}）"
 
 
 def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
@@ -1222,6 +1241,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
             pool.sort(key=candidate_sort_key)
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
         checked = 0
+        unlabeled_count = 0
         for item in pool:
             # 每轮都要往后翻几条候选，不能只看排序第一的那条。
             if checked >= MAX_CANDIDATES_PER_ROUND:
@@ -1233,6 +1253,10 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                 continue
             if _already_covered(item, owned):
                 continue  # 这轮已经拿到同范围，或实际入库已覆盖
+            if not (item.get("coverage") or coverage_of(item.get("raw_title") or "")):
+                if unlabeled_count >= MAX_UNLABELED_PER_ROUND:
+                    continue  # 没集数信息的候选不无限试，避免重复转存刷屏
+                unlabeled_count += 1
             checked += 1
             checked_total += 1
             if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
@@ -1273,10 +1297,12 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                     subscription_id=sub_id)
                 record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
                 cloud_count = 0
+                unit = "集"
                 try:
                     import library
                     scanned = library.sync(sub_id, cfg, prune=True)
                     cloud_count = int(scanned.get("cloud") or 0)
+                    unit = str(scanned.get("unit") or "集")
                     unknown = int(scanned.get("unrecognized") or 0)
                     if unknown:
                         samples = "、".join(str(x) for x in scanned.get("unrecognized_samples") or [])
@@ -1286,7 +1312,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                     log(f"入库扫描失败：{exc}")
                 update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
                                     source_label=item.get("source_label") or "",
-                                    message=f"网盘端已入库 {cloud_count} 集" if cloud_count else "网盘端已入库")
+                                    message=f"网盘端已入库 {cloud_count} {unit}" if cloud_count else "网盘端已入库")
                 # 用真实入库结果判断下一条候选，片源缺集时还能继续补
                 owned = _owned_episodes(db, sub_id)
                 continue

@@ -91,7 +91,10 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
                 continue
             episode = maintenance._episode(item["name"])
             if not episode:
-                unknown.append(item["name"])
+                # 名字里没写集数：先占位收着，交给 AI 补编号，补不上的只在日志里提示。
+                item.update({"season": 1, "episode": 0, "quality": quality,
+                             "path": item["relative"], "location": "cloud", "drive": "quark"})
+                unknown.append(item)
                 continue
             season, number, explicit = episode
             if not explicit:
@@ -103,14 +106,18 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
 
 
 def _dedupe(files: list[dict]) -> tuple[list[dict], list[dict]]:
-    """同季同集保留一个；优先 2160p，再比体积。电影（集号为 0）不动。"""
-    groups: dict[tuple[int, int], list[dict]] = {}
+    """同季同集保留一个；优先 2160p，再比体积。电影（集号为 0）不动。
+
+    综艺的一期上下两段算不同文件，不能互相判重删掉。
+    """
+    groups: dict[tuple[int, int, str], list[dict]] = {}
     keep, removed = [], []
     for item in files:
         if int(item.get("episode") or 0) <= 0:
             keep.append(item)
             continue
-        groups.setdefault((int(item["season"]), int(item["episode"])), []).append(item)
+        key = (int(item["season"]), int(item["episode"]), maintenance._part(item["name"]))
+        groups.setdefault(key, []).append(item)
     for items in groups.values():
         items.sort(key=lambda x: (core.QUALITY_RANK.get(x.get("quality") or "", 9),
                                   -(int(x.get("size") or 0))))
@@ -226,7 +233,10 @@ def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[di
                 continue
             episode = maintenance._episode(item["name"])
             if not episode:
-                unknown.append(item["name"])
+                # 名字里没写集数：先占位收着，交给 AI 补编号，补不上的只在日志里提示。
+                item.update({"season": 1, "episode": 0, "quality": quality,
+                             "path": item["relative"], "location": "cloud", "drive": "baidu"})
+                unknown.append(item)
                 continue
             season, number, explicit = episode
             if not explicit:
@@ -367,6 +377,20 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     else:
         client = _client() if drive == "quark" else None
         cloud, dirs, cloud_ok, junk, unknown = _scan_cloud(sub, cfg, client) if client else ([], [], False, [], [])
+    # 名字里认不出集数的（综艺日期命名、乱命名）：有 AI 就让它补编号，没有就留空只做提示。
+    if unknown:
+        try:
+            import ai
+            guessed = ai.guess_episodes(cfg, str(sub.get("title") or ""),
+                                        [str(x.get("name") or "") for x in unknown])
+        except Exception:
+            guessed = {}
+        for item in unknown:
+            number = int(guessed.get(str(item.get("name") or "")) or 0)
+            if 0 < number < 1000:
+                item["episode"] = number
+                cloud.append(item)
+        unknown = [x for x in unknown if not int(x.get("episode") or 0)]
     duplicates = []
     if cloud:
         cloud, duplicates = _dedupe(cloud)
@@ -394,9 +418,12 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
         _reconcile_auto_job(sub, cloud_count)
     except Exception:
         pass
+    # 综艺按「期」计，电视剧按「集」计：整剧文件名里出现「第X期」就用期做单位。
+    unit = "期" if any("期" in str(x.get("name") or "") for x in (cloud + local)) else "集"
     return {"cloud": cloud_count, "local": local_count, "duplicates": len(duplicates),
-            "removed": removed, "cloud_ok": cloud_ok,
-            "unrecognized": len(unknown), "unrecognized_samples": unknown[:3]}
+            "removed": removed, "cloud_ok": cloud_ok, "unit": unit,
+            "unrecognized": len(unknown),
+            "unrecognized_samples": [str(x.get("name") or "") for x in unknown[:3]]}
 
 
 def detail(sub_id: int, refresh: bool = True, prune: bool = False) -> dict:

@@ -84,6 +84,14 @@ def _episode(name: str) -> tuple[int, int, bool] | None:
     return None
 
 
+def _part(name: str) -> str:
+    """综艺、访谈常把一期拆成上下两段，返回 "上"/"下"/""，用来避免上下期被当成重复删掉。"""
+    stem = Path(str(name or "")).stem
+    match = re.search(r"(?:^|[\s._\-\(（\[【]|第?\d{1,4}[期集话])(上|下)"
+                      r"(?=[\s._\-\)）\]】]|$|半|集|期|部)", stem)
+    return match.group(1) if match else ""
+
+
 def _season_hint(relative: str) -> int | None:
     """从文件名/目录里提取季号，防止 S1 与 S2 的同一集被误判为重复。"""
     for part in reversed(Path(relative).parts):
@@ -145,9 +153,9 @@ def _scan(root: Path, min_age_hours: int) -> dict:
         season, number, explicit = episode
         if not explicit:
             season = _season_hint(item["relative"]) or season
-        groups.setdefault((_normalize(show), season, number), []).append(item)
+        groups.setdefault((_normalize(show), season, number, _part(item["name"])), []).append(item)
     duplicates = []
-    for (show_key, season, episode), items in groups.items():
+    for (show_key, season, episode, part), items in groups.items():
         if len(items) < 2:
             continue
         keep = max(items, key=lambda x: x["size"])
@@ -155,7 +163,7 @@ def _scan(root: Path, min_age_hours: int) -> dict:
         if not removals:
             continue
         duplicates.append({"show": keep["relative"].split(os.sep)[0],
-                           "season": season, "episode": episode,
+                           "season": season, "episode": episode, "part": part,
                            "keep": keep, "remove": removals})
     return {"root": root, "partials": partials, "duplicate_groups": duplicates,
             "files": files}
