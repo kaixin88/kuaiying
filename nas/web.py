@@ -627,7 +627,7 @@ def adopt_first_drive() -> None:
         pass
 
 
-def serve(host: str = "0.0.0.0", port: int = 8765):
+def serve(host: str = "127.0.0.1", port: int = 8765):
     token = ui_token()
     adopt_first_drive()
     core.log_activity("NAS 用户网页已启动")

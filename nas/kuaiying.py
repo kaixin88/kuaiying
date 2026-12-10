@@ -29,7 +29,9 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="生成本机默认配置")
     ui = sub.add_parser("ui", help="打开搜索、转存、下载与追剧用户网页")
-    ui.add_argument("--host", default="0.0.0.0")
+    # 默认只绑定本机回环，避免网页服务在无鉴权的情况下被局域网直接访问；
+    # 需要对外提供服务时显式传 --host 0.0.0.0，并自行配置网关/密钥。
+    ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8765)
     login = sub.add_parser("login", help="授权网盘")
     login.add_argument("drive", choices=DRIVES)

@@ -1,0 +1,27 @@
+PanSou 内置搜片服务 · 第三方组件说明
+=====================================
+
+本目录下的 pansou-linux-amd64 与 pansou-linux-arm64 由开源项目 PanSou 构建：
+  上游项目：https://github.com/fish2018/pansou
+  许可证：MIT（见同目录 LICENSE，版权归 Copyright (c) 2025 fish2018）
+
+本地修改（相对上游原版，仅此一处功能改动）
+----------------------------------------
+上游 main.go 中 HTTP 服务的监听地址硬编码为 ":" + PORT，等价于绑定 0.0.0.0，
+会把无鉴权的搜索接口（/api/search 等）暴露到局域网。本应用内的构建改为：
+
+  监听地址默认绑定 127.0.0.1，仅在显式设置环境变量 PANSOU_HOST 时才使用其他地址。
+
+对应代码（main.go）：
+   listenHost := strings.TrimSpace(os.Getenv("PANSOU_HOST"))
+   if listenHost == "" { listenHost = "127.0.0.1" }
+   listenAddr := net.JoinHostPort(listenHost, port)
+   srv := &http.Server{ Addr: listenAddr, ... }
+
+改动原因：快影自动追剧以应用形式安装到飞牛 NAS，内置搜片服务只服务于应用自身，
+不应在局域网上提供匿名访问入口。除上述监听地址外，其余代码与上游一致。
+
+构建方式（与上游一致）
+--------------------
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o pansou-linux-amd64 .
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o pansou-linux-arm64 .

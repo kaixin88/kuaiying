@@ -118,9 +118,18 @@ start_pansou() {
         log "内置搜片服务未启动：缺少当前架构的二进制。"
         return 1
     fi
+    # 老版本升级：旧包的内置搜片服务没有绑定地址约束，会监听 0.0.0.0。
+    # 升级后 pid 文件可能对不上，这里按二进制路径再兜底清理一次，避免残留的旧实例继续对外开端口。
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -f "${APP_DIR}/pansou/pansou-linux" 2>/dev/null || true
+        sleep 1
+    fi
     mkdir -p "${DATA_ROOT}/pansou-cache"
     log "启动内置搜片服务：127.0.0.1:${PANSOU_PORT}"
-    PORT="$PANSOU_PORT" \
+    # PANSOU_HOST 固定为回环地址：内置搜片服务没有鉴权，只允许本机访问，
+    # 对外只保留统一网关入口，避免局域网匿名拿到真实网盘分享链接。
+    PANSOU_HOST=127.0.0.1 \
+        PORT="$PANSOU_PORT" \
         CHANNELS="${PANSOU_CHANNELS:-tgsearchers7}" \
         ENABLED_PLUGINS="${PANSOU_PLUGINS:-labi,zhizhen,shandian,duoduo,muou,wanou,xiaokupan,yingso}" \
         CACHE_ENABLED=true \
@@ -130,7 +139,7 @@ start_pansou() {
     for _ in $(seq 1 15); do
         if curl -fsS --max-time 1 "http://127.0.0.1:${PANSOU_PORT}/api/health" >/dev/null 2>&1; then
             export KUAIYING_INTERNAL_SEARCH_SERVICES="http://127.0.0.1:${PANSOU_PORT}"
-            log "内置搜片服务就绪。"
+            log "内置搜片服务就绪（仅本机回环）。"
             return 0
         fi
         sleep 1
