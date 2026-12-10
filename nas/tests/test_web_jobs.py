@@ -197,6 +197,20 @@ class WebTests(unittest.TestCase):
         self.assertEqual(result["results"], [])
         self.assertIn("授权", result["resource_error"])
 
+    def test_show_all_results_skips_quality_and_verify(self):
+        raw = [{"title": "逆徒", "raw_title": "逆徒 全62集 480p", "quality": "480p",
+                "pan_type": "quark", "share_url": "https://pan.quark.cn/s/raw", "passcode": "",
+                "coverage": [], "size_bytes": 0, "file_count": 62}]
+        with mock.patch.object(core, "all_results", return_value=raw) as dump, \
+             mock.patch.object(core, "verify_link") as verify:
+            _, result = self.request("/api/search/resources/all", "POST", {"title": "逆徒 漫剧"})
+        dump.assert_called_once()
+        verify.assert_not_called()
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][0]["quality"], "480p")
+        self.assertTrue(result["results"][0]["unverified"])
+
     def test_logout_only_clears_selected_drive(self):
         core.save_drive_cookie("baidu", "BDUSS=test-baidu")
         _, result = self.request("/api/auth/logout", "POST", {"pan": "quark", "confirm": True})

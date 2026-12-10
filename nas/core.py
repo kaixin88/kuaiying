@@ -95,6 +95,10 @@ PAN_HOSTS = {
     "123pan.com": "123", "pan.xunlei.com": "xunlei", "drive.uc.cn": "uc",
 }
 BAD_WORDS = ("预告", "花絮", "样片", "特辑", "解说", "原声带")
+# 搜索框里常混进类型词和清晰度（「逆徒 漫剧」「某某 短剧 4K」），整串去做标题匹配必然 0 条。
+TITLE_HINTS = ("漫剧", "短剧", "微短剧", "国漫", "日漫", "动漫", "动画片", "动画", "电视剧",
+               "连续剧", "电影", "综艺", "纪录片", "剧场版", "合集", "全集", "完结", "未删减",
+               "高清", "超清", "蓝光", "4k", "2160p", "1080p", "720p", "在线观看", "免费")
 DOUBAN_SEARCH_API = "https://m.douban.com/rexxar/api/v2/search/subjects"
 _DOUBAN_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _DOUBAN_LOCK = threading.Lock()
@@ -693,6 +697,23 @@ def clean_note(text: str) -> str:
     return re.sub(r"\s{2,}", " ", value).strip()
 
 
+def title_core(title: str) -> tuple[str, list[str]]:
+    """把「逆徒 漫剧」拆成核心片名「逆徒」和被剥掉的类型词，供各源重新检索。"""
+    raw = re.sub(r"[\s\u3000]+", " ", str(title or "")).strip()
+    if not raw:
+        return "", []
+    core, hints = [], []
+    for token in (x for x in re.split(r"[\s/|,，、·・]+", raw) if x):
+        key = token.strip("()（）[]【】《》\"'“”").lower()
+        if key in TITLE_HINTS:
+            hints.append(key)
+        else:
+            core.append(token)
+    if not core or not hints:
+        return raw, []
+    return "".join(core) if all(len(x) <= 4 for x in core) else " ".join(core), hints
+
+
 def coverage_of(text: str) -> list[dict]:
     text = re.sub(r"https?://\S+", " ", text or "")
     season_match = re.search(r"(?:第\s*(\d+)\s*季|s(\d{1,2})\b)", text, re.I)
@@ -797,9 +818,10 @@ def _iter_provider_items(data: dict):
                 yield item.get("pan_type") or item.get("type") or "", item
 
 
-def candidates_from_response(data: dict, title: str) -> list[dict]:
+def candidates_from_response(data: dict, title: str, loose: bool = False) -> list[dict]:
+    """把各搜索源的返回转成候选；loose=True 时不做片名匹配，原始命中全收。"""
     out = []
-    wanted = re.sub(r"[\s·・_-]+", "", title).lower()
+    wanted = re.sub(r"[\s·・_-]+", "", title_core(title)[0]).lower()
     for pan_key, item in _iter_provider_items(data):
         link = item.get("url") or item.get("link") or item.get("share_url") or ""
         if isinstance(link, list):
@@ -811,7 +833,7 @@ def candidates_from_response(data: dict, title: str) -> list[dict]:
         normalized = re.sub(r"[\s·・_-]+", "", note).lower()
         if not pan or any(x in note.lower() for x in BAD_WORDS):
             continue
-        if wanted and wanted not in normalized:
+        if wanted and not loose and wanted not in normalized:
             continue
         size = item.get("size") or item.get("size_bytes") or 0
         source, source_label = pansou_source(item.get("source") or "")
@@ -929,7 +951,8 @@ def douban_episode_total(douban_id: str) -> int:
     return total
 
 
-def search_one(service, title: str, drives: list[str], timeout: int) -> list[dict]:
+def search_one(service, title: str, drives: list[str], timeout: int,
+               loose: bool = False) -> list[dict]:
     if isinstance(service, str):
         service = {"url": service}
     base = str(service.get("url") or "").strip()
@@ -946,7 +969,53 @@ def search_one(service, title: str, drives: list[str], timeout: int) -> list[dic
     if service.get("token"):
         headers["Authorization"] = "Bearer " + str(service["token"])
     data = http_json(url, headers=headers, timeout=timeout)
-    return candidates_from_response(data, title)
+    return candidates_from_response(data, title, loose=loose)
+
+
+def _search_services(cfg: dict) -> list:
+    services, seen = [], set()
+    for service in list(cfg.get("internal_search_services") or []) + list(cfg.get("search_services") or []):
+        key = json.dumps(service, sort_keys=True, ensure_ascii=False) if isinstance(service, dict) else str(service)
+        if key in seen:
+            continue
+        seen.add(key)
+        services.append(service)
+    return services
+
+
+def all_results(title: str, cfg: dict) -> list[dict]:
+    """不过滤片名、清晰度和有效期，把各源的原始命中全倒出来，给「搜不到时」兜底。
+
+    只做两件确定性的事：剥掉类型词多查一轮、按分享链接去重。
+    """
+    title = str(title or "").strip()
+    if not title:
+        return []
+    queries = [title]
+    core_text = title_core(title)[0]
+    if core_text and core_text != title:
+        queries.append(core_text)
+    found: dict[str, dict] = {}
+    if cfg.get("kuaisou_enabled", True):
+        try:
+            import kuaisou
+            for query in queries:
+                for row in kuaisou.search_all(query, cfg):
+                    found.setdefault(row["signature"], row)
+        except Exception as exc:
+            log(f"放出全部结果时快搜源不可用：{exc}")
+    for service in _search_services(cfg):
+        for query in queries:
+            try:
+                for row in search_one(service, query, list(DRIVES),
+                                      int(cfg.get("request_timeout", 25)), loose=True):
+                    found.setdefault(row["signature"], row)
+            except Exception as exc:
+                log(f"放出全部结果时搜索源失败：{exc}")
+                continue
+    rows = list(found.values())
+    rows.sort(key=lambda x: (-int(x.get("file_count") or 0), -int(x.get("size_bytes") or 0)))
+    return rows[:60]
 
 
 def _dedupe_key(row: dict) -> tuple:
@@ -1014,6 +1083,11 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             kuaisou_error = str(exc)
             errors.append(f"快搜源: {exc}")
             log(f"快搜源不可用，回退 Pansou：{exc}")
+    # 用户把类型词一起打进搜索框时，先用原串查一轮，再用剥掉类型词的片名补一轮。
+    queries = [title]
+    plain = title_core(title)[0]
+    if plain and plain != title:
+        queries.append(plain)
     services = []
     seen_services = set()
     for service in list(cfg.get("internal_search_services") or []) + list(cfg.get("search_services") or []):
@@ -1023,18 +1097,19 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
         seen_services.add(service_key)
         services.append(service)
     for service in services:
-        try:
-            rows = search_one(service, title, cfg["source_drives"], int(cfg.get("request_timeout", 25)))
-            for row in rows:
-                if row["pan_type"] in cfg["source_drives"]:
-                    found.setdefault(row["signature"], row)
+        for query in queries:
+            try:
+                rows = search_one(service, query, cfg["source_drives"], int(cfg.get("request_timeout", 25)))
+                for row in rows:
+                    if row["pan_type"] in cfg["source_drives"]:
+                        found.setdefault(row["signature"], row)
+            except Exception as exc:  # 单服务失败不阻断后续服务
+                errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
+                break
             available = {r.get("quality") for r in found.values() if r["pan_type"] in cfg["source_drives"]}
             # 快搜开启时始终补查 Pansou，避免快搜只有一两条就提前截断。
             if not (include_fast and cfg.get("kuaisou_enabled", True)) and found and set(cfg["qualities"]).issubset(available):
                 break
-        except Exception as exc:  # 单服务失败不阻断后续服务
-            errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
-            continue
     if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
         raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪，且内置快搜未启用")
     if not found and errors:
@@ -1048,7 +1123,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             "kuaisou": {"used": kuaisou_count, "error": kuaisou_error},
             "ai": {"used": False, "before": len(merged), "after": len(merged),
                    "dropped": 0, "error": ""}}
-    merged, ai_meta = ai.clean_candidates(title, merged, cfg)
+    merged, ai_meta = ai.clean_candidates(plain or title, merged, cfg)
     meta["ai"] = ai_meta
     merged.sort(key=candidate_sort_key)
     return (merged, meta) if with_meta else merged

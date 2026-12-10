@@ -330,12 +330,34 @@ function renderResults(note=''){
     if(x.file_count)tags.push(`<span class="tag">${x.file_count} 个文件</span>`);
     if(x.coverage_label)tags.push(`<span class="tag episode">${esc(x.coverage_label)}</span>`);
     if(x.passcode)tags.push('<span class="tag">有提取码</span>');
+    if(x.unverified)tags.push('<span class="tag warn">未验活</span>');
     if(x.size_bytes)tags.push(`<span class="tag">${bytes(x.size_bytes)}</span>`);
-    return `<article class="result-card"><a class="result-main" href="${esc(x.share_url)}" target="_blank" rel="noopener noreferrer" title="打开原分享"><span class="pan-logo ${esc(x.pan)}">${PAN[x.pan]?.short||'盘'}</span><div class="result-info"><h3>${esc(x.raw_title||x.title)}</h3><div class="tags">${tags.join('')}</div></div><span class="open-hint">查看 ↗</span></a><div class="result-actions"><button class="soft" data-id="${x.id}" data-action="transfer">转存</button><button class="primary" data-id="${x.id}" data-action="download">下载到 NAS</button></div></article>`}).join('');
+    const canUse=!searchDrives.length||searchDrives.includes(x.pan);
+    const actions=canUse?`<div class="result-actions"><button class="soft" data-id="${x.id}" data-action="transfer">转存</button><button class="primary" data-id="${x.id}" data-action="download">下载到 NAS</button></div>`:`<div class="result-actions"><span class="muted">未授权${PAN[x.pan]?.name||esc(x.pan)}，到设置授权后可转存</span></div>`;
+    return `<article class="result-card"><a class="result-main" href="${esc(x.share_url)}" target="_blank" rel="noopener noreferrer" title="打开原分享"><span class="pan-logo ${esc(x.pan)}">${PAN[x.pan]?.short||'盘'}</span><div class="result-info"><h3>${esc(x.raw_title||x.title)}</h3><div class="tags">${tags.join('')}</div></div><span class="open-hint">查看 ↗</span></a>${actions}</article>`}).join('');
   $('noFiltered').classList.toggle('hidden',items.length>0||!searchResults.length);
   $('resourceEmpty').classList.toggle('hidden',!!searchResults.length);
-  if(!searchResults.length)$('resourceEmpty').innerHTML=`<b>暂时没有可用片源</b><p>${esc(note||'失效的链接不会展示。可以换个关键词，或到设置里授权更多网盘、调整清晰度。')}</p>`;
+  if(!searchResults.length)$('resourceEmpty').innerHTML=`<b>暂时没有可用片源</b><p>${esc(note||'失效的链接不会展示。可以换个关键词，或到设置里授权更多网盘、调整清晰度。')}</p><button class="soft" data-show-all="1">搜不到？直接放出全部结果</button><p class="follow-guide-sub">会跳过片名匹配、清晰度过滤和链接验活，把搜索源里的原始命中全列出来，自己挑。</p>`;
+  const allBtn=$('resourceEmpty').querySelector('[data-show-all]');
+  if(allBtn)allBtn.onclick=()=>showAllResults(allBtn);
   $('results').querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>quickAction(b.dataset.id,b.dataset.action,b));
+}
+async function showAllResults(button){
+  const title=searchTitle;if(!title)return;
+  button.disabled=true;const old=button.textContent;button.textContent='正在把原始命中全倒出来…';
+  try{
+    const res=await api('/api/search/resources/all',{method:'POST',body:{title}});
+    const rows=res.results||[];
+    if(res.drives)searchDrives=res.drives;
+    if(!rows.length){
+      toast(res.resource_error||'搜索源里也没有任何命中，只能换个名字再试',true);
+      button.disabled=false;button.textContent=old;return;
+    }
+    searchResults=mergeResourceResults(rows,searchResults);
+    buildFilters();
+    renderResults(`已放出全部 ${searchResults.length} 条原始命中：没按片名和清晰度过滤，也没验活，失效的自己跳过`);
+    toast(`已列出 ${searchResults.length} 条原始命中`);
+  }catch(err){toast(err.message,true);button.disabled=false;button.textContent=old}
 }
 async function quickAction(id,action,button){
   button.disabled=true;const old=button.textContent;button.textContent='提交中…';

@@ -212,11 +212,20 @@ def _collect(item: dict) -> list[dict]:
     return out
 
 
+def _title_hit(entry_title: str, wanted: str) -> bool:
+    """目录条目名与用户输入做包容匹配：带后缀的、只写半截的都算命中。"""
+    name = _norm_title(entry_title)
+    if not name or not wanted:
+        return False
+    return wanted in name or name in wanted
+
+
 def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dict]:
-    """按豆瓣编号优先取快搜资源；没有编号时按片名搜，仍找不到就返回空。"""
+    """按豆瓣编号优先取快搜资源；没有编号时按片名搜，先精确再包容匹配。"""
     title = str(title or "").strip()
     douban_id = str(douban_id or "").strip()
     cfg = cfg or {}
+    title = core.title_core(title)[0] or title
     ttl = int(cfg.get("kuaisou_cache_seconds") or 600)
     key = f"item:{douban_id}" if douban_id else f"search:{_norm_title(title)}"
     cached = _cache_get(key)
@@ -234,12 +243,13 @@ def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dic
         if not candidates and title:
             wanted = _norm_title(title)
             limit = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
-            items = _search_catalog(title, cfg)
-            for entry in items:
-                if _norm_title(entry.get("title") or "") != wanted:
-                    continue
-                if not (entry.get("has_resources") or int(entry.get("resource_count") or 0)):
-                    continue
+            entries = [x for x in _search_catalog(title, cfg)
+                       if x.get("has_resources") or int(x.get("resource_count") or 0)]
+            # 先精确同名，取不到再放宽成包容匹配，避免「逆徒 漫剧」这种写法直接 0 条。
+            picks = [x for x in entries if _norm_title(x.get("title") or "") == wanted]
+            if not picks:
+                picks = [x for x in entries if _title_hit(x.get("title") or "", wanted)][:limit]
+            for entry in picks[:limit]:
                 item = _item(str(entry.get("douban_id") or ""), cfg) if entry.get("douban_id") else None
                 if item:
                     candidates.extend(_collect(item))
@@ -250,3 +260,31 @@ def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dic
     if candidates:
         _cache_put(key, candidates, ttl)
     return candidates
+
+
+def search_all(title: str, cfg: dict | None = None) -> list[dict]:
+    """不做片名判定，目录里搜到什么都倒出来；供「搜不到就放出全部结果」兜底。"""
+    title = str(title or "").strip()
+    if not title:
+        return []
+    cfg = cfg or {}
+    key = f"all:{_norm_title(title)}"
+    cached = _cache_get(key)
+    if cached is not None:
+        return list(cached)
+    limit = max(1, min(6, int(cfg.get("kuaisou_max_items") or 3)))
+    out: list[dict] = []
+    try:
+        entries = [x for x in _search_catalog(title, cfg)
+                   if x.get("has_resources") or int(x.get("resource_count") or 0)]
+    except KuaiSouError:
+        raise
+    for entry in entries[:limit]:
+        if not entry.get("douban_id"):
+            continue
+        item = _item(str(entry.get("douban_id")), cfg)
+        if item:
+            out.extend(_collect(item))
+    if out:
+        _cache_put(key, out, int(cfg.get("kuaisou_cache_seconds") or 600))
+    return out

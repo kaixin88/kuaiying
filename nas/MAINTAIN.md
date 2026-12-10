@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 109 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
+├── tests/               # 117 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -169,13 +169,14 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 `POST /api/search {title}` 同时做两件事，再用验活结果决定资源列表：
 
-1. **豆瓣影片**：`core.douban_search()` 请求 `m.douban.com/rexxar/api/v2/search/subjects?q=&type=movie`，返回片名、海报、评分、地区/类型；不跟用户点击，前端只在右侧给「追剧」按钮。结果在进程内缓存 10 分钟，避免豆瓣限流；失败只提示，不影响资源搜索。
-2. **资源聚合**：`core.aggregate_search()` 默认先聚合内置快搜，再依次请求应用自带的 Pansou（生命周期注入的 `internal_search_services`）和用户额外配置的 `search_services`；单服务异常不阻断后续。设置页不再探测或展示本机 Pansou 地址。
+1. **豆瓣影片**：`core.douban_search()` 请求 `m.douban.com/rexxar/api/v2/search/subjects?q=&type=movie`，返回片名、海报、评分、地区/类型；不跟用户点击，前端只在右侧给「追剧」按钮。搜不到时用 `core.title_core()` 剥掉类型词（漫剧/短剧/国漫/4K…）再搜一轮。结果在进程内缓存 10 分钟，避免豆瓣限流；失败只提示，不影响资源搜索。
+2. **资源聚合**：`core.aggregate_search()` 默认先聚合内置快搜，再依次请求应用自带的 Pansou（生命周期注入的 `internal_search_services`）和用户额外配置的 `search_services`；单服务异常不阻断后续。设置页不再探测或展示本机 Pansou 地址。用户输入带类型词时，原串和剥掉类型词的片名各查一轮。
 3. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
-4. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求规范化后的标题包含搜索词；`clean_note()` 去掉标题里的分享链接和「【标题】：」前缀。
+4. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求片源标题包含 `title_core()` 得到的核心片名（「逆徒 漫剧」只认「逆徒」）；`clean_note()` 去掉标题里的分享链接和「【标题】：」前缀。
 5. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
 6. **验活后才展示**：`web.verify_candidates()` 用 8 线程并发校验最多 100 条，失效或校验异常的候选直接丢弃，不返回给前端；15 分钟内同一链接复用校验结果。按「清晰度优先 → 集数多 → 体积大」排序，最多返回 80 条。
 7. 网页只缓存可用候选，进程内存保存 1 小时；重启即失效，前端提示"搜索结果已过期"。资源搜索始终使用应用自带 Pansou；只有自带服务未就绪且快搜关闭时才提示没有可用搜索源。
+8. **兜底「放出全部结果」**：搜索为空时前端给一个按钮，走 `POST /api/search/resources/all` → `core.all_results()`：不按片名、清晰度过滤，也不验活，只按分享链接去重、按文件数/体积排序，最多 60 条，逐条标「未验活」。未授权网盘的行不显示转存按钮。
 
 实测「抓娃娃」：豆瓣 16 条、可用资源 63 条，首屏搜索约 6 秒（含逐条验活）。
 
@@ -342,6 +343,7 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度只保留�
 | POST | `/api/search` | `{title}` | `{title, douban:[{id,title,cover,rating,region,genre}], results:[{id,raw_title,quality,pan,share_url,passcode,coverage_label,size_bytes}], douban_error, resource_error, clean_meta}` |
 | POST | `/api/search/resources/fast` | `{title}` | 先返回内置快搜结果，供前端立即出片源 |
 | POST | `/api/search/resources` | `{title}` | 完整聚合搜索，结果并入搜索缓存并返回校验后的可用资源 |
+| POST | `/api/search/resources/all` | `{title}` | 搜不到时的兜底：不过滤片名/清晰度、不验活，返回最多 60 条原始命中（带 `unverified`） |
 | POST | `/api/jobs` | `{id,title,action,drive?,cleanup?,download_root?}` | `{ok, job, duplicate}`；`id` 来自搜索缓存；`drive` 缺省取候选来源网盘；同剧同链接进行中任务直接复用 |
 | POST | `/api/jobs/<id>/cleanup` | `{}` | 重试清理 |
 | POST | `/api/jobs/<id>/delete` | `{scope:"cloud"\|"local"\|"all",confirm:true}` | 删除该任务（追剧任务按整部剧）云端/本地文件并移除记录；返回 `{cloud,local,notes}`，找不到的一边跳过 |
@@ -438,7 +440,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 109 项：
+当前 117 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -548,7 +550,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 109 项测试，记录基线。
+3. 跑本地 117 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

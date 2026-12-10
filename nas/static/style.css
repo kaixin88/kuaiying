@@ -280,3 +280,6 @@
 .job-detail-row span{color:var(--muted);flex:0 0 82px}
 .job-detail-row b{font-weight:600;word-break:break-all}
 
+.tag.warn{background:#fff4e5;color:#b54708}
+.empty .soft{margin-top:16px}
+.empty .follow-guide-sub{margin:10px auto 0;max-width:520px;font-size:12px;line-height:1.6}
