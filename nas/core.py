@@ -824,6 +824,21 @@ def _owned_episodes(db: sqlite3.Connection, sub_id: int) -> dict[int, set[int]]:
     return result
 
 
+def _merge_owned(owned: dict[int, set[int]], extra: dict[int, set[int]]) -> dict[int, set[int]]:
+    """把库里的进账并进内存覆盖表：本轮提交的范围只增不减，别被重读覆盖掉。"""
+    for season, episodes in extra.items():
+        owned.setdefault(int(season), set()).update(int(e) for e in episodes)
+    return owned
+
+
+def _pending_downloads(db: sqlite3.Connection, sub_id: int) -> int:
+    """这部剧当前还在排/在下的下载任务数；本地模式下它们还没落库，等于「已占位」。"""
+    row = db.execute("""SELECT COUNT(*) n FROM transfer_jobs WHERE subscription_id=?
+      AND action='download' AND status IN ('queued','transferring','downloading','cleaning')""",
+                     (sub_id,)).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
 def _already_covered(item: dict, owned: dict[int, set[int]]) -> bool:
     """候选片源提到的每一集是否都已有实际文件；缺任何一集就允许再转存。"""
     coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
@@ -1352,13 +1367,20 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     active: list[dict] = []
     skipped = last_uncovered = 0
     owned_count, total_count, summary = 0, 0, ""
+    local_mode = sub_cfg.get("subscription_save_mode") == "local"
+    # 已覆盖只从库里读一次，后面只增不减：下载是异步的，本轮提交的范围库里还没有，
+    # 每轮重读会把上一轮的记录抹掉，5 轮复检就变成同一部剧提交 5 条下载（1.0.18 的坑）。
+    owned = _owned_episodes(db, sub_id)
     for attempt in range(max_rounds):
         if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
             break  # 用户中途删了这部剧，不再继续复检
+        if local_mode and _pending_downloads(db, sub_id):
+            record_activity(db, f"{title}：已有下载任务在进行，等它下完再补后面的")
+            break
         candidates = aggregate_search(title, sub_cfg,
             douban_id=str((row["douban_id"] if isinstance(row, sqlite3.Row) else row.get("douban_id")) or ""))
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
-        owned = _owned_episodes(db, sub_id)
+        _merge_owned(owned, _owned_episodes(db, sub_id))
         uncovered = [r for r in active if not _already_covered(r, owned)]
         skipped = len(active) - len(uncovered)
         last_uncovered = len(uncovered)
@@ -1411,7 +1433,9 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                     saved += 1
                     _merge_coverage(owned, item)
                     record_activity(db, f"{title} {quality}：{note}已提交下载到 NAS（任务 #{job['id']}）")
-                    continue
+                    # 本地模式同一时刻只跑一条下载：并发下同一部剧抢带宽还互相重复，
+                    # 剩下的等它下完，下个巡检周期再补。
+                    break
                 except Exception as exc:
                     db.rollback()
                     failed += 1
@@ -1428,6 +1452,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                     item, title, "transfer", sub_cfg["target_drive"], False,
                     subscription_id=sub_id)
                 record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
+                _merge_coverage(owned, item)  # 这条片源声明的范围已落网盘，本轮别再挑同范围的
                 cloud_count = 0
                 unit = "集"
                 try:
@@ -1445,8 +1470,9 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                 update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
                                     source_label=item.get("source_label") or "",
                                     message=f"网盘端已入库 {cloud_count} {unit}" if cloud_count else "网盘端已入库")
-                # 用真实入库结果判断下一条候选，片源缺集时还能继续补
-                owned = _owned_episodes(db, sub_id)
+                # 用真实入库结果判断下一条候选，片源缺集时还能继续补；
+                # 只能并入不能覆盖，否则本轮刚提交的范围又丢了。
+                _merge_owned(owned, _owned_episodes(db, sub_id))
                 continue
             except Exception as exc:
                 db.rollback()  # 转存中途失败时把未提交的写入放掉，避免后面的日志被锁住
