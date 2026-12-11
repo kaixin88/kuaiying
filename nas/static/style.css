@@ -286,3 +286,7 @@
 .load-more{text-align:center;margin:16px 0 6px}
 .load-more .soft{padding:10px 26px}
 .load-more p{margin:8px 0 0;font-size:12px}
+.settings-card.danger{border-color:#fda29b;background:#fffbfa}
+.primary.danger{background:linear-gradient(135deg,#d92d20,#f04438);box-shadow:0 5px 14px rgba(217,45,32,.22)}
+.settings-card.danger .card-title>span{background:#fef3f2;color:#d92d20}
+.cleanup-actions{flex-wrap:wrap}

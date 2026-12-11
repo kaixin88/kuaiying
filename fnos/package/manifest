@@ -1,5 +1,5 @@
 appname = KuaiyingAuto
-version = 1.0.17
+version = 1.0.18
 display_name = 快影自动追剧-影视助手
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：支持夸克网盘、百度网盘、光鸭云盘，搜豆瓣片源并校验后转存或下载，点「追剧」后定时巡检、有新集自动更新。夸克与百度用扫码或 Cookie 授权，光鸭用官方客户端扫码授权。
 source = thirdparty
@@ -14,5 +14,5 @@ desktop_applaunchname = KuaiyingAuto.Application
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
-changelog = 数据库改成 WAL + 30 秒排队：网页搜索和后台巡检同时写库，不再报 database is locked；建表和历史迁移只在缺表缺列时写一次，日常连库只读，不再每次连接都抢写锁；活动日志写不进去会退避重试，不会连带把正在做的操作弄失败。
+changelog = 设置页「本地清理」改名「清理」，拆成下载目录、任务、残留三块；新增任务清理（只删已结束记录，可设保留天数）、残留清理（孤儿记录 + 24 小时没动的临时下载目录 + 压缩数据库）；新增红色「清空全部记录」，只保留网盘授权和设置，NAS 文件不删，需输入「清空」二次确认。
 

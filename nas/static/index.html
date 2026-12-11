@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261210c">
+<link rel="stylesheet" href="static/style.css?v=20261211a">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -84,7 +84,7 @@
       <button type="button" class="settings-nav-item" data-settings-tab="follow"><span class="settings-nav-icon">↻</span><span class="settings-nav-copy"><b>自动追剧</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="ai"><span class="settings-nav-icon">✦</span><span class="settings-nav-copy"><b>AI 清洗</b></span></button>
       <button type="button" class="settings-nav-item" data-settings-tab="aiControl"><span class="settings-nav-icon">⌘</span><span class="settings-nav-copy"><b>AI 操控</b></span></button>
-      <button type="button" class="settings-nav-item" data-settings-tab="cleanup"><span class="settings-nav-icon">⌫</span><span class="settings-nav-copy"><b>本地清理</b></span></button>
+      <button type="button" class="settings-nav-item" data-settings-tab="cleanup"><span class="settings-nav-icon">⌫</span><span class="settings-nav-copy"><b>清理</b></span></button>
     </aside>
     <div class="settings-main">
       <form id="settingsForm">
@@ -154,11 +154,24 @@
           </section>
         </div>
         <div class="settings-pane" data-settings-pane="cleanup">
-          <section class="settings-card"><div class="card-title"><span>⌫</span><div><h2>本地清理</h2><p>扫描 NAS 下载目录；只清残留分片，重复集预览后再删。</p></div></div>
+          <section class="settings-card"><div class="card-title"><span>⌫</span><div><h2>下载目录清理</h2><p>扫描 NAS 下载目录；只清残留分片，重复集预览后再删。</p></div></div>
             <label class="switch-line"><span><b>自动清理残留分片</b><small>每天最多一次，只删 24 小时未变动的未完成文件</small></span><input id="settingAutoClean" type="checkbox" role="switch"></label>
             <label>分片保留时间（小时）</label><input id="settingPartialAge" type="number" min="1" value="24">
             <div class="cleanup-actions"><button id="scanCleanupBtn" type="button" class="soft">扫描下载目录</button><button id="cleanPartialsBtn" type="button" class="soft">清理残留分片</button><button id="dedupeCleanupBtn" type="button" class="soft">去重（保留最大）</button></div>
             <div id="cleanupResult" class="cleanup-result">还没有扫描。去重会先列出重复集，确认后才删除更小的文件。</div>
+          </section>
+          <section class="settings-card"><div class="card-title"><span>⌦</span><div><h2>任务清理</h2><p>「任务」页里的转存/下载记录，只删已结束的，正在跑的一条不动。</p></div></div>
+            <label>保留最近几天（0 = 已结束的全删）</label><input id="cleanTasksDays" type="number" min="0" value="0">
+            <div class="cleanup-actions"><button id="cleanTasksBtn" type="button" class="soft">清理已结束任务</button></div>
+            <div id="cleanTasksResult" class="cleanup-result">清理后任务记录消失，NAS 和网盘里的文件不受影响；还在追的剧下轮巡检照样会补。</div>
+          </section>
+          <section class="settings-card"><div class="card-title"><span>⌗</span><div><h2>残留清理</h2><p>升级上来的老库可能留着孤儿记录、临时目录和空闲页，一次收尾。</p></div></div>
+            <div class="cleanup-actions"><button id="scanResidueBtn" type="button" class="soft">检查残留</button><button id="cleanResidueBtn" type="button" class="soft">一键清残留</button></div>
+            <div id="residueResult" class="cleanup-result">还没检查。清理会删孤儿记录、断开指向已删订阅的任务、清 24 小时没动的临时下载目录，并压缩数据库。</div>
+          </section>
+          <section class="settings-card danger"><div class="card-title"><span>⚠</span><div><h2>重置业务数据</h2><p>清空全部追剧、片源、任务、活动记录，<b>只保留网盘授权和设置</b>；NAS 上的文件不删。</p></div></div>
+            <div class="cleanup-actions"><button id="resetRecordsBtn" type="button" class="primary danger">清空全部记录</button></div>
+            <div class="notice compact">不可撤销。要连文件一起清，先在上面的「下载目录清理」做去重/清分片，再回来重置记录。</div>
           </section>
         </div>
         <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
@@ -175,6 +188,14 @@
 <footer>快影自动追剧 · 数据与下载均在你的 NAS 本机</footer>
 </div>
 
+<dialog id="resetDialog" class="modal">
+  <button type="button" class="modal-close" data-close="resetDialog">×</button>
+  <h2>清空全部记录</h2>
+  <p class="muted">将删除所有追剧、片源、任务和活动记录，网盘授权与设置保留；NAS 上的视频文件不会被删。</p>
+  <label>在下面输入「清空」两个字确认</label>
+  <input id="resetPhrase" placeholder="清空" autocomplete="off">
+  <div class="modal-actions"><button class="soft" type="button" data-close="resetDialog">取消</button><button id="resetConfirmBtn" class="primary danger" type="button">确认清空</button></div>
+</dialog>
 <dialog id="authDialog" class="modal auth-modal">
  <button type="button" class="modal-close" data-close="authDialog">×</button><h2 id="authTitle">网盘授权</h2><p class="muted">选择你方便的登录方式。</p>
  <div id="authMethods" class="segmented auth-methods"></div>
@@ -219,7 +240,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261210c"></script>
+<script src="static/app.js?v=20261211a"></script>
 </body></html>
 
 

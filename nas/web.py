@@ -20,6 +20,7 @@ import account
 import ai
 import auth
 import core
+import housekeeping
 import jobs
 import library
 import maintenance
@@ -571,6 +572,25 @@ class Handler(BaseHTTPRequestHandler):
                                            int(cfg.get("partial_min_age_hours") or 24))
                 core.log_activity(f"本地清理：{mode}，删除 {result['removed']} 个文件，"
                                   f"释放 {result['removed_bytes'] / 1048576:.1f} MB")
+                self.json({"ok": True, "result": result})
+            elif route == "/api/cleanup/tasks":
+                if not data.get("confirm"):
+                    raise ValueError("请先确认再清理任务记录")
+                result = housekeeping.clean_jobs(int(data.get("keep_days") or 0))
+                core.log_activity(f"任务清理：删除 {result['deleted']} 条已结束任务")
+                self.json({"ok": True, "result": result})
+            elif route == "/api/cleanup/residue/scan":
+                self.json({"ok": True, "scan": housekeeping.scan(core.load_config())})
+            elif route == "/api/cleanup/residue":
+                result = housekeeping.clean_residue(core.load_config(), bool(data.get("confirm")))
+                core.log_activity(
+                    f"残留清理：孤儿记录 {result['files'] + result['resources'] + result['shares']} 条、"
+                    f"临时目录 {result['temp_dirs']} 个，回收 {result['freed_bytes'] / 1048576:.1f} MB")
+                self.json({"ok": True, "result": result})
+            elif route == "/api/cleanup/reset":
+                result = housekeeping.reset_records(str(data.get("phrase") or ""),
+                                                    bool(data.get("confirm")))
+                core.log_activity("已重置业务数据：追剧/片源/任务/活动记录全清，网盘授权保留")
                 self.json({"ok": True, "result": result})
             elif route == "/api/ai/test":
                 cfg = core.load_config()

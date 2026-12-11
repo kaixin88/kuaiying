@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 124 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
+├── tests/               # 134 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -254,6 +254,15 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 对应接口：`POST /api/cleanup/scan`、`POST /api/cleanup/clean`（必须 `confirm=true`）、`POST /api/ai/test`（用已保存配置发一条“只回复可用”的测试请求）。
 
+**升级收尾（`housekeeping.py`）**：设置页「清理」里除下载目录外的三块，服务对象是从低版本升上来的老库。
+
+- `clean_jobs(keep_days)`：只删 `status IN ('completed','error')` 的 `transfer_jobs`；`keep_days>0` 时按 `updated_at` 保留更近的。排队/下载中/转存中的任务一条不动。
+- `scan(cfg)`：只读检查——四类孤儿（`subscription_files`、`resources`、`own_shares`、`transfer_jobs.subscription_id` 指向已删订阅）、已结束任务数、下载根下名字含「临时下载」且 mtime 超 24h 的目录、库文件与 `-wal` 体积。
+- `clean_residue(cfg, confirm)`：删上述孤儿、把失效任务的 `subscription_id` 置 NULL、`rmtree` 那些临时目录、最后 `VACUUM`；返回各表删除行数与回收字节。
+- `reset_records(phrase, confirm)`：必须 `confirm=true` 且 `phrase=="清空"`。按 `transfer_jobs → own_shares → resources → subscription_files → subscriptions → activity` 全删，清 `sqlite_sequence`，`VACUUM`。**不碰 `data/auth`（网盘授权）和 `config.json`，也不删 NAS 上的媒体文件**——这是"重置记录"，不是"删片"；想清文件走下载目录清理。
+
+对应接口：`POST /api/cleanup/tasks`、`POST /api/cleanup/residue/scan`、`POST /api/cleanup/residue`、`POST /api/cleanup/reset`。孤儿记录在今天的库上基本不会新增（外键已开、级联删除），它们来自老版本关着外键写进去的历史数据；所以清理只做一次性收尾，不需要定时跑。
+
 ---
 
 ## 5. 网盘适配层契约
@@ -353,6 +362,10 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度只保留�
 | POST | `/api/jobs/<id>/delete` | `{scope:"cloud"\|"local"\|"all",confirm:true}` | 删除该任务（追剧任务按整部剧）云端/本地文件并移除记录；返回 `{cloud,local,notes}`，找不到的一边跳过 |
 | POST | `/api/cleanup/scan` | `{}` | 扫描下载根，返回残留分片/重复集预览 |
 | POST | `/api/cleanup/clean` | `{mode:"partials"\|"duplicates",confirm:true}` | 逐条复验后删除，返回 removed/skipped/errors |
+| POST | `/api/cleanup/tasks` | `{keep_days:0,confirm:true}` | 删已结束任务记录，返回 deleted |
+| POST | `/api/cleanup/residue/scan` | `{}` | 只读检查孤儿记录/临时目录/库体积 |
+| POST | `/api/cleanup/residue` | `{confirm:true}` | 清孤儿 + 24h 临时目录 + VACUUM |
+| POST | `/api/cleanup/reset` | `{phrase:"清空",confirm:true}` | 清空业务记录，保留网盘授权与设置 |
 | POST | `/api/ai/test` | `{}` | 用已保存 AI 配置发测试请求；未启用/未配置报错 |
 | POST | `/api/settings` | 配置子集 | 保存并返回实际下载根；`ai_api_key` 留空不覆盖旧值 |
 | POST | `/api/fs/mkdir` | `{parent,name}` | 新建目录 |
@@ -444,7 +457,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 124 项：
+当前 134 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -458,6 +471,9 @@ Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同�
 | `test_account.py`（5） | 网盘账号昵称头像读取与缓存 |
 | `test_baidu_auth.py`（3） | 单引号类 JSON 与字面 `\n` 解析、扫码 `channel_v` 嵌套转义、纯 JSONP 解析 |
 | `test_mcp.py`（3） | MCP 工具清单与安全边界 |
+| `test_db_locking.py`（4） | WAL/busy_timeout 生效、写锁排队不报错、日志放弃写入不抛异常、旧库升级补列保数据 |
+| `test_housekeeping.py`（7） | 任务清理只删已结束（含保留天数）、残留检查只读、清残留只动孤儿与超 24h 临时目录、重置需「清空」二字、重置后授权与配置仍在且自增序号归零 |
+| `test_web_cleanup.py`（3） | 四个清理接口：任务清理要 confirm、残留检查/清理字段齐全、重置先拒错短语再清空订阅 |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 
@@ -554,7 +570,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 124 项测试，记录基线。
+3. 跑本地 134 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

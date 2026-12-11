@@ -615,6 +615,53 @@ async function runCleanup(mode){
 }
 $('cleanPartialsBtn').onclick=()=>runCleanup('partials');
 $('dedupeCleanupBtn').onclick=()=>runCleanup('duplicates');
+function sizeText(n){return bytes(n)||'0 B'}
+function orphanText(o){return `孤儿文件 ${o.files} 条、孤儿片源 ${o.resources} 条、失效分享 ${o.shares} 条、指向已删追剧的任务 ${o.job_links} 条`}
+async function cleanTasks(){
+  const days=Math.max(0,parseInt($('cleanTasksDays').value||'0',10)||0);
+  const tip=days>0?`只保留最近 ${days} 天，更早的已结束任务记录会被删除？`:'删除全部已结束（完成/失败）的任务记录？正在运行的任务不受影响。';
+  if(!confirm(tip))return;
+  const b=$('cleanTasksBtn');b.disabled=true;b.textContent='清理中…';
+  try{const data=await api('/api/cleanup/tasks',{method:'POST',body:{keep_days:days,confirm:true}});
+    $('cleanTasksResult').textContent=`已删除 ${data.result.deleted} 条已结束任务记录。`;
+    toast('任务记录已清理');loadState();
+  }catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='清理已结束任务'}
+}
+$('cleanTasksBtn').onclick=cleanTasks;
+async function scanResidue(){
+  const b=$('scanResidueBtn');b.disabled=true;b.textContent='检查中…';
+  try{const data=await api('/api/cleanup/residue/scan',{method:'POST',body:{}}),s=data.scan;
+    let html=`<div>${orphanText(s.orphans)}</div>`;
+    html+=`<div style="margin-top:6px">已结束任务 ${s.finished_jobs} 条；24 小时没动的临时下载目录 ${s.temp_dir_count} 个（${sizeText(s.temp_dir_bytes)}）；数据库 ${sizeText(s.db_bytes+s.wal_bytes)}</div>`;
+    if(s.temp_dirs?.length){
+      html+=`<div style="margin-top:8px">`+s.temp_dirs.slice(0,5).map(t=>`<div>${esc(t.path.split(/[\\/]/).pop())}（${sizeText(t.bytes)}）</div>`).join('')+`</div>`;
+      if(s.temp_dirs.length>5)html+=`<div>还有 ${s.temp_dirs.length-5} 个未展开</div>`;
+    }
+    const total=s.orphans.files+s.orphans.resources+s.orphans.shares+s.orphans.job_links+s.temp_dir_count;
+    if(!total)html+='<div style="margin-top:8px">很干净，没有需要清理的残留。</div>';
+    $('residueResult').innerHTML=html;toast('检查完成');
+  }catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='检查残留'}
+}
+$('scanResidueBtn').onclick=scanResidue;
+async function cleanResidue(){
+  if(!confirm('删除孤儿记录（追剧已删的片源/分享/文件）、清理 24 小时没动的临时下载目录，并压缩数据库？'))return;
+  const b=$('cleanResidueBtn');b.disabled=true;b.textContent='清理中…';
+  try{const data=await api('/api/cleanup/residue',{method:'POST',body:{confirm:true}}),r=data.result;
+    $('residueResult').innerHTML=`已删孤儿文件 ${r.files} 条、孤儿片源 ${r.resources} 条、失效分享 ${r.shares} 条，断开失效任务关联 ${r.job_links} 条；清理临时目录 ${r.temp_dirs} 个（${sizeText(r.temp_bytes)}），数据库回收 ${sizeText(r.freed_bytes)}。`;
+    toast('残留已清理');
+  }catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='一键清残留'}
+}
+$('cleanResidueBtn').onclick=cleanResidue;
+$('resetRecordsBtn').onclick=()=>{$('resetPhrase').value='';$('resetDialog').showModal();setTimeout(()=>$('resetPhrase').focus(),50)};
+$('resetConfirmBtn').onclick=async()=>{
+  const b=$('resetConfirmBtn');b.disabled=true;b.textContent='重置中…';
+  try{
+    const data=await api('/api/cleanup/reset',{method:'POST',body:{phrase:$('resetPhrase').value,confirm:true}}),r=data.result;
+    $('resetDialog').close();
+    $('residueResult').textContent=`已重置：追剧 ${r.subscriptions}、片源 ${r.resources}、文件 ${r.files}、任务 ${r.jobs}、活动 ${r.activity} 条记录全部清空，网盘授权保留。`;
+    toast('已清空全部记录');loadState();
+  }catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='确认清空'}
+};
 $('testAiBtn').onclick=async()=>{
   const b=$('testAiBtn'),msg=$('aiTestMsg');b.disabled=true;msg.textContent='正在测试已保存的配置…';
   try{const data=await api('/api/ai/test',{method:'POST',body:{}});msg.textContent=`连接正常：${data.reply||'可用'}（${data.model||'AI'}，${data.elapsed_ms||0} ms）`}
@@ -652,5 +699,6 @@ setInterval(()=>{if((KEY||GATEWAY)&&(activeTab==='tasks'||(appState.jobs||[]).so
 setInterval(()=>{if((KEY||GATEWAY)&&!document.querySelector('dialog[open]'))loadState().catch(()=>{})},20000);
 activeTab=location.hash.slice(1);if(!['search','tasks','settings'].includes(activeTab))activeTab='tasks';switchTab(activeTab);
 if(KEY||GATEWAY)loadState().catch(e=>{$('loginError').textContent=e.message});else $('login').classList.remove('hidden');
+
 
 
