@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 176 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
+├── tests/               # 178 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -241,6 +241,8 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 **1.0.23–1.0.24 平台对齐**：`cmd/main` 的 `status` 只看网页/网关/后台三个主进程和 `app.sock`，内置搜片服务是可选组件，缺二进制或启动失败时应用仍显示为运行中；`start` 的兜底成功条件同样要求三个主进程；内置搜片服务改为后台启动、不再阻塞 start（主服务约 2–3 秒返回）；`uninstall_init` 停掉 `pansou.pid` 并按安装路径 `pkill` 兜底，卸载后不留 18899 端口占用。
 
 **1.0.25 AI 操控专项**：`validate_title()` 统一限制片名 60 字，5 个搜索路由共用；`aggregate_search()`/`all_results()` 加总预算 12 秒、单请求 10 秒，超时写明错误；设置接口严格校验——`download_root` 空串或越界 400、`interval_minutes < 20` 400（不再静默夹到 20）、`download_threads` 只收 4/5/6；`/api/subscriptions` 不再同步请求豆瓣（`episode_total=0`、返回 `run_now=queued`），总集数由后台 `fill_episode_totals()` 捞；`db_connect` 开 `wal_autocheckpoint=1000`，`checkpoint_db()` 在巡检末尾与清理后 `wal_checkpoint(TRUNCATE)`。
+
+**1.0.27 搜索不等超时**：网页 `/api/search/resources` 把聚合放进后台线程，最多等 20 秒；没跑完先回 `searching=true`，前端每 3 秒查 `/api/search/resources/status` 自动补结果，搜索线程继续跑到 60 秒预算。`verify_candidates()` 最多等 8 秒，未完成的链接按 `unverified` 先展示。内置 Pansou 插件从 8 个换成实测可用的 23 个（原列表里 5 个已失效），实测「三体」由 40 条提升到 201 条、单次约 10 秒。
 
 **1.0.26 搜片诊断**：`pansou_health()` 读 `/api/health`（缓存 5 分钟、2 秒超时），`tg.reachable=false` 且 `channel_total=0` 时在空结果里提示「频道类资源（含光鸭）暂时搜不到，插件仍在工作」，不再误报「没有片源」；`search_one()` 的盘型参数改为 Pansou 契约的 `cloud_types`（仍按真实链接二次过滤）。`status=failing` 不等同服务不可用。
 
@@ -477,7 +479,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 176 项：
+当前 178 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -593,7 +595,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 176 项测试，记录基线。
+3. 跑本地 178 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。
@@ -601,6 +603,7 @@ loginctl enable-linger $USER
 8. 提交并推送；推送地址临时带 token，不写入 `origin`。
 9. 同步 NAS、跑测试、重启两个 unit、`/api/health`。
 10. 涉及网页或任务链路的改动，用真实浏览器和一次真实小文件任务复验，再更新 README 与本文档的"验证情况"。
+
 
 
 

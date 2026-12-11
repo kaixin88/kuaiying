@@ -11,6 +11,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 VERSION = "1.0.1"
@@ -73,16 +74,25 @@ def _title(value: str) -> str:
 
 def tool_search(title: str, include_resources: bool = True) -> dict:
     title = _title(title)
-    douban = _request("POST", "/api/search", {"title": title}, timeout=20)
-    result = {"title": title, "douban": douban.get("douban", [])[:10],
-              "douban_error": douban.get("douban_error", ""), "resources": []}
-    if include_resources:
-        try:
-            resources = _request("POST", "/api/search/resources", {"title": title}, timeout=25)
-            result["resources"] = [_short(x) for x in (resources.get("results") or [])[:20]]
-            result["resource_error"] = resources.get("resource_error", "")
-        except Exception as exc:
-            result["resource_error"] = str(exc)
+    # 豆瓣与片源并行查：片源可能慢，AI 也不该为豆瓣再串行多等一轮。
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        douban_future = pool.submit(_request, "POST", "/api/search", {"title": title}, timeout=25)
+        resources_future = (pool.submit(_request, "POST", "/api/search/resources",
+                                        {"title": title}, timeout=24)
+                            if include_resources else None)
+        douban = douban_future.result()
+        result = {"title": title, "douban": douban.get("douban", [])[:10],
+                  "douban_error": douban.get("douban_error", ""), "resources": []}
+        if resources_future is not None:
+            try:
+                resources = resources_future.result()
+                result["resources"] = [_short(x) for x in (resources.get("results") or [])[:20]]
+                result["resource_error"] = resources.get("resource_error", "")
+                result["searching"] = bool(resources.get("searching"))
+                if result["searching"]:
+                    result["hint"] = "片源仍在后台查询；稍后再次调用 search 同一片名即可取结果，不要重复换关键词。"
+            except Exception as exc:
+                result["resource_error"] = str(exc)
     return result
 
 
@@ -135,7 +145,7 @@ def tool_download_resource(resource_id: str, action: str = "download", title: st
 TOOLS = [
     {
         "name": "search",
-        "description": "按剧名搜索豆瓣影片和已授权网盘的可用片源。返回结果中的 id 可用于 download_resource。搜索最多约 12 秒，超时会在 resource_error 里说明，不要连续重试。",
+        "description": "按剧名搜索豆瓣影片和已授权网盘的可用片源。返回结果中的 id 可用于 download_resource。片源最多等约 20 秒；若返回 searching=true，说明后台还在查，稍后再次调用同一片名即可，不要连续换关键词重试。",
         "inputSchema": {
             "type": "object",
             "properties": {

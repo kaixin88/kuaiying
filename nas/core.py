@@ -101,10 +101,11 @@ TITLE_HINTS = ("漫剧", "短剧", "微短剧", "国漫", "日漫", "动漫", "�
                "连续剧", "电影", "综艺", "纪录片", "剧场版", "合集", "全集", "完结", "未删减",
                "高清", "超清", "蓝光", "4k", "2160p", "1080p", "720p", "在线观看", "免费")
 DOUBAN_SEARCH_API = "https://m.douban.com/rexxar/api/v2/search/subjects"
-# AI 操控会秒级连发：片名过长、单请求等太久都会把后面的请求拖死。
+# AI 操控会秒级连发：片名过长要快速拒绝；单次搜索允许慢，但响应由 web 层限时，
+# 超时先回「后台查询中」，搜索线程继续跑，不截断真实搜索。
 MAX_TITLE_LENGTH = 60
-MAX_SEARCH_TIMEOUT = 10
-SEARCH_BUDGET = 12
+MAX_SEARCH_TIMEOUT = 25
+SEARCH_BUDGET = 60
 _DOUBAN_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _DOUBAN_LOCK = threading.Lock()
 
@@ -1341,7 +1342,7 @@ def _search_services(cfg: dict) -> list:
     return services
 
 
-def all_results(title: str, cfg: dict, budget: float = 12.0) -> tuple[list[dict], str]:
+def all_results(title: str, cfg: dict, budget: float = 24.0) -> tuple[list[dict], str]:
     """不过滤片名、清晰度和有效期，把各源的原始命中全倒出来，给「搜不到时」兜底。
 
     只做两件确定性的事：剥掉类型词多查一轮、按分享链接去重。

@@ -136,7 +136,7 @@ start_pansou() {
     PANSOU_HOST=127.0.0.1 \
         PORT="$PANSOU_PORT" \
         CHANNELS="${PANSOU_CHANNELS:-tgsearchers7}" \
-        ENABLED_PLUGINS="${PANSOU_PLUGINS:-labi,zhizhen,shandian,duoduo,muou,wanou,xiaokupan,yingso}" \
+        ENABLED_PLUGINS="${PANSOU_PLUGINS:-diduan,libvio,lou1,susu,aipan,duoduo,dyyjpro,erxiaopan,huban,meitizy,miosou,muou,quarkres,ikantv,kkv,leso,melost,xiaoyu,xiaozhang,yingso,yunso,zxzj,u3c3}" \
         CACHE_ENABLED=true \
         CACHE_PATH="${DATA_ROOT}/pansou-cache" \
         "$PANSOU_BIN" >> "$LOG_FILE" 2>&1 &

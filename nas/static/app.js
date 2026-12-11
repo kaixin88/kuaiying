@@ -226,6 +226,11 @@ $('searchForm').onsubmit=async e=>{
     const fullReq=api('/api/search/resources',{method:'POST',body:{title}}).then(res=>{
       if(seq!==searchSeq)return;
       fullDone=true;searchDrives=res.drives||searchDrives;searchCleanMeta=res.clean_meta||{};
+      if(res.searching){
+        fullNote=res.resource_error||'片源仍在后台查询，出来会自动显示…';
+        pollSearchStatus(seq,title);
+        return;
+      }
       resultPage=res.page||1;resultTotal=res.total||0;resultHasMore=!!res.has_more;
       setLoading('片源已返回，正在整理并校验…');
       if((res.results||[]).length){
@@ -256,6 +261,24 @@ $('searchForm').onsubmit=async e=>{
     toast(err.message,true);$('searchLoading').classList.add('hidden');$('welcome').classList.remove('hidden');$('searchBtn').disabled=false;
   }
 };
+async function pollSearchStatus(seq,title){
+  for(let i=0;i<40;i++){
+    await new Promise(r=>setTimeout(r,3000));
+    if(seq!==searchSeq)return;
+    try{
+      const res=await api('/api/search/resources/status',{method:'POST',body:{title}});
+      if(seq!==searchSeq)return;
+      if(res.searching){setLoading('片源仍在后台查询，已经找到的会先显示…');continue;}
+      if(res.drives)searchDrives=res.drives;
+      if((res.results||[]).length)searchResults=mergeResourceResults(searchResults,res.results);
+      resultPage=res.page||1;resultTotal=res.total||0;resultHasMore=!!res.has_more;
+      buildFilters();
+      renderResults(res.resource_error||(searchResults.length?'':'没有找到可用片源'));
+      return;
+    }catch(e){}
+  }
+  setLoading('后台查询还没结束，稍后重新搜索同一片名可继续');
+}
 function renderResourceLoading(message='豆瓣结果已返回，正在查找网盘资源…'){
   $('resultCount').textContent=message;
   $('results').innerHTML='<div class="follow-guide"><b>想省事：直接点左边影片的「＋ 追剧」</b><p>后台会自动找片源、转存或下载，有新集自动更新，不用在这里等。</p><p class="follow-guide-sub">只有想自己挑片源，才等校验完成后点「转存」或「下载到 NAS」。</p></div><div class="empty resource-loading"><span class="spinner"></span><b>正在查找并校验片源</b></div>';

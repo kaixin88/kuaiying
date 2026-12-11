@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -123,8 +124,12 @@ def state_payload() -> dict:
 
 
 def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
-                      progress_key: str = "") -> list[dict]:
-    """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。"""
+                      progress_key: str = "", timeout: float | None = None) -> list[dict]:
+    """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。
+
+    timeout 到了不再等剩下的检测，先把已确认的返回；未完成的按「待确认」一并展示，
+    避免慢网盘把整个搜索响应拖过 30 秒。
+    """
     now = time.time()
     items = items[:limit]
     if progress_key:
@@ -164,17 +169,30 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
         return ok
 
     kept = []
+    pending = []
+    pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(check, item): item for item in items}
-            for future in as_completed(futures):
-                if future.result():
-                    kept.append(futures[future])
+        futures = {pool.submit(check, item): item for item in items}
+        try:
+            for future in as_completed(futures, timeout=timeout):
+                try:
+                    if future.result():
+                        kept.append(futures[future])
+                except Exception:
+                    continue
+        except FutureTimeout:
+            pending = [item for future, item in futures.items() if not future.done()]
+            for future in futures:
+                future.cancel()
     finally:
+        pool.shutdown(wait=False)
         if progress_key:
             with PROGRESS_LOCK:
                 VERIFY_PROGRESS[progress_key] = [(VERIFY_PROGRESS.get(progress_key) or [0, 0])[0],
                                                  len(items), True]
+    for item in pending:
+        item["unverified"] = True
+        kept.append(item)
     kept.sort(key=core.candidate_sort_key)
     return kept
 
@@ -186,7 +204,7 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
     if filter_quality:
         items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
     if verify and cfg.get("verify_links", True):
-        items = verify_candidates(items, progress_key=progress_key)
+        items = verify_candidates(items, progress_key=progress_key, timeout=8)
     else:
         items = items[:limit]
     result = []
@@ -208,12 +226,49 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
                 "source": candidate.get("source") or "",
                 "source_label": candidate.get("source_label") or "",
                 "file_count": int(candidate.get("file_count") or 0),
-                "checked_at": candidate.get("checked_at") or ""})
+                "checked_at": candidate.get("checked_at") or "",
+                **({"unverified": True} if candidate.get("unverified") else {})})
     return result
 
 
 def _pool_key(title: str) -> str:
     return re.sub(r"\s+", "", str(title or "")).lower()
+
+
+# 搜索在后台线程里跑，HTTP 最多等 SEARCH_WAIT 秒；超时就先回「后台查询中」，
+# 用户/前端稍后再查同一个接口即可拿到结果，搜索本身不被响应时限截断。
+SEARCH_TASKS: dict[tuple, dict] = {}
+SEARCH_TASK_LOCK = threading.Lock()
+SEARCH_WAIT = 20
+SEARCH_TASK_TTL = 600
+
+
+def full_search_task(title: str, cfg: dict) -> dict:
+    key = (str(core.DB_FILE), _pool_key(title))
+    now = time.time()
+    with SEARCH_TASK_LOCK:
+        for old in [k for k, v in SEARCH_TASKS.items() if now - v["started"] > SEARCH_TASK_TTL]:
+            SEARCH_TASKS.pop(old, None)
+        task = SEARCH_TASKS.get(key)
+        if task and not task["done"]:
+            return task
+        task = {"started": now, "done": False, "event": threading.Event(),
+                "error": "", "meta": {}}
+        SEARCH_TASKS[key] = task
+
+    def work():
+        try:
+            items, meta = core.aggregate_search(title, cfg, True, include_fast=True)
+            pool_store(title, items, verify=True)
+            task["meta"] = meta or {}
+        except Exception as exc:
+            task["error"] = str(exc)
+        finally:
+            task["done"] = True
+            task["event"].set()
+
+    threading.Thread(target=work, name="search-full", daemon=True).start()
+    return task
 
 
 def pool_store(title: str, rows: list[dict], verify: bool) -> int:
@@ -498,8 +553,18 @@ class Handler(BaseHTTPRequestHandler):
                 clean_meta = {}
                 page_meta = {"page": 1, "total": 0, "page_size": PAGE_SIZE, "has_more": False}
                 try:
-                    items, clean_meta = core.aggregate_search(title, search_cfg, True, include_fast=True)
-                    pool_store(title, items, verify=True)
+                    task = full_search_task(title, search_cfg)
+                    task["event"].wait(SEARCH_WAIT)
+                    clean_meta = task.get("meta") or {}
+                    if not task["done"]:
+                        self.json({"ok": True, "title": title, "results": [], "drives": drives,
+                                   "searching": True, "retry_after": 3, "page": 1, "total": 0,
+                                   "page_size": PAGE_SIZE, "has_more": False,
+                                   "resource_error": "正在后台查询片源，通常 10–30 秒出结果；"
+                                                     "稍后会自动刷新，不用重新搜索"})
+                        return
+                    if task.get("error"):
+                        raise RuntimeError(task["error"])
                     result, page_meta = pool_page(title, 1)
                     resource_error = "" if result else str(clean_meta.get("warning") or "")
                 except Exception as exc:
@@ -507,6 +572,29 @@ class Handler(BaseHTTPRequestHandler):
                 core.log_activity(f"网页搜索资源：{title}，本轮 {len(result)} 条 / 共 {page_meta['total']} 条")
                 self.json({"ok": True, "title": title, "results": result, "drives": drives,
                            "resource_error": resource_error, "clean_meta": clean_meta, **page_meta})
+            elif route == "/api/search/resources/status":
+                title = core.validate_title(data.get("title"))
+                drives = authorized_drives()
+                key = (str(core.DB_FILE), _pool_key(title))
+                with SEARCH_TASK_LOCK:
+                    task = SEARCH_TASKS.get(key)
+                if task and not task["done"]:
+                    self.json({"ok": True, "title": title, "searching": True, "results": [],
+                               "drives": drives, "total": 0, "page": 1, "page_size": PAGE_SIZE,
+                               "has_more": False,
+                               "resource_error": "正在后台查询片源，稍后自动显示"})
+                    return
+                if task and task.get("error"):
+                    self.json({"ok": True, "title": title, "searching": False, "results": [],
+                               "drives": drives, "total": 0, "page": 1, "page_size": PAGE_SIZE,
+                               "has_more": False, "resource_error": task["error"]})
+                    return
+                result, page_meta = pool_page(title, 1)
+                resource_error = ""
+                if not result and task:
+                    resource_error = str((task.get("meta") or {}).get("warning") or "")
+                self.json({"ok": True, "title": title, "searching": False, "results": result,
+                           "drives": drives, "resource_error": resource_error, **page_meta})
             elif route == "/api/search/resources/more":
                 title = core.validate_title(data.get("title"))
                 page = int(data.get("page") or 2)

@@ -5,6 +5,7 @@ import gc
 import tempfile
 import sqlite3
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -212,6 +213,40 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(result["results"]), 1)
         self.assertEqual(result["results"][0]["quality"], "480p")
         self.assertTrue(result["results"][0]["unverified"])
+
+    def test_slow_search_returns_searching_then_status_result(self):
+        item = {"title": "测试剧", "raw_title": "测试剧 1080p 全10集", "quality": "1080p",
+                "pan_type": "quark", "share_url": "https://pan.quark.cn/s/slow",
+                "passcode": "", "coverage": [{"end": 10}], "size_bytes": 0, "file_count": 10}
+
+        def slow(*args, **kwargs):
+            time.sleep(1.0)
+            return [item], {"warning": ""}
+
+        with mock.patch.object(core, "aggregate_search", side_effect=slow), \
+             mock.patch.object(core, "verify_link", return_value=True), \
+             mock.patch.object(web, "SEARCH_WAIT", 0.2):
+            _, first = self.request("/api/search/resources", "POST", {"title": "测试剧"})
+            self.assertTrue(first["searching"])
+            time.sleep(1.2)
+            _, status = self.request("/api/search/resources/status", "POST", {"title": "测试剧"})
+        self.assertFalse(status["searching"])
+        self.assertEqual(len(status["results"]), 1)
+        self.assertEqual(status["results"][0]["share_url"], "https://pan.quark.cn/s/slow")
+
+    def test_verify_timeout_keeps_result_as_unverified(self):
+        item = {"pan_type": "quark", "share_url": "https://pan.quark.cn/s/slowverify",
+                "passcode": "", "coverage": [], "raw_title": "测试剧 1080p"}
+        web.VERIFY_CACHE.clear()
+
+        def slow(*args, **kwargs):
+            time.sleep(0.5)
+            return True
+
+        with mock.patch.object(core, "verify_link", side_effect=slow):
+            rows = web.verify_candidates([item], workers=1, timeout=0.1)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].get("unverified"))
 
     def test_search_pages_with_load_more(self):
         candidates = [{"title": "测试剧", "raw_title": f"测试剧 {i:02d} 1080p", "quality": "1080p",
