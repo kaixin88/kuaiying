@@ -314,12 +314,7 @@ class AutoCloseConnection(sqlite3.Connection):
             pass
 
 
-def db_connect() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_FILE, factory=AutoCloseConnection)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    db.executescript("""
+_SCHEMA_SQL = """
     CREATE TABLE IF NOT EXISTS subscriptions (
       id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL UNIQUE,
       enabled INTEGER NOT NULL DEFAULT 1, qualities_json TEXT,
@@ -374,35 +369,70 @@ def db_connect() -> sqlite3.Connection:
       total_bytes INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
-    """)
+"""
+# 老库升级只做一次性迁移，靠 user_version 记住做过没有；否则每次连库都要写一遍。
+_SCHEMA_VERSION = 2
+_CORE_TABLES = ("subscriptions", "subscription_files", "resources", "own_shares", "activity", "transfer_jobs")
+
+
+def _has_table(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _upgrade_columns(db: sqlite3.Connection) -> bool:
+    """老版本缺的列补上；只在真的缺列时写库，正常连接只有几次 PRAGMA 读。"""
+    changed = False
     columns = {r["name"] for r in db.execute("PRAGMA table_info(subscriptions)")}
-    for name in ("douban_id", "cover", "meta"):
+    for name, ddl in (("douban_id", "TEXT NOT NULL DEFAULT ''"), ("cover", "TEXT NOT NULL DEFAULT ''"),
+                      ("meta", "TEXT NOT NULL DEFAULT ''"),
+                      ("episode_total", "INTEGER NOT NULL DEFAULT 0")):
         if name not in columns:
-            db.execute(f"ALTER TABLE subscriptions ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
-    if "episode_total" not in columns:
-        db.execute("ALTER TABLE subscriptions ADD COLUMN episode_total INTEGER NOT NULL DEFAULT 0")
+            db.execute(f"ALTER TABLE subscriptions ADD COLUMN {name} {ddl}")
+            changed = True
     resource_columns = {r["name"] for r in db.execute("PRAGMA table_info(resources)")}
-    if "transferred_at" not in resource_columns:
-        db.execute("ALTER TABLE resources ADD COLUMN transferred_at TEXT")
-    for name, ddl in (
-        ("source", "TEXT NOT NULL DEFAULT ''"),
-        ("source_label", "TEXT NOT NULL DEFAULT ''"),
-        ("file_count", "INTEGER NOT NULL DEFAULT 0"),
-    ):
+    for name, ddl in (("transferred_at", "TEXT"), ("source", "TEXT NOT NULL DEFAULT ''"),
+                      ("source_label", "TEXT NOT NULL DEFAULT ''"),
+                      ("file_count", "INTEGER NOT NULL DEFAULT 0")):
         if name not in resource_columns:
             db.execute(f"ALTER TABLE resources ADD COLUMN {name} {ddl}")
+            changed = True
     job_columns = {r["name"] for r in db.execute("PRAGMA table_info(transfer_jobs)")}
-    for name, ddl in (
-        ("source_label", "TEXT NOT NULL DEFAULT ''"),
-        ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
-        ("subscription_id", "INTEGER"),
-    ):
+    for name, ddl in (("source_label", "TEXT NOT NULL DEFAULT ''"),
+                      ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+                      ("subscription_id", "INTEGER")):
         if name not in job_columns:
             db.execute(f"ALTER TABLE transfer_jobs ADD COLUMN {name} {ddl}")
-    db.execute("""UPDATE resources SET transferred_at=(SELECT o.created_at FROM own_shares o
-      WHERE o.resource_id=resources.id) WHERE transferred_at IS NULL
-      AND EXISTS (SELECT 1 FROM own_shares o WHERE o.resource_id=resources.id)""")
-    db.commit()
+            changed = True
+    return changed
+
+
+def db_connect() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # 后台巡检、转存任务和网页请求会同时写库；默认 5 秒就抛 database is locked，
+    # 这里给 30 秒重试窗口，并用 WAL 让读请求不被写事务挡住。
+    db = sqlite3.connect(DB_FILE, timeout=30, factory=AutoCloseConnection)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=30000")
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.DatabaseError:
+        pass
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA foreign_keys=ON")
+    # 建表和迁移只在需要时写一次，日常连库全部是读，不再抢写锁。
+    version = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
+    if not all(_has_table(db, name) for name in _CORE_TABLES):
+        db.executescript(_SCHEMA_SQL)
+        version = 0
+    changed = _upgrade_columns(db)
+    if version < _SCHEMA_VERSION:
+        db.execute("""UPDATE resources SET transferred_at=(SELECT o.created_at FROM own_shares o
+          WHERE o.resource_id=resources.id) WHERE transferred_at IS NULL
+          AND EXISTS (SELECT 1 FROM own_shares o WHERE o.resource_id=resources.id)""")
+        db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+        changed = True
+    if changed:
+        db.commit()
     return db
 
 
@@ -414,8 +444,16 @@ def record_activity(db: sqlite3.Connection, message: str) -> None:
 
 
 def log_activity(message: str) -> None:
-    db = db_connect()
-    record_activity(db, message)
+    """写活动日志；库被占时退避重试，实在写不进去也不影响用户正在做的事。"""
+    for attempt in range(3):
+        try:
+            record_activity(db_connect(), message)
+            return
+        except sqlite3.OperationalError as exc:
+            if "lock" not in str(exc).lower() and "busy" not in str(exc).lower():
+                raise
+            time.sleep(0.4 * (attempt + 1))
+    log(message)
 
 
 def list_activity(limit: int = 100) -> list[dict]:

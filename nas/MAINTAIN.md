@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 120 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
+├── tests/               # 124 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -126,6 +126,8 @@ nas/
 ### 3.2 SQLite：`data/kuaiying.db`
 
 表在 `core.db_connect()` 中用 `CREATE TABLE IF NOT EXISTS` 建立，**没有迁移框架**。改表结构必须同时考虑旧库（见 §8.3）。
+
+并发：`db_connect()` 固定 `timeout=30` + `PRAGMA busy_timeout=30000`，并切到 `journal_mode=WAL`（读不被写阻塞，写入排队而不是立刻报 `database is locked`）。建表、补列、历史回填只在缺表/缺列/`PRAGMA user_version < 2` 时执行一次，日常连库全是读，不再每次连接都抢写锁。
 
 | 表 | 用途 | 关键字段 |
 | --- | --- | --- |
@@ -442,7 +444,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 120 项：
+当前 124 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -552,7 +554,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 120 项测试，记录基线。
+3. 跑本地 124 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。
