@@ -107,8 +107,8 @@
               <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
               <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
               <small id="resolvedDownloadRoot" class="field-help"></small>
-              <label>每文件分片数</label><select id="settingThreads"><option value="4">4 段（默认）</option><option value="6">6 段（大文件推荐）</option></select>
-              <small class="field-help">每个文件固定切成 4–6 段并发拉取，全局同时只下一个文件、按队列顺序来；服务端不支持分段时自动退回单连接。断流会在 45 秒无数据时自动续传重试。</small>
+              <label>每文件分片数</label><select id="settingThreads"><option value="4">4 段（默认）</option><option value="5">5 段</option><option value="6">6 段（更快，易被限速）</option></select>
+              <small class="field-help">每个文件切几段下载由这里决定（4–6 段，默认 4）。全局同时只下一个文件、按队列顺序来；服务端不支持分段时自动退回单连接。断流会在 45 秒无数据时自动续传重试。</small>
               <div class="storage-helper">
                 <div class="storage-helper-head"><b>多盘 NAS 找不到目录？</b><button id="detectStorageBtn" type="button" class="text-btn">检测可用磁盘</button></div>
                 <div id="storageRoots" class="storage-roots hidden"></div>

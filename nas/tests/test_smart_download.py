@@ -11,17 +11,18 @@ from drives.quark_cli import QuarkClient
 
 
 class SegmentTests(unittest.TestCase):
-    """对齐 smartdl：每个文件强制 4–6 段，大文件 6 段。"""
+    """每文件 4–6 段，完全按用户设置，默认 4 段，不按大小自动加段。"""
 
-    def test_big_file_uses_six_segments(self):
-        self.assertEqual(QuarkClient.segments_for(3 << 30, 4), 6)
+    def test_large_file_keeps_user_setting(self):
+        self.assertEqual(QuarkClient.segments_for(3 << 30, 4), 4)
+        self.assertEqual(QuarkClient.segments_for(3 << 30, 6), 6)
 
     def test_normal_file_uses_four_segments(self):
         self.assertEqual(QuarkClient.segments_for(500 << 20, 4), 4)
 
     def test_user_hint_stays_inside_range(self):
-        self.assertEqual(QuarkClient.segments_for(500 << 20, 6), 6)
-        self.assertEqual(QuarkClient.segments_for(500 << 20, 99), 4)
+        self.assertEqual(QuarkClient.segments_for(500 << 20, 5), 5)
+        self.assertEqual(QuarkClient.segments_for(500 << 20, 99), 6)
         self.assertEqual(downloads._download_threads(), 4)
         core.save_config({"download_threads": 1})
         self.assertEqual(downloads._download_threads(), 4)

@@ -484,14 +484,16 @@ class QuarkClient:
 
     @staticmethod
     def segments_for(total: int, hint: int = 0) -> int:
-        """每个文件强制 4–6 段（smartdl 口径）：≥2 GiB 切 6 段，其余 4 段。"""
+        """每个文件切几段完全由用户设置决定（4–6，默认 4），不按文件大小自动加段。
+
+        只有小于 8 MB 的文件仍走单连接：切段反而更慢。
+        """
         if total and total < (8 << 20):
-            return 1  # 太小的文件切段反而更慢，单连接即可
-        if total >= (2 << 30):
-            return 6
-        if hint and 4 <= int(hint) <= 6:
-            return int(hint)
-        return 4
+            return 1
+        try:
+            return max(4, min(6, int(hint or 4)))
+        except (TypeError, ValueError):
+            return 4
 
     @staticmethod
     def split_ranges(total: int, threads: int) -> List[tuple]:

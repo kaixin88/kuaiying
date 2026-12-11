@@ -1,5 +1,5 @@
 appname = KuaiyingAuto
-version = 1.0.20
+version = 1.0.21
 display_name = 快影自动追剧-影视助手
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：支持夸克网盘、百度网盘、光鸭云盘，搜豆瓣片源并校验后转存或下载，点「追剧」后定时巡检、有新集自动更新。夸克与百度用扫码或 Cookie 授权，光鸭用官方客户端扫码授权。
 source = thirdparty
@@ -14,5 +14,5 @@ desktop_applaunchname = KuaiyingAuto.Application
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
-changelog = 下载器对齐 smartdl：每个文件固定切 4–6 段并发；全局同时只下一个文件、按顺序排队（排队中会显示）；连接 45 秒无数据判定断流，自动续传重试；单文件进度按真实总大小显示，不再卡在 10%。
+changelog = 下载器对齐 smartdl：每文件分片数由设置决定（4–6 段，默认 4，可选 5/6）；全局同时只下一个文件、按顺序排队（排队中会显示）；连接 45 秒无数据判定断流，自动续传重试；单文件进度按真实总大小显示，不再卡在 10%。
 
