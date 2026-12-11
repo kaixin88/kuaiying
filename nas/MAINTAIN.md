@@ -238,7 +238,7 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 - **配置落盘**：`atomic_json()` 用 `pid.thread.tmp` 唯一临时名 + fsync + 替换重试，并发保存不再抢同一个 `config.json.tmp`；`save_config()` 把 `download_threads` 收敛到 4–6 后写回。
 - **其它**：非法任务 id 返回「任务编号不正确」；`/api/state` 不再带 `search_services`；取消下载后 `downloads.clear_partials()` 清 `.part`；转存连续 2 条失败即停止本轮；Cookie 保存后立刻校验账号信息，坏 Cookie 不再 `ok=true`；`cmd/main` 的 start 最多等 30 秒就绪，进程活着就返回 0，慢机器不再报 10500。
 
-**1.0.23 平台对齐**：`cmd/main` 的 `status` 只看网页/网关/后台三个主进程和 `app.sock`，内置搜片服务是可选组件，缺二进制或启动失败时应用仍显示为运行中；`start` 的兜底成功条件同样要求三个主进程；`uninstall_init` 停掉 `pansou.pid` 并按安装路径 `pkill` 兜底，卸载后不留 18899 端口占用。
+**1.0.23–1.0.24 平台对齐**：`cmd/main` 的 `status` 只看网页/网关/后台三个主进程和 `app.sock`，内置搜片服务是可选组件，缺二进制或启动失败时应用仍显示为运行中；`start` 的兜底成功条件同样要求三个主进程；内置搜片服务改为后台启动、不再阻塞 start（主服务约 2–3 秒返回）；`uninstall_init` 停掉 `pansou.pid` 并按安装路径 `pkill` 兜底，卸载后不留 18899 端口占用。
 
 **追剧入库与详情（`library.py`）**：
 

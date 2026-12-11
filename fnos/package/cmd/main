@@ -113,8 +113,10 @@ status_app() {
 }
 
 start_pansou() {
+    # 内置搜片服务是可选组件：启动结果不阻塞主服务。先把回环地址交给网页进程，
+    # 搜片服务自己在后台就绪；未就绪时搜索会返回「搜索服务无响应」，不影响页面和追剧。
+    export KUAIYING_INTERNAL_SEARCH_SERVICES="http://127.0.0.1:${PANSOU_PORT}"
     if check_pid "$PANSOU_PID"; then
-        export KUAIYING_INTERNAL_SEARCH_SERVICES="http://127.0.0.1:${PANSOU_PORT}"
         return 0
     fi
     if [ -z "$PANSOU_BIN" ] || [ ! -x "$PANSOU_BIN" ]; then
@@ -128,7 +130,7 @@ start_pansou() {
         sleep 1
     fi
     mkdir -p "${DATA_ROOT}/pansou-cache"
-    log "启动内置搜片服务：127.0.0.1:${PANSOU_PORT}"
+    log "启动内置搜片服务：127.0.0.1:${PANSOU_PORT}（后台就绪，不阻塞应用启动）"
     # PANSOU_HOST 固定为回环地址：内置搜片服务没有鉴权，只允许本机访问，
     # 对外只保留统一网关入口，避免局域网匿名拿到真实网盘分享链接。
     PANSOU_HOST=127.0.0.1 \
@@ -139,16 +141,7 @@ start_pansou() {
         CACHE_PATH="${DATA_ROOT}/pansou-cache" \
         "$PANSOU_BIN" >> "$LOG_FILE" 2>&1 &
     echo $! > "$PANSOU_PID"
-    for _ in $(seq 1 15); do
-        if curl -fsS --max-time 1 "http://127.0.0.1:${PANSOU_PORT}/api/health" >/dev/null 2>&1; then
-            export KUAIYING_INTERNAL_SEARCH_SERVICES="http://127.0.0.1:${PANSOU_PORT}"
-            log "内置搜片服务就绪（仅本机回环）。"
-            return 0
-        fi
-        sleep 1
-    done
-    log "内置搜片服务启动超时，请查看日志。"
-    return 1
+    return 0
 }
 
 stop_app() {
@@ -195,7 +188,7 @@ start_app() {
 
     # 应用中心等的是「start 返回 0」。以前固定 sleep 3 就判生死，慢机器/首次建库会晚
     # 12–15 秒才起来，被误判失败（error code 10500）并杀掉进程，用户看到启动失败。
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 20); do
         if status_app; then
             log "快影启动完成。"
             return 0
