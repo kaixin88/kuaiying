@@ -213,5 +213,33 @@ class WebSurfaceTests(ReportFixesBase):
         self.assertIn("授权", core.humanize_drive_error("401 Unauthorized"))
 
 
+class AiControlTests(ReportFixesBase):
+    """AI 操控专项：读列表不碰网络、总集数后台补、超长片名快速失败、WAL 可收缩。"""
+
+    def test_list_subscriptions_does_not_call_douban(self):
+        core.add_subscription("测试剧", douban_id="12345")
+        with mock.patch.object(core, "douban_episode_total", side_effect=AssertionError("读列表不应请求豆瓣")):
+            rows = core.list_subscriptions()
+        self.assertEqual(rows[0]["title"], "测试剧")
+
+    def test_fill_episode_totals_runs_in_background_path(self):
+        sub_id = core.add_subscription("测试剧", douban_id="12345")
+        with mock.patch.object(core, "douban_episode_total", return_value=24) as fetch:
+            core.fill_episode_totals()
+        self.assertEqual(fetch.call_count, 1)
+        db = core.db_connect()
+        total = db.execute("SELECT episode_total FROM subscriptions WHERE id=?", (sub_id,)).fetchone()[0]
+        self.assertEqual(total, 24)
+
+    def test_title_length_guard(self):
+        self.assertEqual(core.validate_title(" 让子弹飞 "), "让子弹飞")
+        with self.assertRaises(ValueError):
+            core.validate_title("长" * (core.MAX_TITLE_LENGTH + 1))
+
+    def test_checkpoint_db_does_not_raise(self):
+        core.checkpoint_db()
+        core.checkpoint_db()
+
+
 if __name__ == "__main__":
     unittest.main()

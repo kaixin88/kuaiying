@@ -171,9 +171,11 @@ class WebTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[3], "baidu")
 
     def test_settings_interval_floor_is_twenty_minutes(self):
-        _, saved = self.request("/api/settings", "POST", {"interval_minutes": 3})
-        self.assertTrue(saved["ok"])
-        self.assertEqual(core.load_config()["interval_minutes"], 20)
+        before = core.load_config()["interval_minutes"]
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.request("/api/settings", "POST", {"interval_minutes": 3})
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertEqual(core.load_config()["interval_minutes"], before)
 
     def test_add_subscription_triggers_immediate_run(self):
         with mock.patch.object(core, "trigger_run_now") as trigger, \
@@ -181,7 +183,7 @@ class WebTests(unittest.TestCase):
             _, created = self.request("/api/subscriptions", "POST", {
                 "title": "此刻的生活", "douban_id": "36029371", "cover": "", "meta": ""})
         self.assertTrue(created["ok"])
-        self.assertTrue(created["run_now"])
+        self.assertEqual(created["run_now"], "queued")
         trigger.assert_called_once_with()
         rows = core.list_subscriptions()
         self.assertEqual(rows[0]["title"], "此刻的生活")
@@ -246,6 +248,32 @@ class WebTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as denied:
             self.request("/api/auth/logout", "POST", {"pan": "quark"})
         self.assertEqual(denied.exception.code, 400)
+
+    def _settings_error(self, payload):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.request("/api/settings", "POST", payload)
+        self.assertEqual(ctx.exception.code, 400)
+        return json.loads(ctx.exception.read().decode())["error"]
+
+    def test_settings_rejects_bad_download_root_and_ranges(self):
+        self.assertIn("不能为空", self._settings_error({"download_root": ""}))
+        forbidden = "C:\\Windows" if __import__("os").name == "nt" else "/etc"
+        self._settings_error({"download_root": forbidden})
+        self.assertIn("最小", self._settings_error({"interval_minutes": 0}))
+        self.assertIn("4、5 或 6", self._settings_error({"download_threads": 8}))
+
+    def test_search_rejects_overlong_title_fast(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.request("/api/search/resources", "POST", {"title": "长" * 300})
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("片名太长", json.loads(ctx.exception.read().decode())["error"])
+
+    def test_add_subscription_returns_before_patrol(self):
+        with mock.patch.object(core, "douban_episode_total", side_effect=AssertionError("不应同步请求豆瓣")), \
+             mock.patch.object(core, "trigger_run_now") as trigger:
+            _, created = self.request("/api/subscriptions", "POST", {"title": "测试剧", "douban_id": "123"})
+        self.assertEqual(created["run_now"], "queued")
+        trigger.assert_called_once()
 
 
 class JobTests(unittest.TestCase):

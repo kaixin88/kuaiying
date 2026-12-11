@@ -13,8 +13,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 PROTOCOL = "2024-11-05"
+MAX_TITLE_LENGTH = 60
 
 
 def _base_url() -> str:
@@ -61,16 +62,23 @@ def _short(item: dict) -> dict:
     return {k: item.get(k) for k in keys if item.get(k) not in (None, "", 0, [])}
 
 
-def tool_search(title: str, include_resources: bool = True) -> dict:
-    title = str(title or "").strip()
-    if not title:
+def _title(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
         raise ValueError("title 不能为空")
+    if len(text) > MAX_TITLE_LENGTH:
+        raise ValueError(f"片名太长（{len(text)} 字），请只传片名，最多 {MAX_TITLE_LENGTH} 字")
+    return text
+
+
+def tool_search(title: str, include_resources: bool = True) -> dict:
+    title = _title(title)
     douban = _request("POST", "/api/search", {"title": title}, timeout=20)
     result = {"title": title, "douban": douban.get("douban", [])[:10],
               "douban_error": douban.get("douban_error", ""), "resources": []}
     if include_resources:
         try:
-            resources = _request("POST", "/api/search/resources", {"title": title}, timeout=60)
+            resources = _request("POST", "/api/search/resources", {"title": title}, timeout=25)
             result["resources"] = [_short(x) for x in (resources.get("results") or [])[:20]]
             result["resource_error"] = resources.get("resource_error", "")
         except Exception as exc:
@@ -85,9 +93,7 @@ def tool_list_subscriptions() -> dict:
 
 
 def tool_add_subscription(title: str, douban_id: str = "") -> dict:
-    title = str(title or "").strip()
-    if not title:
-        raise ValueError("title 不能为空")
+    title = _title(title)
     return _request("POST", "/api/subscriptions", {"title": title, "douban_id": douban_id})
 
 
@@ -129,7 +135,7 @@ def tool_download_resource(resource_id: str, action: str = "download", title: st
 TOOLS = [
     {
         "name": "search",
-        "description": "按剧名搜索豆瓣影片和已授权网盘的可用片源。返回结果中的 id 可用于 download_resource。",
+        "description": "按剧名搜索豆瓣影片和已授权网盘的可用片源。返回结果中的 id 可用于 download_resource。搜索最多约 12 秒，超时会在 resource_error 里说明，不要连续重试。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -147,7 +153,7 @@ TOOLS = [
     },
     {
         "name": "add_subscription",
-        "description": "把一部影片加入追剧，后台会按当前清晰度和已授权网盘自动找片源。",
+        "description": "把一部影片加入追剧，立即返回（run_now=queued），找片源、转存和下载都在后台按巡检节奏完成；不需要等结果，之后用 list_subscriptions / list_jobs 查进度。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -169,7 +175,7 @@ TOOLS = [
     },
     {
         "name": "update_settings",
-        "description": "修改快影设置，例如把 download_root 改到另一块盘、切换 subscription_save_mode、修改 save_root 或清晰度。执行前先调用 get_settings 并向用户确认。",
+        "description": "修改快影设置。download_root 只能从 list_storage 返回的可写目录里选；interval_minutes 最小 20；下载目录为空或越界会直接报错，不会静默改写。执行前先调用 get_settings 并向用户确认。",
         "inputSchema": {
             "type": "object",
             "properties": {

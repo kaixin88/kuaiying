@@ -101,8 +101,22 @@ TITLE_HINTS = ("漫剧", "短剧", "微短剧", "国漫", "日漫", "动漫", "�
                "连续剧", "电影", "综艺", "纪录片", "剧场版", "合集", "全集", "完结", "未删减",
                "高清", "超清", "蓝光", "4k", "2160p", "1080p", "720p", "在线观看", "免费")
 DOUBAN_SEARCH_API = "https://m.douban.com/rexxar/api/v2/search/subjects"
+# AI 操控会秒级连发：片名过长、单请求等太久都会把后面的请求拖死。
+MAX_TITLE_LENGTH = 60
+MAX_SEARCH_TIMEOUT = 10
+SEARCH_BUDGET = 12
 _DOUBAN_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _DOUBAN_LOCK = threading.Lock()
+
+
+def validate_title(title: str) -> str:
+    """片名校验：AI 传超长串时不进搜索，直接快速失败。"""
+    value = str(title or "").strip()
+    if not value:
+        raise ValueError("请输入剧名或影片名")
+    if len(value) > MAX_TITLE_LENGTH:
+        raise ValueError(f"片名太长（{len(value)} 字），请只传片名，最多 {MAX_TITLE_LENGTH} 字")
+    return value
 
 
 def log(message: str) -> None:
@@ -613,6 +627,7 @@ def db_connect() -> sqlite3.Connection:
     db = sqlite3.connect(DB_FILE, timeout=30, factory=AutoCloseConnection, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=30000")
+    db.execute("PRAGMA wal_autocheckpoint=1000")
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA foreign_keys=ON")
     # 建表和迁移只在需要时写一次，日常连库全部是读，不再抢写锁。
@@ -627,6 +642,18 @@ def db_connect() -> sqlite3.Connection:
                 log(f"数据库初始化被占用，先按只读继续：{exc}")
             time.sleep(0.8 * (attempt + 1))
     return db
+
+
+def checkpoint_db() -> None:
+    """把 WAL 合回主库并截断，避免长期运行后 kuaiying.db-wal 一直涨。"""
+    try:
+        db = sqlite3.connect(DB_FILE, timeout=5)
+        try:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            db.close()
+    except sqlite3.DatabaseError as exc:
+        log(f"WAL 收缩跳过：{exc}")
 
 
 def record_activity(db: sqlite3.Connection, message: str) -> None:
@@ -686,6 +713,24 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
     return int(row["id"])
 
 
+def fill_episode_totals(limit: int = 5) -> None:
+    """后台补追剧总集数：只在巡检线程里跑，读列表永远不碰网络。"""
+    db = db_connect()
+    try:
+        rows = db.execute("SELECT id,douban_id FROM subscriptions "
+                          "WHERE episode_total=0 AND douban_id<>'' LIMIT ?", (int(limit),)).fetchall()
+        for row in rows:
+            try:
+                total = douban_episode_total(str(row["douban_id"]))
+            except Exception:
+                continue
+            if total:
+                db.execute("UPDATE subscriptions SET episode_total=? WHERE id=?", (total, int(row["id"])))
+                db.commit()
+    finally:
+        db.close()
+
+
 def list_subscriptions() -> list[dict]:
     db = db_connect()
     rows = db.execute("""SELECT s.*,
@@ -695,12 +740,8 @@ def list_subscriptions() -> list[dict]:
     for row in rows:
         item = dict(row)
         total = int(item.get("episode_total") or 0)
-        if not total and item.get("douban_id"):
-            total = douban_episode_total(str(item["douban_id"]))
-            if total:
-                db.execute("UPDATE subscriptions SET episode_total=? WHERE id=?", (total, int(row["id"])))
-                db.commit()
-                item["episode_total"] = total
+        # 读列表不再同步请求豆瓣：AI 会频繁调 list_subscriptions/get_settings，
+        # 一次网络抖动就把整个 /api/state 拖慢。缺失的总集数交给后台 fill_episode_totals() 补齐。
         if not total:
             match = re.search(r"(?:共|全)\s*(\d{1,3})\s*集", str(item.get("meta") or ""))
             total = int(match.group(1)) if match else 0
@@ -1249,7 +1290,7 @@ def _search_services(cfg: dict) -> list:
     return services
 
 
-def all_results(title: str, cfg: dict, budget: float = 20.0) -> tuple[list[dict], str]:
+def all_results(title: str, cfg: dict, budget: float = 12.0) -> tuple[list[dict], str]:
     """不过滤片名、清晰度和有效期，把各源的原始命中全倒出来，给「搜不到时」兜底。
 
     只做两件确定性的事：剥掉类型词多查一轮、按分享链接去重。
@@ -1275,7 +1316,7 @@ def all_results(title: str, cfg: dict, budget: float = 20.0) -> tuple[list[dict]
         except Exception as exc:
             log(f"放出全部结果时快搜源不可用：{exc}")
             errors.append(f"快搜源：{exc}")
-    per_request = max(3, min(12, int(cfg.get("request_timeout", 25))))
+    per_request = max(3, min(MAX_SEARCH_TIMEOUT, int(cfg.get("request_timeout", 25))))
     services = _search_services(cfg)
     for service in services:
         for query in queries:
@@ -1355,6 +1396,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
     errors = []
     kuaisou_count = 0
     kuaisou_error = ""
+    started = time.time()
     if include_fast and cfg.get("kuaisou_enabled", True):
         try:
             import kuaisou
@@ -1377,10 +1419,17 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             continue
         seen_services.add(service_key)
         services.append(service)
+    timed_out = False
     for query in variants:
         for service in services:
+            left = SEARCH_BUDGET - (time.time() - started)
+            if left <= 1:
+                errors.append(f"搜索服务响应超时（已等 {int(SEARCH_BUDGET)} 秒）")
+                timed_out = True
+                break
             try:
-                rows = search_one(service, query, cfg["source_drives"], int(cfg.get("request_timeout", 25)))
+                rows = search_one(service, query, cfg["source_drives"],
+                                  int(min(cfg.get("request_timeout", 25), MAX_SEARCH_TIMEOUT, left)))
             except Exception as exc:  # 单服务失败不阻断后续服务
                 errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
                 continue
@@ -1391,6 +1440,8 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             # 快搜开启时始终补查 Pansou，避免快搜只有一两条就提前截断。
             if not (include_fast and cfg.get("kuaisou_enabled", True)) and found and set(cfg["qualities"]).issubset(available):
                 break
+        if timed_out:
+            break
         # 结果够就用原串收工；只有少得可怜时才退到更宽松的片名再查一轮。
         if len(found) >= MIN_RESULTS_PER_SEARCH:
             break
@@ -1824,6 +1875,11 @@ def run_once() -> list[dict]:
 
 def _run_once_unlocked() -> list[dict]:
     cfg = load_config()
+    # 总集数在后台补，读列表接口不再等豆瓣。
+    try:
+        fill_episode_totals()
+    except Exception as exc:
+        log(f"补总集数失败：{exc}")
     db = db_connect()
     try:
         sweep = maintenance.maybe_daily_sweep(
@@ -1849,6 +1905,7 @@ def _run_once_unlocked() -> list[dict]:
     dead = verify_round(cfg)
     if dead:
         record_activity(db, f"链接复核：发现 {dead} 条失效记录；不会删除你的网盘文件")
+    checkpoint_db()
     return results
 
 

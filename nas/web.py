@@ -448,9 +448,7 @@ class Handler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         try:
             if route == "/api/search":
-                title = str(data.get("title") or "").strip()
-                if not title:
-                    raise ValueError("请输入剧名或影片名")
+                title = core.validate_title(data.get("title"))
                 cfg = core.load_config()
                 drives = authorized_drives()
                 douban, douban_error = [], ""
@@ -468,9 +466,7 @@ class Handler(BaseHTTPRequestHandler):
                            "douban_error": douban_error, "drives": drives,
                            "resource_error": "" if drives else "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
             elif route == "/api/search/resources/fast":
-                title = str(data.get("title") or "").strip()
-                if not title:
-                    raise ValueError("请输入剧名或影片名")
+                title = core.validate_title(data.get("title"))
                 cfg = core.load_config()
                 drives = authorized_drives()
                 if not drives:
@@ -479,6 +475,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 search_cfg = dict(cfg)
                 search_cfg["source_drives"] = drives
+                search_cfg["request_timeout"] = min(int(search_cfg.get("request_timeout") or 25), core.MAX_SEARCH_TIMEOUT)
                 try:
                     items = [x for x in core.fast_search(title, search_cfg) if x.get("trusted")]
                     result = build_search_results(items, cfg)
@@ -488,13 +485,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok": True, "title": title, "results": result, "drives": drives,
                            "resource_error": resource_error})
             elif route == "/api/search/resources":
-                title = str(data.get("title") or "").strip()
-                if not title:
-                    raise ValueError("请输入剧名或影片名")
+                title = core.validate_title(data.get("title"))
                 cfg = core.load_config()
                 drives = authorized_drives()
                 search_cfg = dict(cfg)
                 search_cfg["source_drives"] = drives
+                search_cfg["request_timeout"] = min(int(search_cfg.get("request_timeout") or 25), core.MAX_SEARCH_TIMEOUT)
                 if not drives:
                     self.json({"ok": True, "title": title, "results": [], "drives": [],
                                "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
@@ -512,22 +508,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok": True, "title": title, "results": result, "drives": drives,
                            "resource_error": resource_error, "clean_meta": clean_meta, **page_meta})
             elif route == "/api/search/resources/more":
-                title = str(data.get("title") or "").strip()
-                if not title:
-                    raise ValueError("请输入剧名或影片名")
+                title = core.validate_title(data.get("title"))
                 page = int(data.get("page") or 2)
                 result, page_meta = pool_page(title, page)
                 core.log_activity(f"网页加载更多：{title} 第 {page_meta['page']} 页，{len(result)} 条")
                 self.json({"ok": True, "title": title, "results": result, **page_meta})
             elif route == "/api/search/resources/all":
                 # 「搜不到」时的兜底：不按片名、清晰度过滤，也不验活，把原始命中全倒出来。
-                title = str(data.get("title") or "").strip()
-                if not title:
-                    raise ValueError("请输入剧名或影片名")
+                title = core.validate_title(data.get("title"))
                 cfg = core.load_config()
                 drives = authorized_drives()
                 search_cfg = dict(cfg)
                 search_cfg["source_drives"] = drives
+                search_cfg["request_timeout"] = min(int(search_cfg.get("request_timeout") or 25), core.MAX_SEARCH_TIMEOUT)
                 resource_error = ""
                 page_meta = {"page": 1, "total": 0, "page_size": PAGE_SIZE, "has_more": False}
                 try:
@@ -544,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                 with SEARCH_LOCK:
                     cached = SEARCH_CACHE.get(search_id)
                 if not cached:
-                    raise ValueError("搜索结果已过期，请重新搜索后再操作")
+                    raise ValueError("片源编号不存在或已过期，请重新 search 获取最新 id")
                 candidate = cached[1]
                 cfg = core.load_config()
                 action = str(data.get("action") or "transfer")
@@ -596,6 +589,7 @@ class Handler(BaseHTTPRequestHandler):
                                            int(cfg.get("partial_min_age_hours") or 24))
                 core.log_activity(f"本地清理：{mode}，删除 {result['removed']} 个文件，"
                                   f"释放 {result['removed_bytes'] / 1048576:.1f} MB")
+                core.checkpoint_db()
                 self.json({"ok": True, "result": result})
             elif route == "/api/cleanup/tasks":
                 if not data.get("confirm"):
@@ -615,6 +609,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = housekeeping.reset_records(str(data.get("phrase") or ""),
                                                     bool(data.get("confirm")))
                 core.log_activity("已重置业务数据：追剧/片源/任务/活动记录全清，网盘授权保留")
+                core.checkpoint_db()
                 self.json({"ok": True, "result": result})
             elif route == "/api/ai/test":
                 cfg = core.load_config()
@@ -645,11 +640,29 @@ class Handler(BaseHTTPRequestHandler):
                     elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
                         value = bool(value)
                     elif key == "download_threads":
-                        value = max(4, min(6, int(value)))
-                    elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",
-                                 "ai_min_candidates", "ai_timeout"):
-                        floor = core.MIN_INTERVAL_MINUTES if key == "interval_minutes" else 1
-                        value = max(floor, int(value))
+                        try:
+                            value = int(value)
+                        except (TypeError, ValueError):
+                            raise ValueError("每文件分片数必须是整数 4、5 或 6")
+                        if value not in (4, 5, 6):
+                            raise ValueError("每文件分片数只能是 4、5 或 6 段")
+                    elif key == "interval_minutes":
+                        try:
+                            value = int(value)
+                        except (TypeError, ValueError):
+                            raise ValueError("追剧间隔必须是整数分钟")
+                        if value < core.MIN_INTERVAL_MINUTES:
+                            # 以前静默改成 20，AI 拿到 ok 会向用户复述错误结果。
+                            raise ValueError(f"追剧间隔最小 {core.MIN_INTERVAL_MINUTES} 分钟")
+                    elif key in ("verify_sample", "partial_min_age_hours", "ai_min_candidates", "ai_timeout"):
+                        try:
+                            value = max(1, int(value))
+                        except (TypeError, ValueError):
+                            raise ValueError(f"{key} 必须是正整数")
+                    elif key == "download_root":
+                        value = str(value).strip()
+                        if not value:
+                            raise ValueError("下载目录不能为空；先调用 list_storage 选一个可写目录")
                     else:
                         value = str(value).strip()
                     if key == "ai_api_key" and not value:
@@ -703,14 +716,13 @@ class Handler(BaseHTTPRequestHandler):
                     core.remove_subscription(int(data["id"]))
                     self.json({"ok": True, "run_now": False})
                 else:
-                    title = str(data.get("title") or "").strip()
-                    if not title:
-                        raise ValueError("剧名不能为空")
+                    title = core.validate_title(data.get("title"))
                     sub_id = core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
                                                    cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""),
-                                                   episode_total=core.douban_episode_total(str(data.get("douban_id") or "")))
+                                                   episode_total=0)
+                    # 立即返回，让 AI/前端先说「已加入追剧」；总集数和首轮巡检都在后台补。
                     core.trigger_run_now()
-                    self.json({"ok": True, "id": sub_id, "run_now": True})
+                    self.json({"ok": True, "id": sub_id, "run_now": "queued"})
             elif route == "/api/subscription/clean":
                 sub_id = int(data.get("id") or 0)
                 if not sub_id:
