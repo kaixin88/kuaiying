@@ -196,7 +196,7 @@ def clean(root: Path, mode: str, confirm: bool = False, min_age_hours: int = 24)
     if not confirm:
         raise ValueError("清理需要先确认")
     if mode not in ("partials", "duplicates"):
-        raise ValueError("不支持的清理类型")
+        raise ValueError("清理类型只支持 partials（残留分片）或 duplicates（同集重复文件）")
     raw = _scan(root, min_age_hours)
     root = raw["root"]
     if mode == "partials":

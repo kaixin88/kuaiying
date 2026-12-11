@@ -76,7 +76,8 @@ class AllResultsTests(unittest.TestCase):
             {"note": "逆徒 全 62 集 480p", "url": "https://pan.quark.cn/s/b", "file_count": 62},
         ]}}}
         with mock.patch.object(core, "http_json", return_value=payload) as http:
-            rows = core.all_results("逆徒 漫剧", cfg)
+            rows, error = core.all_results("逆徒 漫剧", cfg)
+        self.assertEqual(error, "")
         self.assertEqual([x["file_count"] for x in rows], [62, 3])
         # 原串和剥掉类型词的片名各查一轮
         self.assertEqual(http.call_count, 2)

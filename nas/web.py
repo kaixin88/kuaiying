@@ -41,6 +41,17 @@ VERIFY_PROGRESS = {}   # 片名 -> [已校验, 总数, 是否结束]
 PROGRESS_LOCK = threading.Lock()
 
 
+def _job_id(route: str) -> int:
+    """/api/jobs/<id>/xxx 里的 id 必须是数字；否则给一句人话，不把 Python 报错抛给用户。"""
+    try:
+        value = int(route.split("/")[3])
+    except (IndexError, ValueError):
+        raise ValueError("任务编号不正确")
+    if value <= 0:
+        raise ValueError("任务编号不正确")
+    return value
+
+
 def ui_token() -> str:
     env_token = os.environ.get("KUAIYING_UI_TOKEN", "").strip()
     if len(env_token) >= 32:
@@ -76,6 +87,7 @@ def public_config(cfg: dict) -> dict:
     value["search_ready"] = bool(cfg.get("search_services") or cfg.get("internal_search_services")
                                   or cfg.get("kuaisou_enabled"))
     value.pop("internal_search_services", None)
+    value.pop("search_services", None)
     value.pop("search_services_configured", None)
     for name in list(value):
         if name.startswith("kuaisou_"):
@@ -96,9 +108,15 @@ def state_payload() -> dict:
         except Exception:
             auth_map[drive] = False
     profiles = account.profiles(auth_map)
+    verified = core.auth_verified_map()
+    auth_state = {}
+    for drive, ok in auth_map.items():
+        entry = {"ok": ok, "profile": profiles.get(drive) or {"name": "", "avatar": ""}}
+        if drive in verified:
+            entry["verified"] = verified[drive]
+        auth_state[drive] = entry
     return {"config": public_config(cfg), "resolved_download_root": download_root,
-            "auth": {drive: {"ok": ok, "profile": profiles.get(drive) or {"name": "", "avatar": ""}}
-                     for drive, ok in auth_map.items()},
+            "auth": auth_state,
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "jobs": core.list_transfer_jobs(),
             "activity": core.list_activity()}
@@ -405,15 +423,21 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/fs":
                 requested = parse_qs(parsed.query).get("path", [""])[0]
                 path = Path(requested).expanduser() if requested else core.download_root_path()
-                path = path.resolve()
+                path = core.assert_path_allowed(path)
                 if not path.is_dir():
                     raise ValueError("目录不存在")
-                entries = [{"name": x.name, "path": str(x)} for x in path.iterdir() if x.is_dir()]
+                try:
+                    children = list(path.iterdir())
+                except PermissionError:
+                    raise PermissionError("这个目录没有读取权限")
+                entries = [{"name": x.name, "path": str(x)} for x in children if x.is_dir()]
                 entries.sort(key=lambda x: x["name"].lower())
                 self.json({"path": str(path), "parent": str(path.parent) if path.parent != path else "",
                            "directories": entries[:300]})
             else:
                 self.error("接口不存在", 404)
+        except PermissionError as exc:
+            self.error(exc, 403)
         except Exception as exc:
             self.error(exc, 500)
 
@@ -507,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
                 resource_error = ""
                 page_meta = {"page": 1, "total": 0, "page_size": PAGE_SIZE, "has_more": False}
                 try:
-                    rows = core.all_results(title, search_cfg)
+                    rows, resource_error = core.all_results(title, search_cfg)
                     pool_store(title, rows, verify=False)
                     result, page_meta = pool_page(title, 1)
                 except Exception as exc:
@@ -541,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = jobs.start_fetch(drive, path, mode, title, str(data.get("download_root") or ""), sub_id)
                 self.json({"ok": True, "job": job, "duplicate": bool(job.get("duplicate"))})
             elif route.startswith("/api/jobs/") and route.endswith("/download"):
-                job_id = int(route.split("/")[3])
+                job_id = _job_id(route)
                 job = core.get_transfer_job(job_id)
                 if not job:
                     raise ValueError("任务不存在")
@@ -551,10 +575,10 @@ class Handler(BaseHTTPRequestHandler):
                     str(job["target_drive"]), str(job["remote_folder"]), "folder", str(job["title"]),
                     str(job.get("download_root") or ""), job.get("subscription_id"))})
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
-                job_id = int(route.split("/")[3])
+                job_id = _job_id(route)
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})
             elif route.startswith("/api/jobs/") and route.endswith("/delete"):
-                job_id = int(route.split("/")[3])
+                job_id = _job_id(route)
                 if not data.get("confirm"):
                     raise ValueError("请选择删除范围后再确认")
                 self.json({"ok": True, "result": library.delete_job_files(job_id, str(data.get("scope") or "all"))})
@@ -656,6 +680,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("网盘保存目录必须是以 / 开头的绝对路径")
                 cfg["save_root"] = save_root.rstrip("/") or "/快影自动追剧"
                 if cfg.get("download_root"):
+                    cfg["download_root"] = core.validate_download_root(cfg["download_root"])
                     root = Path(cfg["download_root"]).expanduser()
                     if not root.is_absolute():
                         root = core.HOME_DIR / root
@@ -666,7 +691,7 @@ class Handler(BaseHTTPRequestHandler):
                 core.save_config(cfg)
                 self.json({"ok": True, "resolved_download_root": str(core.download_root_path(cfg))})
             elif route == "/api/fs/mkdir":
-                parent = Path(str(data.get("parent") or "")).expanduser().resolve()
+                parent = core.assert_path_allowed(Path(str(data.get("parent") or "")).expanduser())
                 name = core.safe_filename(str(data.get("name") or ""), "")
                 if not parent.is_dir() or not name:
                     raise ValueError("父目录或文件夹名称不正确")
@@ -704,7 +729,15 @@ class Handler(BaseHTTPRequestHandler):
                 pan = str(data.get("pan"))
                 core.save_drive_cookie(pan, str(data.get("cookie")))
                 account.forget(pan)
-                self.json({"ok": True})
+                # 立刻拿这份 Cookie 调一次账号信息：坏的 Cookie 以前也返回 ok=true，
+                # 用户以为授权成功，直到转存才报错。
+                verified = False
+                if pan in ("quark", "baidu"):
+                    verified = bool((account.fetch_profile(pan) or {}).get("name"))
+                    core.mark_auth_verified(pan, verified)
+                self.json({"ok": verified if pan in ("quark", "baidu") else True,
+                           "verified": verified,
+                           "error": "" if verified else "Cookie 已保存，但网盘没有返回账号信息，可能已失效，请重新获取"})
             elif route == "/api/auth/qr/start":
                 session_id = auth.start_qr(str(data.get("pan") or ""))
                 self.json({"ok": True, "session_id": session_id})
@@ -714,6 +747,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(session)
             else:
                 self.error("接口不存在", 404)
+        except PermissionError as exc:
+            self.error(exc, 403)
         except Exception as exc:
             self.error(exc, 400)
 

@@ -201,7 +201,7 @@ class WebTests(unittest.TestCase):
         raw = [{"title": "逆徒", "raw_title": "逆徒 全62集 480p", "quality": "480p",
                 "pan_type": "quark", "share_url": "https://pan.quark.cn/s/raw", "passcode": "",
                 "coverage": [], "size_bytes": 0, "file_count": 62}]
-        with mock.patch.object(core, "all_results", return_value=raw) as dump, \
+        with mock.patch.object(core, "all_results", return_value=(raw, "")) as dump, \
              mock.patch.object(core, "verify_link") as verify:
             _, result = self.request("/api/search/resources/all", "POST", {"title": "逆徒 漫剧"})
         dump.assert_called_once()

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -108,11 +109,44 @@ def log(message: str) -> None:
     print(time.strftime("[%Y-%m-%d %H:%M:%S] ") + str(message), flush=True)
 
 
+def humanize_drive_error(text: str) -> str:
+    """把网盘接口的原始 JSON 翻成人话，前端不再直接甩 600 字符的英文报错。"""
+    raw = str(text or "")
+    low = raw.lower()
+    if "capacity" in low or "space" in low or "quota" in low or "空间不足" in raw:
+        return "网盘容量不足，请清理空间或换个接收盘后再试"
+    if "401" in raw or "403" in raw or "login" in low or "cookie" in low or "auth" in low:
+        return "网盘授权失效，请到「网盘授权」重新登录后再试"
+    if "timed out" in low or "timeout" in low:
+        return "网盘响应超时，请稍后重试"
+    if "not found" in low or "404" in raw:
+        return "分享链接不存在或已失效"
+    return raw[:200] or "网盘接口返回未知错误"
+
+
 def atomic_json(path: Path, value: dict, private: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
+    # 固定 .tmp 名字会让设置页保存、后台巡检、授权回写互相抢同一个文件（1.0.21 实测）。
+    temp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(temp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Windows 上另一个线程正好在替换同一个目标时会拒绝访问；重试几次即可。
+        for attempt in range(6):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
     if private:
         try:
             os.chmod(path, 0o600)
@@ -153,10 +187,12 @@ def _parse_search_services(raw: str) -> list:
 
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
+    user: dict = {}
     if CONFIG_FILE.exists():
         try:
-            user = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if isinstance(user, dict):
+            loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                user = loaded
                 cfg.update(user)
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"config.json 无法读取：{exc}") from exc
@@ -168,13 +204,20 @@ def load_config() -> dict:
     if internal_env is not None:
         cfg["internal_search_services"] = _parse_search_services(internal_env)
     # 搜索服务允许为空：完整搜索仍会聚合内置快搜。只有快搜关闭且没有 Pansou 时才报错。
-    if os.environ.get("KUAIYING_DOWNLOAD_ROOT"):
-        cfg["download_root"] = os.environ["KUAIYING_DOWNLOAD_ROOT"].strip()
-    if os.environ.get("KUAIYING_SUBSCRIPTION_SAVE_MODE"):
-        cfg["subscription_save_mode"] = os.environ["KUAIYING_SUBSCRIPTION_SAVE_MODE"].strip().lower()
-    if os.environ.get("KUAIYING_KUAISOU_ENABLED") is not None:
-        cfg["kuaisou_enabled"] = os.environ["KUAIYING_KUAISOU_ENABLED"].strip().lower() in (
-            "1", "true", "yes", "on")
+    # 生命周期脚本注入的这些环境变量只作为「出厂默认值」：
+    # 配置文件里仍是内置默认值（用户没改过）时才用 env 兜底；用户保存过自己的值就以配置为准。
+    # 1.0.21 无条件覆盖，导致设置页改下载目录写了盘却不生效。
+    root_env = os.environ.get("KUAIYING_DOWNLOAD_ROOT")
+    if root_env and str(user.get("download_root") or DEFAULT_CONFIG["download_root"]).strip() in (
+            "", DEFAULT_CONFIG["download_root"]):
+        cfg["download_root"] = root_env.strip()
+    mode_env = os.environ.get("KUAIYING_SUBSCRIPTION_SAVE_MODE")
+    if mode_env and str(user.get("subscription_save_mode") or DEFAULT_CONFIG["subscription_save_mode"]).strip().lower() in (
+            "", DEFAULT_CONFIG["subscription_save_mode"]):
+        cfg["subscription_save_mode"] = mode_env.strip().lower()
+    kuaisou_env = os.environ.get("KUAIYING_KUAISOU_ENABLED")
+    if kuaisou_env is not None and "kuaisou_enabled" not in user:
+        cfg["kuaisou_enabled"] = kuaisou_env.strip().lower() in ("1", "true", "yes", "on")
     cfg["source_drives"] = [x for x in cfg.get("source_drives", []) if x in DRIVES] or list(DRIVES)
     if cfg.get("target_drive") not in DRIVES:
         cfg["target_drive"] = "quark"
@@ -203,14 +246,102 @@ def load_config() -> dict:
 def save_config(cfg: dict) -> None:
     # 内置搜索服务由应用生命周期注入，不写进用户配置。
     clean = {k: cfg[k] for k in DEFAULT_CONFIG if k in cfg and k != "internal_search_services"}
+    # 写回前把分片数收敛到 4–6：老配置里的 1/8 只在内存里改过，文件里还是旧值，用户会以为没生效。
+    try:
+        clean["download_threads"] = max(4, min(6, int(clean.get("download_threads") or 4)))
+    except (TypeError, ValueError):
+        clean["download_threads"] = 4
     atomic_json(CONFIG_FILE, clean, private=True)
 
 
 def download_root_path(cfg: dict | None = None) -> Path:
     value = str((cfg or load_config()).get("download_root") or "downloads").strip()
+    try:
+        value = validate_download_root(value) or DEFAULT_CONFIG["download_root"]
+    except ValueError as exc:
+        # 老配置里可能存了 /etc、../../ 之类的值：不让它把清理/下载带到应用边界外。
+        log(f"下载目录配置不安全（{exc}），改用默认目录")
+        value = DEFAULT_CONFIG["download_root"]
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = HOME_DIR / path
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
+def allowed_download_bases() -> list[Path]:
+    """允许作为下载根的位置：飞牛存储卷、外挂盘、临时目录、用户主目录、应用自己的数据目录。
+
+    下载根是「整目录清理」的作用对象，不能让 /etc、/ 或者 ../../ 越过应用边界。
+    """
+    bases = [HOME_DIR, DATA_DIR, Path(tempfile.gettempdir()), Path.home()]
+    if os.name == "posix":
+        bases += [Path("/vol1"), Path("/vol2"), Path("/vol3"), Path("/vol4"),
+                  Path("/mnt"), Path("/media"), Path("/tmp")]
+    else:
+        # Windows 只用于本地开发/测试：不放开整个盘符，否则 /etc 会被解析成 C:\etc 放行。
+        bases += [Path.cwd()]
+    out = []
+    for base in bases:
+        try:
+            out.append(base.resolve())
+        except OSError:
+            continue
+    return out
+
+
+def assert_path_allowed(path: Path) -> Path:
+    """目录浏览/新建目录只允许在应用可写范围内，越界抛 PermissionError。"""
+    target = path.expanduser().resolve()
+    for base in allowed_download_bases():
+        if target == base or base in target.parents:
+            return target
+    raise PermissionError("只能浏览存储空间、外挂盘、用户主目录或应用数据目录内的文件夹")
+
+
+def validate_download_root(value: str) -> str:
+    """校验用户填的下载根。
+
+    相对路径只允许简单目录名（落盘在应用数据目录下）；绝对路径必须位于允许的根里，
+    拒绝 ``..`` 和 ``/etc`` 这类应用边界之外的目录。返回去掉首尾空白的原始写法。
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parts = Path(raw).expanduser().parts
+    if ".." in parts:
+        raise ValueError("下载目录不能包含 ..，请直接填写目录的绝对路径")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        if len([p for p in parts if p not in ("", ".")]) != 1:
+            raise ValueError("相对路径只能填一个目录名，例如 downloads；要放到别的盘请填绝对路径")
+        return raw
+    try:
+        target = path.resolve()
+    except OSError:
+        raise ValueError(f"下载目录无法解析：{raw}")
+    for base in allowed_download_bases():
+        try:
+            target.relative_to(base)
+            return raw
+        except ValueError:
+            continue
+    raise ValueError(f"下载目录必须位于存储空间、外挂盘、用户主目录或应用数据目录内，不能使用 {raw}")
+
+
+def safe_job_download_root(value: str | None, cfg: dict | None = None) -> Path:
+    """任务里存的下载目录：越界/非法时退回设置里的默认目录，不让旧数据把任务跑挂。"""
+    try:
+        text = validate_download_root(str(value or ""))
+    except ValueError as exc:
+        log(f"任务下载目录不可用（{exc}），改用默认目录")
+        text = ""
+    if text:
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = HOME_DIR / path
+    else:
+        path = download_root_path(cfg)
     path.mkdir(parents=True, exist_ok=True)
     return path.resolve()
 
@@ -295,6 +426,24 @@ def clear_drive_auth(drive: str) -> None:
     atomic_json(AUTH_FILE, data, private=True)
 
 
+def mark_auth_verified(drive: str, verified: bool) -> None:
+    data = load_auth()
+    entry = data.get(drive)
+    if isinstance(entry, dict):
+        entry["verified"] = bool(verified)
+        entry["checked_at"] = int(time.time())
+        atomic_json(AUTH_FILE, data, private=True)
+
+
+def auth_verified_map() -> dict[str, bool | None]:
+    data = load_auth()
+    out: dict[str, bool | None] = {}
+    for drive, entry in data.items():
+        if isinstance(entry, dict):
+            out[drive] = entry.get("verified")
+    return out
+
+
 def auth_env() -> dict:
     env = os.environ.copy()
     auth = load_auth()
@@ -372,7 +521,7 @@ _SCHEMA_SQL = """
     );
 """
 # 老库升级只做一次性迁移，靠 user_version 记住做过没有；否则每次连库都要写一遍。
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _CORE_TABLES = ("subscriptions", "subscription_files", "resources", "own_shares", "activity", "transfer_jobs")
 
 
@@ -381,59 +530,97 @@ def _has_table(db: sqlite3.Connection, name: str) -> bool:
 
 
 def _upgrade_columns(db: sqlite3.Connection) -> bool:
-    """老版本缺的列补上；只在真的缺列时写库，正常连接只有几次 PRAGMA 读。"""
+    """老版本缺的列补上；只在真的缺列时写库，正常连接只有几次 PRAGMA 读。
+
+    两个进程（网页 + 后台）可能同时升级同一个旧库，ALTER 撞车会报
+    ``duplicate column name`` 并把连接留在未提交状态，后续所有写都拿到
+    ``database is locked``。这里逐列容错，撞车当成「已升级」。
+    """
     changed = False
-    columns = {r["name"] for r in db.execute("PRAGMA table_info(subscriptions)")}
-    for name, ddl in (("douban_id", "TEXT NOT NULL DEFAULT ''"), ("cover", "TEXT NOT NULL DEFAULT ''"),
-                      ("meta", "TEXT NOT NULL DEFAULT ''"),
-                      ("episode_total", "INTEGER NOT NULL DEFAULT 0")):
-        if name not in columns:
-            db.execute(f"ALTER TABLE subscriptions ADD COLUMN {name} {ddl}")
-            changed = True
-    resource_columns = {r["name"] for r in db.execute("PRAGMA table_info(resources)")}
-    for name, ddl in (("transferred_at", "TEXT"), ("source", "TEXT NOT NULL DEFAULT ''"),
-                      ("source_label", "TEXT NOT NULL DEFAULT ''"),
-                      ("file_count", "INTEGER NOT NULL DEFAULT 0")):
-        if name not in resource_columns:
-            db.execute(f"ALTER TABLE resources ADD COLUMN {name} {ddl}")
-            changed = True
-    job_columns = {r["name"] for r in db.execute("PRAGMA table_info(transfer_jobs)")}
-    for name, ddl in (("source_label", "TEXT NOT NULL DEFAULT ''"),
-                      ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
-                      ("subscription_id", "INTEGER")):
-        if name not in job_columns:
-            db.execute(f"ALTER TABLE transfer_jobs ADD COLUMN {name} {ddl}")
-            changed = True
+    for table, specs in (
+        ("subscriptions", (("douban_id", "TEXT NOT NULL DEFAULT ''"), ("cover", "TEXT NOT NULL DEFAULT ''"),
+                           ("meta", "TEXT NOT NULL DEFAULT ''"),
+                           ("episode_total", "INTEGER NOT NULL DEFAULT 0"))),
+        ("resources", (("transferred_at", "TEXT"), ("source", "TEXT NOT NULL DEFAULT ''"),
+                       ("source_label", "TEXT NOT NULL DEFAULT ''"),
+                       ("file_count", "INTEGER NOT NULL DEFAULT 0"))),
+        ("transfer_jobs", (("source_label", "TEXT NOT NULL DEFAULT ''"),
+                           ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+                           ("subscription_id", "INTEGER"))),
+    ):
+        columns = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+        for name, ddl in specs:
+            if name in columns:
+                continue
+            try:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+                changed = True
+            except sqlite3.OperationalError as exc:
+                text = str(exc).lower()
+                if "duplicate column" not in text:
+                    raise
     return changed
+
+
+_schema_lock = threading.Lock()
+_wal_path: str | None = None
+
+
+def _prepare_schema(db: sqlite3.Connection) -> None:
+    global _wal_path
+    with _schema_lock:
+        # 每个库文件只需要切一次 WAL；换了库（测试/迁移）要重新切。
+        if _wal_path != str(DB_FILE):
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.DatabaseError:
+                pass
+            _wal_path = str(DB_FILE)
+        version = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if not all(_has_table(db, name) for name in _CORE_TABLES):
+            db.executescript(_SCHEMA_SQL)
+            version = 0
+        changed = _upgrade_columns(db)
+        if version < _SCHEMA_VERSION:
+            if version < 2:
+                db.execute("""UPDATE resources SET transferred_at=(SELECT o.created_at FROM own_shares o
+                  WHERE o.resource_id=resources.id) WHERE transferred_at IS NULL
+                  AND EXISTS (SELECT 1 FROM own_shares o WHERE o.resource_id=resources.id)""")
+            if version < 3:
+                # 1.0.21 把片名里的 "Top074" 误读成第 74 集，历史行按老规则存了错误的覆盖范围；
+                # 用新规则重算一遍，避免升级后还显示"更新至 74 集"。
+                for row in db.execute("SELECT id,raw_title,coverage_json FROM resources").fetchall():
+                    fixed = json.dumps(coverage_of(row["raw_title"] or ""), ensure_ascii=False)
+                    if fixed != (row["coverage_json"] or "[]"):
+                        db.execute("UPDATE resources SET coverage_json=? WHERE id=?", (fixed, row["id"]))
+            db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            changed = True
+        if changed:
+            db.commit()
 
 
 def db_connect() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     # 后台巡检、转存任务和网页请求会同时写库；默认 5 秒就抛 database is locked，
     # 这里给 30 秒重试窗口，并用 WAL 让读请求不被写事务挡住。
-    db = sqlite3.connect(DB_FILE, timeout=30, factory=AutoCloseConnection)
+    # isolation_level=None：语句级自动提交。默认的隐式事务一旦某条写失败/连接被泄漏，
+    # 写锁会一直挂到进程重启（实测「锁 3 分钟、重启就好」）。
+    db = sqlite3.connect(DB_FILE, timeout=30, factory=AutoCloseConnection, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=30000")
-    try:
-        db.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.DatabaseError:
-        pass
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA foreign_keys=ON")
     # 建表和迁移只在需要时写一次，日常连库全部是读，不再抢写锁。
-    version = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
-    if not all(_has_table(db, name) for name in _CORE_TABLES):
-        db.executescript(_SCHEMA_SQL)
-        version = 0
-    changed = _upgrade_columns(db)
-    if version < _SCHEMA_VERSION:
-        db.execute("""UPDATE resources SET transferred_at=(SELECT o.created_at FROM own_shares o
-          WHERE o.resource_id=resources.id) WHERE transferred_at IS NULL
-          AND EXISTS (SELECT 1 FROM own_shares o WHERE o.resource_id=resources.id)""")
-        db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
-        changed = True
-    if changed:
-        db.commit()
+    for attempt in range(3):
+        try:
+            _prepare_schema(db)
+            break
+        except sqlite3.OperationalError as exc:
+            if "lock" not in str(exc).lower() and "busy" not in str(exc).lower():
+                raise
+            if attempt == 2:
+                log(f"数据库初始化被占用，先按只读继续：{exc}")
+            time.sleep(0.8 * (attempt + 1))
     return db
 
 
@@ -790,7 +977,7 @@ def coverage_of(text: str) -> list[dict]:
     if upto:
         return [{"season": season, "start": 1, "end": int(upto.group(1))}]
     ranges = []
-    for m in re.finditer(r"(?:s(\d{1,2})\s*)?(?:e|p)\s*(\d{1,3})\s*[-~至]\s*(?:s\d{1,2}\s*)?(?:e|p)\s*(\d{1,3})", text, re.I):
+    for m in re.finditer(r"(?:s(\d{1,2})\s*)?(?<![A-Za-z])(?:e|p)\s*(\d{1,3})\s*[-~至]\s*(?:s\d{1,2}\s*)?(?:e|p)\s*(\d{1,3})", text, re.I):
         a, b = int(m.group(2)), int(m.group(3))
         if 0 < a < b <= 500:
             ranges.append({"season": int(m.group(1) or season), "start": a, "end": b})
@@ -800,7 +987,8 @@ def coverage_of(text: str) -> list[dict]:
             ranges.append({"season": season, "start": a, "end": b})
     if ranges:
         return ranges
-    m = re.search(r"(?:s(\d{1,2})\s*)?(?:e|p)\s*(\d{1,3})\b", text, re.I)
+    # p/e 前面必须是行首、空格、点号或数字，不能是字母：片名 "Top074" 里的 p074 不是第 74 集。
+    m = re.search(r"(?:s(\d{1,2})\s*)?(?<![A-Za-z])(?:e|p)\s*(\d{1,3})(?!\d)", text, re.I)
     if m and 0 < int(m.group(2)) <= 500:
         return [{"season": int(m.group(1) or season), "start": int(m.group(2)), "end": int(m.group(2))}]
     m = re.search(r"第\s*(\d{1,3})\s*[集话]", text)
@@ -1056,36 +1244,56 @@ def _search_services(cfg: dict) -> list:
     return services
 
 
-def all_results(title: str, cfg: dict) -> list[dict]:
+def all_results(title: str, cfg: dict, budget: float = 20.0) -> tuple[list[dict], str]:
     """不过滤片名、清晰度和有效期，把各源的原始命中全倒出来，给「搜不到时」兜底。
 
     只做两件确定性的事：剥掉类型词多查一轮、按分享链接去重。
+    返回 ``(rows, error)``：搜索源全部不可用时 error 里带一句人话，
+    页面据此区分「真没有片源」和「搜索服务挂了」。总耗时受 budget 限制，
+    不会再出现源停机后转两分钟才回空结果的情况。
     """
     title = str(title or "").strip()
     if not title:
-        return []
+        return [], ""
     queries = title_variants(title)
     found: dict[str, dict] = {}
+    errors: list[str] = []
+    started = time.time()
     if cfg.get("kuaisou_enabled", True):
         try:
             import kuaisou
             for query in queries:
+                if time.time() - started > budget:
+                    break
                 for row in kuaisou.search_all(query, cfg):
                     found.setdefault(row["signature"], row)
         except Exception as exc:
             log(f"放出全部结果时快搜源不可用：{exc}")
-    for service in _search_services(cfg):
+            errors.append(f"快搜源：{exc}")
+    per_request = max(3, min(12, int(cfg.get("request_timeout", 25))))
+    services = _search_services(cfg)
+    for service in services:
         for query in queries:
+            left = budget - (time.time() - started)
+            if left <= 1:
+                errors.append(f"搜索服务响应超时（已等 {int(time.time() - started)} 秒）")
+                break
             try:
-                for row in search_one(service, query, list(DRIVES),
-                                      int(cfg.get("request_timeout", 25)), loose=True):
-                    found.setdefault(row["signature"], row)
+                rows = search_one(service, query, list(DRIVES), int(min(per_request, left)), loose=True)
             except Exception as exc:
                 log(f"放出全部结果时搜索源失败：{exc}")
+                errors.append("搜索服务无响应，请检查内置搜片服务或稍后重试" if _is_timeout(exc) else str(exc))
                 continue
+            for row in rows:
+                found.setdefault(row["signature"], row)
     rows = list(found.values())
     rows.sort(key=lambda x: (-int(x.get("file_count") or 0), -int(x.get("size_bytes") or 0)))
-    return rows[:300]
+    return rows[:300], ("；".join(dict.fromkeys(errors)) if not rows else "")
+
+
+def _is_timeout(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "timed out" in text or "timeout" in text
 
 
 def _dedupe_key(row: dict) -> tuple:
@@ -1238,7 +1446,7 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     except json.JSONDecodeError:
         result = {"ok": False, "error": (proc.stdout + proc.stderr)[-1500:]}
     if not result.get("ok"):
-        raise RuntimeError(str(result.get("error") or result.get("stage") or result)[:800])
+        raise RuntimeError(humanize_drive_error(str(result.get("error") or result.get("stage") or result))[:300])
     return {"drive": drive, "share_url": "",
             "passcode": "",
             "folder": result.get("folder") or cfg.get("save_root") or ""}
@@ -1289,6 +1497,9 @@ MIN_RESULTS_PER_SEARCH = 5
 # 没有集数信息的片源（综艺日期命名等）无法判断是否重复，每轮最多再试两条，
 # 优先体积大的（通常是整期合集），避免一口气转一堆重复资源。
 MAX_UNLABELED_PER_ROUND = 2
+# 同一轮里连续转存失败（最常见是网盘满）不要挨个把候选试一遍：
+# 连挂两条就停下，留一条日志，别在网盘里留一串空目录。
+MAX_CONSECUTIVE_FAILURES = 2
 
 
 def _merge_coverage(owned: dict[int, set[int]], item: dict) -> None:
@@ -1397,6 +1608,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
         checked = 0
         unlabeled_count = 0
+        consecutive_failures = 0
         for item in pool:
             # 每轮都要往后翻几条候选，不能只看排序第一的那条。
             if checked >= MAX_CANDIDATES_PER_ROUND:
@@ -1447,6 +1659,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                 db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
+                consecutive_failures = 0
                 auto_job = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
                   AND message LIKE '网盘端已入库%' ORDER BY id DESC LIMIT 1""", (title,)).fetchone()
                 job_id = int(auto_job["id"]) if auto_job else create_transfer_job(
@@ -1478,7 +1691,12 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
             except Exception as exc:
                 db.rollback()  # 转存中途失败时把未提交的写入放掉，避免后面的日志被锁住
                 failed += 1
+                consecutive_failures += 1
                 record_activity(db, f"{title} {quality}：转存失败：{exc}")
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    record_activity(db, f"{title}：连续 {consecutive_failures} 条候选转存失败，本轮先停下，"
+                                         f"检查网盘空间或授权后再试")
+                    break
         rounds = attempt + 1
         owned_count, total_count, summary = _round_summary(db, sub_id, episode_total, active)
         if not active:

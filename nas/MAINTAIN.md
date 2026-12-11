@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 143 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
+├── tests/               # 164 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -227,6 +227,16 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 **「已覆盖」只增不减（1.0.19 修的坑）**：`run_subscription()` 把 `owned` 提到复检循环**外面**只读一次，之后每轮用 `_merge_owned()` 并入库里的新进度，绝不再 `owned = _owned_episodes(...)` 重绑。原因是下载模式下任务异步跑，库里迟迟没有 `subscription_files`，每轮重读会把上一轮刚提交的范围清空，5 轮首次复检就变成同一部剧提交 5 条下载任务。配套两条硬约束：本地模式下 `_pending_downloads()` 非零就整轮跳过（连搜索都不跑），并且一轮里成功提交一条下载后立刻 `break`——同一部剧同一时刻只跑一条下载；转存模式同一轮也补了 `_merge_coverage()`，同范围的第二条片源不会再转一遍。
 
 **下载器对齐 smartdl（1.0.20）**：每个文件切成几段**完全由用户设置决定**（4–6 段，默认 4；`QuarkClient.segments_for()` 不按文件大小自动加段，仅 <8 MB 小文件仍走单连接），`core`/`web` 的钳制也改为 4–6。`downloads.DOWNLOAD_LOCK` 是**全局文件级下载槽**：`jobs._wait_download_slot()` 拿不到就先把任务写成 `queued`「排队中：全局同时只下一个文件」，再每 2 秒重试，**转存阶段的秒传不占槽**，只有真正从网盘拉文件时才占；`run_job`/`run_fetch` 都在 `finally` 释放。断流检测靠两处：分段请求 read timeout 45 秒（原来 120/300 秒），无字节即抛异常并从 `pos` 续传，最多 4 次、退避 1.5×attempt；单连接兜底同样 45 秒超时 + `Range: bytes=written-` 续传。进度不再假装 10%：`download_file(..., total_cb=)` 先把 `_probe_download()` 探到的真实总大小回调给 `downloads`，单文件任务从头就按真实 total 算百分比，完成后再校验大小。
+
+**1.0.22 按第三方测试报告修的硬约束**：
+
+- **配置优先级**：`KUAIYING_DOWNLOAD_ROOT` / `KUAIYING_SUBSCRIPTION_SAVE_MODE` 只是出厂默认，`config.json` 里存了用户改过的值就以配置为准（值等于内置默认时仍跟随环境变量，老库升级不受影响）。
+- **下载根白名单**：`core.validate_download_root()` 拒绝 `..` 与 `/etc`，只允许存储卷（`/vol*`）、`/mnt`、`/media`、`/tmp`、用户主目录、应用数据目录；`/api/fs`、`/api/fs/mkdir` 用 `assert_path_allowed()`，越界返回 403。
+- **数据库**：`sqlite3.connect(..., isolation_level=None)` 语句级自动提交，任何写失败/连接泄漏都不会把写锁挂到进程重启；`_upgrade_columns()` 逐列容错 `duplicate column name`，两个进程同时升级旧库不再首启失败；WAL 只按库文件切换一次。
+- **集数识别**：`coverage_of()` 的 `p/e` 号前面不能是字母（`Top074` 不再等于第 74 集）；`user_version=3` 时按新规则重算历史 `resources.coverage_json`。
+- **搜索兜底**：`all_results()` 返回 `(rows, error)`，总预算 20 秒，单请求最多 12 秒；源超时回「搜索服务无响应」，不再静默空结果。
+- **配置落盘**：`atomic_json()` 用 `pid.thread.tmp` 唯一临时名 + fsync + 替换重试，并发保存不再抢同一个 `config.json.tmp`；`save_config()` 把 `download_threads` 收敛到 4–6 后写回。
+- **其它**：非法任务 id 返回「任务编号不正确」；`/api/state` 不再带 `search_services`；取消下载后 `downloads.clear_partials()` 清 `.part`；转存连续 2 条失败即停止本轮；Cookie 保存后立刻校验账号信息，坏 Cookie 不再 `ok=true`；`cmd/main` 的 start 最多等 30 秒就绪，进程活着就返回 0，慢机器不再报 10500。
 
 **追剧入库与详情（`library.py`）**：
 
@@ -461,7 +471,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 143 项：
+当前 164 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -480,6 +490,7 @@ Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同�
 | `test_housekeeping.py`（7） | 任务清理只删已结束（含保留天数）、残留检查只读、清残留只动孤儿与超 24h 临时目录、重置需「清空」二字、重置后授权与配置仍在且自增序号归零 |
 | `test_local_download_guard.py`（3） | 本地模式一轮只提交一条下载、已有下载在跑时整轮跳过且不搜索、转存模式同范围不重复转存 |
 | `test_web_cleanup.py`（3） | 四个清理接口：任务清理要 confirm、残留检查/清理字段齐全、重置先拒错短语再清空订阅 |
+| `test_report_fixes.py`（21） | 1.0.21 测试报告回归：下载根不再被 env 覆盖、`..`/`/etc` 拒绝、目录越权 403 基础、语句级自动提交、重复 ALTER 容错、`Top074` 不判集、搜索超时给错误且受预算限制、并发 atomic_json、threads 写回、取消清 `.part`、state 隐藏搜索服务、非法任务 id |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 
@@ -576,7 +587,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 143 项测试，记录基线。
+3. 跑本地 164 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

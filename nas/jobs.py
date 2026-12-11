@@ -85,8 +85,7 @@ def run_job(job_id: int) -> None:
             return
         if core.job_canceled(job_id):
             return
-        root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        root = core.safe_job_download_root(job.get("download_root"), cfg)
         core.update_transfer_job(job_id, download_root=str(root), progress=5,
             message="转存完成，等待下载")
         if not _wait_download_slot(job_id):
@@ -113,8 +112,15 @@ def run_job(job_id: int) -> None:
             message=message)
         core.log_activity(f"网页下载成功：{job['title']}，{local['files']} 个文件；{cleanup_message}")
     except Exception as exc:
-        core.update_transfer_job(job_id, status="error", error=str(exc), message=str(exc))
-        core.log_activity(f"网页任务失败：{job['title']}，{exc}")
+        message = str(exc)
+        if "任务已取消" in message:
+            try:
+                removed = downloads.clear_partials(core.safe_job_download_root(job.get("download_root"), cfg))
+            except Exception:
+                removed = 0
+            message = f"任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+        core.update_transfer_job(job_id, status="error", error=message, message=message)
+        core.log_activity(f"网页任务失败：{job['title']}，{message}")
         # 自动追剧提交的下载失败：撤销已处理标记，下一轮巡检重新尝试。
         core.release_subscription_resource(job.get("subscription_id"), job.get("source_url") or "")
 
@@ -128,6 +134,8 @@ def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: boo
     if cleanup and (action != "download" or drive == "guangya"):
         raise ValueError("光鸭暂不支持下载后自动清理，请关闭清理选项")
     if action == "download":
+        if download_root:
+            download_root = core.validate_download_root(download_root)
         root = Path(download_root).expanduser() if download_root else core.download_root_path()
         if not root.is_absolute():
             root = core.HOME_DIR / root
@@ -159,8 +167,7 @@ def run_fetch(job_id: int) -> None:
     cfg = core.load_config()
     os.environ.update(core.auth_env())
     try:
-        root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        root = core.safe_job_download_root(job.get("download_root"), cfg)
         core.update_transfer_job(job_id, download_root=str(root), progress=3, message="等待下载")
         if not _wait_download_slot(job_id):
             return
@@ -183,8 +190,15 @@ def run_fetch(job_id: int) -> None:
             except Exception as exc:
                 core.log(f"下载后入库扫描失败：{exc}")
     except Exception as exc:
-        core.update_transfer_job(job_id, status="error", error=str(exc), message=str(exc))
-        core.log_activity(f"从网盘下载失败：{job['title']}，{exc}")
+        message = str(exc)
+        if "任务已取消" in message:
+            try:
+                removed = downloads.clear_partials(core.safe_job_download_root(job.get("download_root"), cfg))
+            except Exception:
+                removed = 0
+            message = "任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+        core.update_transfer_job(job_id, status="error", error=message, message=message)
+        core.log_activity(f"从网盘下载失败：{job['title']}，{message}")
 
 
 def start_fetch(drive: str, remote_path: str, mode: str, title: str, download_root: str = "",
@@ -196,6 +210,8 @@ def start_fetch(drive: str, remote_path: str, mode: str, title: str, download_ro
     if not remote_path:
         raise ValueError("缺少网盘文件路径")
     mode = "folder" if mode == "folder" else "file"
+    if download_root:
+        download_root = core.validate_download_root(download_root)
     root = Path(download_root).expanduser() if download_root else core.download_root_path()
     if not root.is_absolute():
         root = core.HOME_DIR / root

@@ -190,9 +190,18 @@ start_app() {
     "$PYTHON_BIN" kuaiying.py run --daemon >> "$LOG_FILE" 2>&1 &
     echo $! > "$AGENT_PID"
 
-    sleep 3
-    if status_app; then
-        log "快影启动完成。"
+    # 应用中心等的是「start 返回 0」。以前固定 sleep 3 就判生死，慢机器/首次建库会晚
+    # 12–15 秒才起来，被误判失败（error code 10500）并杀掉进程，用户看到启动失败。
+    for _ in $(seq 1 30); do
+        if status_app; then
+            log "快影启动完成。"
+            return 0
+        fi
+        sleep 1
+    done
+    # 还没完全就绪但进程都活着：交给应用自己继续初始化，不再杀掉重来。
+    if check_pid "$WEB_PID" && check_pid "$AGENT_PID"; then
+        log "快影已启动，服务仍在初始化（页面稍后可访问）。"
         return 0
     fi
     log "启动失败，最近日志："

@@ -31,6 +31,21 @@ def _download_threads() -> int:
         return 4
 
 
+def clear_partials(root: Path) -> int:
+    """取消任务后清掉没下完的 .part 分片；全局同时只跑一个下载，不会误删别的任务。"""
+    removed = 0
+    try:
+        for path in root.rglob("*.part"):
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+    except OSError:
+        return removed
+    return removed
+
+
 def fresh_destination(root: Path, title: str) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     base = safe_filename(title)
