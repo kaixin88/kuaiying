@@ -65,6 +65,23 @@ class DownloadRootValidationTests(ReportFixesBase):
         with self.assertRaises(PermissionError):
             core.assert_path_allowed(Path("/etc"))
 
+    def test_trim_share_path_is_allowed(self):
+        share = Path(self.temp.name) / "share" / "downloads"
+        share.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"TRIM_DATA_SHARE_PATHS": str(share)}):
+            self.assertEqual(core.validate_download_root(str(share)), str(share))
+
+    def test_trim_authorized_path_is_allowed(self):
+        target = Path(self.temp.name) / "photos"
+        target.mkdir()
+        with mock.patch.dict(os.environ, {"TRIM_DATA_ACCESSIBLE_PATHS": str(target)}):
+            self.assertEqual(core.validate_download_root(str(target)), str(target))
+
+    def test_vol_path_outside_share_is_rejected(self):
+        # 平台把用户文件访问交给授权目录；应用不能自己放开 /vol*。
+        with self.assertRaises(ValueError):
+            core.validate_download_root("/vol1/1000/别人的目录")
+
     def test_safe_job_root_falls_back_when_invalid(self):
         root = core.safe_job_download_root("/etc")
         self.assertTrue(str(root).startswith(str(Path(self.temp.name))) or root.is_dir())

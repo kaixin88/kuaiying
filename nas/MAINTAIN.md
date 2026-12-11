@@ -67,7 +67,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 164 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
+├── tests/               # 167 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -231,12 +231,14 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 **1.0.22 按第三方测试报告修的硬约束**：
 
 - **配置优先级**：`KUAIYING_DOWNLOAD_ROOT` / `KUAIYING_SUBSCRIPTION_SAVE_MODE` 只是出厂默认，`config.json` 里存了用户改过的值就以配置为准（值等于内置默认时仍跟随环境变量，老库升级不受影响）。
-- **下载根白名单**：`core.validate_download_root()` 拒绝 `..` 与 `/etc`，只允许存储卷（`/vol*`）、`/mnt`、`/media`、`/tmp`、用户主目录、应用数据目录；`/api/fs`、`/api/fs/mkdir` 用 `assert_path_allowed()`，越界返回 403。
+- **下载根白名单（按飞牛平台授权模型）**：`core.allowed_download_bases()` 只认 `TRIM_DATA_SHARE_PATHS`（`config/resource` 声明的共享目录）、`TRIM_DATA_ACCESSIBLE_PATHS`（用户授权目录）、应用数据目录、用户主目录、`/tmp`。不再放开整个 `/vol*`，避免绕过平台的目录授权。`validate_download_root()` 拒绝 `..` 与 `/etc`；`/api/fs`、`/api/fs/mkdir` 用 `assert_path_allowed()`，越界返回 403。
 - **数据库**：`sqlite3.connect(..., isolation_level=None)` 语句级自动提交，任何写失败/连接泄漏都不会把写锁挂到进程重启；`_upgrade_columns()` 逐列容错 `duplicate column name`，两个进程同时升级旧库不再首启失败；WAL 只按库文件切换一次。
 - **集数识别**：`coverage_of()` 的 `p/e` 号前面不能是字母（`Top074` 不再等于第 74 集）；`user_version=3` 时按新规则重算历史 `resources.coverage_json`。
 - **搜索兜底**：`all_results()` 返回 `(rows, error)`，总预算 20 秒，单请求最多 12 秒；源超时回「搜索服务无响应」，不再静默空结果。
 - **配置落盘**：`atomic_json()` 用 `pid.thread.tmp` 唯一临时名 + fsync + 替换重试，并发保存不再抢同一个 `config.json.tmp`；`save_config()` 把 `download_threads` 收敛到 4–6 后写回。
 - **其它**：非法任务 id 返回「任务编号不正确」；`/api/state` 不再带 `search_services`；取消下载后 `downloads.clear_partials()` 清 `.part`；转存连续 2 条失败即停止本轮；Cookie 保存后立刻校验账号信息，坏 Cookie 不再 `ok=true`；`cmd/main` 的 start 最多等 30 秒就绪，进程活着就返回 0，慢机器不再报 10500。
+
+**1.0.23 平台对齐**：`cmd/main` 的 `status` 只看网页/网关/后台三个主进程和 `app.sock`，内置搜片服务是可选组件，缺二进制或启动失败时应用仍显示为运行中；`start` 的兜底成功条件同样要求三个主进程；`uninstall_init` 停掉 `pansou.pid` 并按安装路径 `pkill` 兜底，卸载后不留 18899 端口占用。
 
 **追剧入库与详情（`library.py`）**：
 
@@ -471,7 +473,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 164 项：
+当前 167 项：
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -490,7 +492,7 @@ Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同�
 | `test_housekeeping.py`（7） | 任务清理只删已结束（含保留天数）、残留检查只读、清残留只动孤儿与超 24h 临时目录、重置需「清空」二字、重置后授权与配置仍在且自增序号归零 |
 | `test_local_download_guard.py`（3） | 本地模式一轮只提交一条下载、已有下载在跑时整轮跳过且不搜索、转存模式同范围不重复转存 |
 | `test_web_cleanup.py`（3） | 四个清理接口：任务清理要 confirm、残留检查/清理字段齐全、重置先拒错短语再清空订阅 |
-| `test_report_fixes.py`（21） | 1.0.21 测试报告回归：下载根不再被 env 覆盖、`..`/`/etc` 拒绝、目录越权 403 基础、语句级自动提交、重复 ALTER 容错、`Top074` 不判集、搜索超时给错误且受预算限制、并发 atomic_json、threads 写回、取消清 `.part`、state 隐藏搜索服务、非法任务 id |
+| `test_report_fixes.py`（24） | 1.0.21 测试报告回归：下载根不再被 env 覆盖、`..`/`/etc` 拒绝、目录越权 403 基础、语句级自动提交、重复 ALTER 容错、`Top074` 不判集、搜索超时给错误且受预算限制、并发 atomic_json、threads 写回、取消清 `.part`、state 隐藏搜索服务、非法任务 id |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 
@@ -587,7 +589,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 164 项测试，记录基线。
+3. 跑本地 167 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

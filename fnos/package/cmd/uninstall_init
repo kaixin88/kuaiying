@@ -1,12 +1,18 @@
 #!/bin/bash
 # 卸载前尽量停掉后台进程，不删除用户的追剧数据和下载文件。
 APP_DIR="${TRIM_APPDEST}"
-for pidfile in "${TRIM_PKGVAR}/web.pid" "${TRIM_PKGVAR}/gateway.pid" "${TRIM_PKGVAR}/agent.pid"; do
+for pidfile in "${TRIM_PKGVAR}/pansou.pid" "${TRIM_PKGVAR}/web.pid" \
+               "${TRIM_PKGVAR}/gateway.pid" "${TRIM_PKGVAR}/agent.pid"; do
     if [ -f "$pidfile" ]; then
         pid="$(head -n 1 "$pidfile" | tr -d '[:space:]')"
         [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
         rm -f "$pidfile"
     fi
 done
+# pid 文件可能对不上（升级过、异常退出），按安装路径兜底清理内置搜片服务，
+# 否则卸载后 18899 端口仍被旧进程占着。
+if command -v pkill >/dev/null 2>&1; then
+    pkill -f "${APP_DIR}/pansou/pansou-linux" 2>/dev/null || true
+fi
 rm -f "${APP_DIR}/app.sock"
 exit 0

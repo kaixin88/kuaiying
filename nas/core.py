@@ -270,17 +270,22 @@ def download_root_path(cfg: dict | None = None) -> Path:
 
 
 def allowed_download_bases() -> list[Path]:
-    """允许作为下载根的位置：飞牛存储卷、外挂盘、临时目录、用户主目录、应用自己的数据目录。
+    """允许作为下载根的位置：应用声明的共享目录、用户授权目录、应用自己的目录、临时目录。
 
-    下载根是「整目录清理」的作用对象，不能让 /etc、/ 或者 ../../ 越过应用边界。
+    飞牛平台把「应用能碰哪些用户文件」交给 data-share 与用户授权目录两套机制
+    （TRIM_DATA_SHARE_PATHS / TRIM_DATA_ACCESSIBLE_PATHS），应用不应该自己放开整个 /vol*，
+    否则等于绕过平台的授权模型。下载根是「整目录清理」的作用对象，也必须受同样约束。
     """
     bases = [HOME_DIR, DATA_DIR, Path(tempfile.gettempdir()), Path.home()]
     if os.name == "posix":
-        bases += [Path("/vol1"), Path("/vol2"), Path("/vol3"), Path("/vol4"),
-                  Path("/mnt"), Path("/media"), Path("/tmp")]
+        bases += [Path("/tmp")]
     else:
         # Windows 只用于本地开发/测试：不放开整个盘符，否则 /etc 会被解析成 C:\etc 放行。
         bases += [Path.cwd()]
+    for name in ("TRIM_DATA_SHARE_PATHS", "TRIM_DATA_ACCESSIBLE_PATHS"):
+        for item in str(os.environ.get(name) or "").split(":"):
+            if item.strip():
+                bases.append(Path(item.strip()))
     out = []
     for base in bases:
         try:

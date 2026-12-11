@@ -105,8 +105,11 @@ check_pid() {
 }
 
 status_app() {
+    # 应用是否可用只看主服务：网页、统一网关、后台巡检都在，Socket 已创建。
+    # 内置搜片服务是可选组件（缺当前架构二进制时应降级运行），不能因为它没起来
+    # 就把整个应用报成「未运行」，否则应用中心的状态和实际页面不一致。
     check_pid "$WEB_PID" && check_pid "$GATEWAY_PID" && check_pid "$AGENT_PID" \
-        && check_pid "$PANSOU_PID" && [ -S "$SOCKET_PATH" ]
+        && [ -S "$SOCKET_PATH" ]
 }
 
 start_pansou() {
@@ -199,8 +202,8 @@ start_app() {
         fi
         sleep 1
     done
-    # 还没完全就绪但进程都活着：交给应用自己继续初始化，不再杀掉重来。
-    if check_pid "$WEB_PID" && check_pid "$AGENT_PID"; then
+    # 还没完全就绪但三个主进程都活着：交给应用自己继续初始化，不再杀掉重来。
+    if check_pid "$WEB_PID" && check_pid "$GATEWAY_PID" && check_pid "$AGENT_PID"; then
         log "快影已启动，服务仍在初始化（页面稍后可访问）。"
         return 0
     fi
