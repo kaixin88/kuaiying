@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import time
 import urllib.request
 import uuid
@@ -17,11 +18,15 @@ from drives.quark_cli import QuarkClient
 
 Progress = None
 
+# 全局下载槽：一次只下一个文件、按提交顺序排队（smartdl 口径）。
+# 转存（云端秒传）不占用此槽，只有真正从网盘拉文件时才拿。
+DOWNLOAD_LOCK = threading.Lock()
+
 
 def _download_threads() -> int:
-    """夸克下载分片数，默认 4；服务端不支持分段时会自动退回单连接。"""
+    """每个文件的分片数，强制 4–6 段；用户设置只在区间内生效。"""
     try:
-        return max(1, min(8, int(load_config().get("download_threads") or 4)))
+        return max(4, min(6, int(load_config().get("download_threads") or 4)))
     except Exception:
         return 4
 
@@ -260,10 +265,20 @@ def _download_quark_one(remote_path: str, root: Path, title: str, progress) -> d
     destination.mkdir(parents=True, exist_ok=True)
     target = destination / name
     part = target.with_name(target.name + ".part")
+    expected = {"total": 0}
+
+    def _total(size) -> None:
+        expected["total"] = int(size or 0)
+        if progress:
+            progress(0, expected["total"], name)
+
     if progress:
         progress(0, 0, name)
-    client.download_file(fid, str(part), threads=_download_threads(),
-        progress=(lambda written, _name=name: progress(written, 0, _name)) if progress else None)
+    client.download_file(fid, str(part), threads=_download_threads(), total_cb=_total,
+        progress=(lambda written, _name=name: progress(written, expected["total"], _name)) if progress else None)
+    got = part.stat().st_size
+    if expected["total"] and got != expected["total"]:
+        raise RuntimeError(f"文件大小校验失败：{name}（{got}/{expected['total']}）")
     part.replace(target)
     size = target.stat().st_size
     if progress:
@@ -304,15 +319,29 @@ def _download_baidu_one(remote_path: str, root: Path, title: str, progress) -> d
     request = urllib.request.Request(info["dlink"], headers={
         "User-Agent": "netdisk;P2SP;2.2.91.136", "Referer": "https://pan.baidu.com/"})
     written = 0
-    with client.opener.open(request, timeout=120) as response, part.open("wb") as output:
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
+    last_error = None
+    for attempt in range(1, 4):
+        written = 0
+        try:
+            # timeout=45：服务端断流（长时间不吐字节）会抛异常并重试，不会挂死。
+            with client.opener.open(request, timeout=45) as response, part.open("wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    written += len(chunk)
+                    if progress:
+                        progress(written, int(info.get("size") or 0), name)
+            last_error = None
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt >= 3:
                 break
-            output.write(chunk)
-            written += len(chunk)
-            if progress:
-                progress(written, int(info.get("size") or 0), name)
+            time.sleep(2 * attempt)
+    if last_error is not None:
+        raise RuntimeError(f"下载中断（已写入 {written} 字节）：{last_error}")
     size = part.stat().st_size
     expected = int(info.get("size") or 0)
     if expected and size != expected:

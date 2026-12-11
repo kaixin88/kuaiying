@@ -621,7 +621,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
                         value = bool(value)
                     elif key == "download_threads":
-                        value = max(1, min(8, int(value)))
+                        value = max(4, min(6, int(value)))
                     elif key in ("interval_minutes", "verify_sample", "partial_min_age_hours",
                                  "ai_min_candidates", "ai_timeout"):
                         floor = core.MIN_INTERVAL_MINUTES if key == "interval_minutes" else 1

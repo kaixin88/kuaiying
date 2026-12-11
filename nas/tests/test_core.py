@@ -513,11 +513,12 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(cfg["qualities"], ["1080p"])
 
     def test_download_threads_are_clamped(self):
+        """每个文件强制 4–6 段：老配置里的 1/8 也在保存时收敛到区间内。"""
         self.assertEqual(core.load_config()["download_threads"], 4)
         core.save_config({"download_threads": 99})
-        self.assertEqual(core.load_config()["download_threads"], 8)
+        self.assertEqual(core.load_config()["download_threads"], 6)
         core.save_config({"download_threads": 1})
-        self.assertEqual(core.load_config()["download_threads"], 1)
+        self.assertEqual(core.load_config()["download_threads"], 4)
         core.save_config({"download_threads": "abc"})
         self.assertEqual(core.load_config()["download_threads"], 4)
 

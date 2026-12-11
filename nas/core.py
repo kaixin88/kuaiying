@@ -185,7 +185,8 @@ def load_config() -> dict:
         threads = int(cfg.get("download_threads") or 4)
     except (TypeError, ValueError):
         threads = 4
-    cfg["download_threads"] = max(1, min(8, threads))
+    # 每个文件强制 4–6 段（smartdl 口径），老配置里的 1/8 也在保存时收敛到区间内。
+    cfg["download_threads"] = max(4, min(6, threads))
     cfg["partial_min_age_hours"] = max(1, int(cfg.get("partial_min_age_hours") or 24))
     cfg["ai_min_candidates"] = max(1, int(cfg.get("ai_min_candidates") or 3))
     cfg["ai_timeout"] = max(10, int(cfg.get("ai_timeout") or 30))

@@ -27,9 +27,23 @@ def _progress(job_id: int, done: int, total: int, current: str) -> None:
     if now - _last_progress.get(job_id, 0) < 0.7 and (not total or done < total):
         return
     _last_progress[job_id] = now
-    percent = min(99, round(done * 100 / total)) if total else 10
+    percent = min(99, round(done * 100 / total)) if total else 1
     core.update_transfer_job(job_id, status="downloading", progress=percent,
         downloaded_bytes=int(done), total_bytes=int(total), message="正在下载 " + str(current)[-150:])
+
+
+def _wait_download_slot(job_id: int) -> bool:
+    """全局下载槽：同一时间只下一个文件，后来者保持排队状态，按提交顺序进入。
+
+    返回 False 表示排队期间任务被取消，调用方应直接退出。
+    """
+    if downloads.DOWNLOAD_LOCK.acquire(blocking=False):
+        return True
+    core.update_transfer_job(job_id, status="queued", message="排队中：全局同时只下一个文件，前一个下完就轮到它")
+    while not core.job_canceled(job_id):
+        if downloads.DOWNLOAD_LOCK.acquire(timeout=2):
+            return True
+    return False
 
 
 def _cleanup(job_id: int, drive: str, folder: str) -> tuple[bool, str]:
@@ -73,11 +87,18 @@ def run_job(job_id: int) -> None:
             return
         root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
-        core.update_transfer_job(job_id, download_root=str(root), status="downloading", progress=5,
-            message="转存完成，开始下载到 NAS")
-        local = downloads.download_remote(job["target_drive"], transfer["folder"], root,
-                                          f"{job['title']} {job.get('quality') or ''}".strip(),
-                                          lambda d, t, c: _progress(job_id, d, t, c))
+        core.update_transfer_job(job_id, download_root=str(root), progress=5,
+            message="转存完成，等待下载")
+        if not _wait_download_slot(job_id):
+            return
+        try:
+            core.update_transfer_job(job_id, status="downloading", progress=5,
+                message="转存完成，开始下载到 NAS")
+            local = downloads.download_remote(job["target_drive"], transfer["folder"], root,
+                                              f"{job['title']} {job.get('quality') or ''}".strip(),
+                                              lambda d, t, c: _progress(job_id, d, t, c))
+        finally:
+            downloads.DOWNLOAD_LOCK.release()
         if not local.get("files") or not Path(local["path"]).is_dir():
             raise RuntimeError("下载结果为空，已保留网盘文件")
         core.update_transfer_job(job_id, local_path=local["path"], progress=100,
@@ -140,11 +161,17 @@ def run_fetch(job_id: int) -> None:
     try:
         root = Path(job.get("download_root") or str(core.download_root_path(cfg))).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
-        core.update_transfer_job(job_id, download_root=str(root), status="downloading", progress=3,
-            message="正在从网盘下载到 NAS")
-        local = downloads.download_any(job["target_drive"], job["source_url"],
-                                       str(job.get("quality") or "") or "file", root, job["title"],
-                                       lambda d, t, c: _progress(job_id, d, t, c))
+        core.update_transfer_job(job_id, download_root=str(root), progress=3, message="等待下载")
+        if not _wait_download_slot(job_id):
+            return
+        try:
+            core.update_transfer_job(job_id, status="downloading", progress=3,
+                message="正在从网盘下载到 NAS")
+            local = downloads.download_any(job["target_drive"], job["source_url"],
+                                           str(job.get("quality") or "") or "file", root, job["title"],
+                                           lambda d, t, c: _progress(job_id, d, t, c))
+        finally:
+            downloads.DOWNLOAD_LOCK.release()
         core.update_transfer_job(job_id, local_path=local["path"], status="completed", progress=100,
             downloaded_bytes=local.get("bytes") or 0,
             message=f"已下载到 NAS：{local['files']} 个文件")

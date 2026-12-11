@@ -483,6 +483,17 @@ class QuarkClient:
             return int(match.group(1)) if match else 0
 
     @staticmethod
+    def segments_for(total: int, hint: int = 0) -> int:
+        """每个文件强制 4–6 段（smartdl 口径）：≥2 GiB 切 6 段，其余 4 段。"""
+        if total and total < (8 << 20):
+            return 1  # 太小的文件切段反而更慢，单连接即可
+        if total >= (2 << 30):
+            return 6
+        if hint and 4 <= int(hint) <= 6:
+            return int(hint)
+        return 4
+
+    @staticmethod
     def split_ranges(total: int, threads: int) -> List[tuple]:
         """按线程数把文件切成闭区间；小文件或单线程不分段。"""
         if total <= 0:
@@ -524,11 +535,13 @@ class QuarkClient:
         def fetch(part: tuple) -> None:
             start, end = part
             pos = start
-            for attempt in range(1, 4):
+            for attempt in range(1, 5):
                 headers = dict(self.DOWNLOAD_HEADERS, Range=f"bytes={pos}-{end}")
                 try:
+                    # read timeout 45s：断流（服务端不再吐字节）会在这里抛异常，
+                    # 由下一轮从 pos 续传，而不是挂在死连接上干等。
                     with requests.get(url, headers=headers, cookies=self.client.cookies,
-                                      stream=True, allow_redirects=True, timeout=(30, 120)) as response:
+                                      stream=True, allow_redirects=True, timeout=(30, 45)) as response:
                         if response.status_code != 206:
                             raise _RangeUnsupported()
                         for block in response.iter_content(1 << 20):
@@ -548,9 +561,9 @@ class QuarkClient:
                 except _RangeUnsupported:
                     raise
                 except Exception:
-                    if attempt >= 3:
+                    if attempt >= 4:
                         raise
-                    time.sleep(attempt)
+                    time.sleep(1.5 * attempt)
 
         try:
             with open(save_path, "wb") as handle:
@@ -565,32 +578,61 @@ class QuarkClient:
             return False
         return True
 
-    def download_file(self, file_id: str, save_path: str, progress=None, threads: int = 4) -> str:
-        """优先 4~6 个分片并发下载，服务端不支持分段时退回单连接流式下载。"""
+    def _single_download(self, url: str, save_path: str, total: int, progress) -> str:
+        """单连接兜底：服务端不支持 Range 时用它；断流按已写字节续传，最多 4 次。"""
+        import requests
+
+        written = 0
+        last_error = None
+        for attempt in range(1, 5):
+            headers = dict(self.DOWNLOAD_HEADERS)
+            if written:
+                headers["Range"] = f"bytes={written}-"
+            try:
+                with requests.get(url, headers=headers, cookies=self.client.cookies,
+                                  stream=True, allow_redirects=True, timeout=(30, 45)) as response:
+                    if written and response.status_code != 206:
+                        written = 0  # 服务端不理 Range，只能从头来
+                        continue
+                    response.raise_for_status()
+                    with open(save_path, "ab" if written else "wb") as f:
+                        for chunk in response.iter_content(1 << 20):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            written += len(chunk)
+                            if progress:
+                                progress(written)
+                    return save_path
+            except Exception as exc:  # 断流/超时：保住已写字节，下一轮续传
+                last_error = exc
+                if attempt >= 4:
+                    break
+                time.sleep(1.5 * attempt)
+        raise RuntimeError(f"下载中断（已写入 {written} 字节）：{last_error}")
+
+    def download_file(self, file_id: str, save_path: str, progress=None, threads: int = 4,
+                      total_cb=None) -> str:
+        """每个文件固定切 4–6 段并发；探测到总大小后先回调 total_cb，便于显示真实进度。"""
         import requests
         url = self.get_download_url(file_id)
-        total = 0
-        if int(threads or 0) > 1:
+        try:
+            total = self._probe_download(url)
+        except Exception:
+            total = 0
+        if total and total_cb:
             try:
-                total = self._probe_download(url)
+                total_cb(total)
             except Exception:
-                total = 0
-        if total and self._parallel_download(url, save_path, total, threads, progress):
-            return save_path
-        written = 0
-        with requests.get(url, headers=self.DOWNLOAD_HEADERS, cookies=self.client.cookies,
-                          stream=True, allow_redirects=True, timeout=(30, 300)) as response:
-            response.raise_for_status()
-            with open(save_path, "wb") as f:
-                for chunk in response.iter_content(1 << 20):
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    written += len(chunk)
-                    if progress:
-                        progress(written)
-
-        return save_path
+                pass
+        if total:
+            segments = self.segments_for(total, threads)
+            try:
+                if segments > 1 and self._parallel_download(url, save_path, total, segments, progress):
+                    return save_path
+            except _RangeUnsupported:
+                pass
+        return self._single_download(url, save_path, total, progress)
 
 # ============================================================
 # 扫码登录
