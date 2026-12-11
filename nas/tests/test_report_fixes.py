@@ -240,6 +240,39 @@ class AiControlTests(ReportFixesBase):
         core.checkpoint_db()
         core.checkpoint_db()
 
+    def test_pansou_health_parses_tg_state(self):
+        payload = {"status": "ok",
+                   "liveness": {"channel_total": 0, "plugin_total": 7},
+                   "tg": {"reachable": False, "reason": "deadline exceeded"}}
+        core._PANSOU_HEALTH.clear()
+        with mock.patch.object(core, "http_json", return_value=payload):
+            info = core.pansou_health("http://pansou.local")
+        self.assertTrue(info["ok"])
+        self.assertFalse(info["tg_reachable"])
+        self.assertEqual(info["channel_total"], 0)
+        self.assertEqual(info["plugin_total"], 7)
+
+    def test_empty_search_explains_dead_tg_channel(self):
+        cfg = dict(core.DEFAULT_CONFIG)
+        cfg.update({"kuaisou_enabled": False, "search_services": [],
+                    "internal_search_services": ["http://pansou.local"],
+                    "request_timeout": 5, "source_drives": ["quark"],
+                    "target_drive": "quark", "qualities": ["1080p"]})
+        with mock.patch.object(core, "search_one", return_value=[]), \
+             mock.patch.object(core, "pansou_health",
+                               return_value={"ok": True, "tg_reachable": False,
+                                             "channel_total": 0, "plugin_total": 7}):
+            rows, meta = core.aggregate_search("测试剧", cfg, True)
+        self.assertEqual(rows, [])
+        self.assertIn("频道", meta["warning"])
+        with mock.patch.object(core, "search_one", return_value=[]), \
+             mock.patch.object(core, "pansou_health",
+                               return_value={"ok": True, "tg_reachable": False,
+                                             "channel_total": 0, "plugin_total": 7}):
+            rows, error = core.all_results("测试剧", cfg)
+        self.assertEqual(rows, [])
+        self.assertIn("频道", error)
+
 
 if __name__ == "__main__":
     unittest.main()

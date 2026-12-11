@@ -1271,12 +1271,63 @@ def search_one(service, title: str, drives: list[str], timeout: int,
         endpoint = base.rstrip("/")
         if not endpoint.endswith("/api/search"):
             endpoint += "/api/search"
-        url = endpoint + "?" + urllib.parse.urlencode({"kw": title, "pan_types": ",".join(drives)})
+        # Pansou 的契约参数是 cloud_types；部分版本不过滤，客户端仍会按真实链接再筛一遍。
+        url = endpoint + "?" + urllib.parse.urlencode({"kw": title, "cloud_types": ",".join(drives)})
     headers = dict(service.get("headers") or {})
     if service.get("token"):
         headers["Authorization"] = "Bearer " + str(service["token"])
     data = http_json(url, headers=headers, timeout=timeout)
     return candidates_from_response(data, title, loose=loose)
+
+
+_PANSOU_HEALTH: dict[str, tuple[float, dict]] = {}
+_HEALTH_LOCK = threading.Lock()
+
+
+def pansou_health(service, ttl: int = 300) -> dict:
+    """读 Pansou 的 /api/health，判断 TG 频道是否连通。
+
+    频道挂了只代表频道类资源（光鸭等）没有产出，插件仍在工作，
+    所以 status=failing 不能当成「服务不可用」。
+    """
+    if isinstance(service, str):
+        service = {"url": service}
+    base = str(service.get("url") or "").strip().rstrip("/")
+    if not base:
+        return {}
+    now = time.time()
+    with _HEALTH_LOCK:
+        hit = _PANSOU_HEALTH.get(base)
+        if hit and now - hit[0] < ttl:
+            return dict(hit[1])
+    try:
+        data = http_json(base + "/api/health", timeout=2)
+        tg = data.get("tg") or {}
+        live = data.get("liveness") or {}
+        info = {
+            "ok": True,
+            "status": str(data.get("status") or ""),
+            "tg_reachable": bool(tg.get("reachable")),
+            "channel_total": int(live.get("channel_total") or 0),
+            "plugin_total": int(live.get("plugin_total") or data.get("plugin_count") or 0),
+            "reason": str(tg.get("reason") or "")[:160],
+        }
+    except Exception as exc:
+        info = {"ok": False, "error": str(exc)[:160]}
+    with _HEALTH_LOCK:
+        _PANSOU_HEALTH[base] = (now, dict(info))
+    return info
+
+
+def search_health_warning(services: list) -> str:
+    """频道全挂时给一句准确解释，避免把「频道没产出」误报成「没有资源」。"""
+    for service in services:
+        info = pansou_health(service)
+        if info.get("ok") and not info.get("tg_reachable") \
+                and int(info.get("channel_total") or 0) == 0:
+            return ("搜片服务的 TG 频道未连通（channel_total=0），频道类资源（含光鸭）"
+                    "暂时搜不到；插件源仍在工作，稍后会自动重试")
+    return ""
 
 
 def _search_services(cfg: dict) -> list:
@@ -1334,7 +1385,12 @@ def all_results(title: str, cfg: dict, budget: float = 12.0) -> tuple[list[dict]
                 found.setdefault(row["signature"], row)
     rows = list(found.values())
     rows.sort(key=lambda x: (-int(x.get("file_count") or 0), -int(x.get("size_bytes") or 0)))
-    return rows[:300], ("；".join(dict.fromkeys(errors)) if not rows else "")
+    if rows:
+        return rows[:300], ""
+    warning = search_health_warning(services)
+    if warning:
+        errors.append(warning)
+    return [], "；".join(dict.fromkeys(errors))
 
 
 def _is_timeout(exc: Exception) -> bool:
@@ -1447,6 +1503,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             break
     if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
         raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪，且内置快搜未启用")
+    warning = search_health_warning(services) if not found else ""
     if not found and errors:
         log("部分聚合服务不可用：" + "；".join(errors))
     merged = list(found.values())
@@ -1456,6 +1513,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
     merged = dedupe_candidates(merged, str(cfg.get("target_drive") or ""))
     meta = {"dedupe_before": before, "dedupe_removed": before - len(merged),
             "kuaisou": {"used": kuaisou_count, "error": kuaisou_error},
+            "warning": warning,
             "ai": {"used": False, "before": len(merged), "after": len(merged),
                    "dropped": 0, "error": ""}}
     merged, ai_meta = ai.clean_candidates(plain or title, merged, cfg)

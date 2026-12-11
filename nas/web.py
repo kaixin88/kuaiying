@@ -501,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
                     items, clean_meta = core.aggregate_search(title, search_cfg, True, include_fast=True)
                     pool_store(title, items, verify=True)
                     result, page_meta = pool_page(title, 1)
-                    resource_error = ""
+                    resource_error = "" if result else str(clean_meta.get("warning") or "")
                 except Exception as exc:
                     result, resource_error = [], str(exc)
                 core.log_activity(f"网页搜索资源：{title}，本轮 {len(result)} 条 / 共 {page_meta['total']} 条")
