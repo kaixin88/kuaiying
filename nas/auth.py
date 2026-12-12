@@ -139,6 +139,8 @@ def cookie_login(drive: str, cookie: str | None = None) -> None:
         raise ValueError(f"{DRIVE_NAMES.get(drive, drive)}不使用 Cookie 登录，请使用官方扫码/账号授权")
     if cookie is None:
         cookie = getpass.getpass(f"粘贴{DRIVE_NAMES[drive]} Cookie（输入不显示）：")
+    if not account.validate_cookie(drive, cookie).get("name"):
+        raise ValueError("Cookie 验证失败，现有授权已保留")
     save_drive_cookie(drive, cookie)
     account.forget(drive)
     print(f"{DRIVE_NAMES[drive]} Cookie 已保存到本机")

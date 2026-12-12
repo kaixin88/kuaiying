@@ -9,16 +9,16 @@ import json
 import os
 import re
 import shutil
+from contextlib import closing
 from pathlib import Path
 
 import core
 import maintenance
+import localfiles
 from drives.quark_cli import QuarkClient
 
-JUNK_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico", ".svg",
-             ".txt", ".nfo", ".url", ".html", ".htm", ".xml", ".json", ".md",
-             ".srt", ".ass", ".ssa", ".sub", ".idx", ".cue", ".db", ".lnk",
-             ".doc", ".docx", ".pdf", ".zip", ".rar", ".7z"}
+# 媒体附件（字幕、海报、NFO、元数据和说明）都保留。
+JUNK_EXTS = {".url", ".lnk"}
 
 
 def _client() -> QuarkClient | None:
@@ -29,7 +29,10 @@ def _client() -> QuarkClient | None:
 def _children(client: QuarkClient, folder_id: str) -> list[dict]:
     rows, page = [], 1
     while True:
-        data = client.list_files(folder_id, page=page, size=200).get("data") or {}
+        result = client.list_files(folder_id, page=page, size=200)
+        if result.get("status", 200) != 200 or result.get("code", 0) != 0 or not isinstance(result.get("data"), dict):
+            raise RuntimeError("读取夸克目录失败，保留原入库记录")
+        data = result["data"]
         items = data.get("list") or []
         rows.extend(items)
         if len(items) < 200:
@@ -72,16 +75,16 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
         pass
     qualities = qualities or list(cfg.get("qualities") or [])
     root = str(cfg.get("save_root") or "/快影自动追剧").strip("/")
-    found, all_dirs, junk, ok, unknown = [], [], [], False, []
-    for quality in qualities:
-        folder_name = f"{sub['title']} {quality}".strip()
-        path = f"/{root}/{folder_name}"
+    found, all_dirs, junk, ok, unknown = [], [], [], True, []
+    paths = [(f"/{root}/" + core.safe_filename(sub["title"] + " " + quality), quality) for quality in qualities]
+    paths += _job_cloud_paths(sub, "quark")
+    for path, quality in dict.fromkeys(paths):
         fid = _find_folder(client, path)
         if not fid:
             continue
         ok = True
         files, dirs = [], []
-        _walk(client, fid, f"/{root}/{folder_name}", 1, files, dirs)
+        _walk(client, fid, path, 1, files, dirs)
         all_dirs.extend(dirs)
         for item in files:
             ext = Path(item["name"]).suffix.lower()
@@ -112,8 +115,15 @@ def _dedupe(files: list[dict]) -> tuple[list[dict], list[dict]]:
     """
     groups: dict[tuple[int, int, str], list[dict]] = {}
     keep, removed = [], []
+    identities = set()
     for item in files:
-        if int(item.get("episode") or 0) <= 0:
+        identity = item.get("fid") or item.get("path")
+        if identity:
+            key = (item.get("drive") or "", str(identity))
+            if key in identities:
+                continue  # 多个扫描入口指向同一文件，不能把它自己当重复文件删除。
+            identities.add(key)
+        if int(item.get("episode") or 0) <= 0 or item.get("episode_source") == "ai":
             keep.append(item)
             continue
         key = (int(item["season"]), int(item["episode"]), maintenance._part(item["name"]))
@@ -210,20 +220,24 @@ def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[di
         pass
     qualities = qualities or list(cfg.get("qualities") or [])
     root = str(cfg.get("save_root") or "/快影自动追剧").strip("/")
-    found, all_dirs, junk, ok, unknown = [], [], [], False, []
+    found, all_dirs, junk, ok, unknown = [], [], [], True, []
+    paths = []
     for quality in qualities:
         # 和转存脚本保持同一套目录名：非法字符替换成空格。
         folder_name = re.sub(r'[\\/:*?"<>|]+', " ", f"{sub['title']} {quality}").strip()
         path = f"/{root}/{folder_name}"
+        paths.append((path, quality))
+    paths += _job_cloud_paths(sub, "baidu")
+    for path, quality in dict.fromkeys(paths):
         try:
             entries = client.list_own(path)
+        except FileNotFoundError:
+            continue
         except Exception:
+            ok = False
             continue
-        if not entries:
-            continue
-        ok = True
         files, dirs = [], []
-        _walk_baidu(client, path, f"/{root}/{folder_name}", 1, files, dirs, entries)
+        _walk_baidu(client, path, path, 1, files, dirs, entries)
         all_dirs.extend(dirs)
         for item in files:
             ext = Path(item["name"]).suffix.lower()
@@ -258,33 +272,61 @@ def _prune_baidu(client, dirs: list[dict], root: str) -> int:
     return removed
 
 
-def _scan_local(sub: dict, cfg: dict) -> list[dict]:
-    roots = []
-    for job in core.db_connect().execute(
-            """SELECT local_path FROM transfer_jobs WHERE title=? AND action='download'
-               AND status='completed' AND local_path<>''""", (sub["title"],)).fetchall():
-        path = Path(job["local_path"])
-        if path.is_dir():
-            roots.append(path)
+def _job_cloud_paths(sub, drive):
+    with closing(core.db_connect()) as db:
+        rows = db.execute("""SELECT remote_folder,quality FROM transfer_jobs WHERE subscription_id=?
+            AND target_drive=? AND remote_folder<>'' AND cleanup_status<>'done'
+            AND action<>'fetch'""", (sub["id"], drive)).fetchall()
+    return [(r["remote_folder"], r["quality"] or "") for r in rows]
+
+
+def _local_targets(sub: dict, cfg: dict) -> tuple[set[Path], set[Path]]:
+    roots, allowed = set(), {core.download_root_path(cfg)}
+    with closing(core.db_connect()) as db:
+        jobs = db.execute("""SELECT local_path,download_root FROM transfer_jobs WHERE
+            (subscription_id=? OR (subscription_id IS NULL AND title=?))
+            AND action IN ('download','fetch') AND local_path<>''""", (sub["id"], sub["title"])).fetchall()
+    for job in jobs:
+        if job["download_root"]:
+            try:
+                value = core.validate_download_root(job["download_root"])
+                base = Path(value).expanduser()
+                allowed.add((base if base.is_absolute() else core.HOME_DIR / base).resolve())
+            except ValueError:
+                continue
+        roots.add(Path(job["local_path"]))
     try:
         base = core.download_root_path(cfg)
         if base.is_dir():
             for path in base.iterdir():
-                # 只认本剧自己的下载目录（“剧名 清晰度”），不把《剧名 第二季》等其它剧算进来。
-                if path.is_dir() and (path.name == sub["title"] or path.name.startswith(sub["title"] + " ")):
-                    roots.append(path)
+                owner = localfiles.read_json(path / localfiles.OWNER)
+                if owner:
+                    matches = owner.get("app") == "kuaiying" and owner.get("subscription_id") == sub["id"]
+                else:
+                    matches = localfiles.legacy_name(path.name, sub["title"])
+                if path.is_dir() and matches:
+                    roots.add(path)
     except Exception:
         pass
+    return roots, allowed
+
+
+def _scan_local(sub: dict, cfg: dict) -> list[dict]:
+    roots, allowed = _local_targets(sub, cfg)
     rows = []
     seen = set()
     for root in roots:
-        root = root.resolve()
-        if root in seen:
+        if not any(localfiles.safe_path(root, base) for base in allowed):
             continue
-        seen.add(root)
-        for current, names, filenames in os.walk(root):
+        root = root.resolve()
+        entries = [(root.parent, [], [root.name])] if root.is_file() else os.walk(root)
+        for current, names, filenames in entries:
+            names[:] = [n for n in names if not localfiles.is_link(Path(current, n))]
             for name in filenames:
                 path = Path(current, name)
+                if localfiles.is_link(path) or path in seen:
+                    continue
+                seen.add(path)
                 if path.suffix.lower() not in maintenance.MEDIA_EXTS:
                     continue
                 episode = maintenance._episode(name)
@@ -292,7 +334,7 @@ def _scan_local(sub: dict, cfg: dict) -> list[dict]:
                     continue
                 season, number, explicit = episode
                 if not explicit:
-                    season = maintenance._season_hint(str(path.relative_to(root))) or season
+                    season = maintenance._season_hint(str(path.relative_to(root.parent if root.is_file() else root))) or season
                 try:
                     size = path.stat().st_size
                 except OSError:
@@ -304,7 +346,13 @@ def _scan_local(sub: dict, cfg: dict) -> list[dict]:
 
 
 def _store(sub_id: int, cloud: list[dict], local: list[dict], cloud_ok: bool) -> None:
-    db = core.db_connect()
+    with closing(core.db_connect()) as db, core.transaction(db):
+        _store_rows(db, sub_id, cloud, local, cloud_ok)
+
+
+def _store_rows(db, sub_id, cloud, local, cloud_ok):
+    if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+        return
     seen = set()
     for item in cloud + local:
         path = item["path"]
@@ -312,6 +360,7 @@ def _store(sub_id: int, cloud: list[dict], local: list[dict], cloud_ok: bool) ->
         db.execute("""INSERT INTO subscription_files(subscription_id,location,drive,path,name,
           season,episode,quality,size_bytes,seen_at) VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
           ON CONFLICT(subscription_id,location,path) DO UPDATE SET name=excluded.name,
+          drive=excluded.drive,
           season=excluded.season,episode=excluded.episode,quality=excluded.quality,
           size_bytes=excluded.size_bytes,seen_at=CURRENT_TIMESTAMP""",
           (sub_id, item["location"], item.get("drive") or "", path, item["name"],
@@ -321,7 +370,16 @@ def _store(sub_id: int, cloud: list[dict], local: list[dict], cloud_ok: bool) ->
           WHERE subscription_id=? AND (location='local' OR location='cloud')""", (sub_id,)).fetchall():
         if (row["location"], row["path"]) not in seen and (row["location"] == "local" or cloud_ok):
             db.execute("DELETE FROM subscription_files WHERE id=?", (row["id"],))
-    db.commit()
+            if row["location"] == "cloud":
+                db.execute("UPDATE resources SET transferred_at=NULL WHERE subscription_id=?", (sub_id,))
+
+
+def reconcile_local(sub_id: int, cfg: dict):
+    """巡检前只对账本地，云端暂时不可用不影响本地缺集计算。"""
+    with closing(core.db_connect()) as db:
+        row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+    if row:
+        _store(sub_id, [], _scan_local(dict(row), cfg), False)
 
 
 def _ensure_auto_job(sub: dict, cfg: dict, episodes: int) -> None:
@@ -368,15 +426,19 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
         raise ValueError("追剧不存在")
     sub = dict(sub)
     drive = sub.get("target_drive") or cfg.get("target_drive")
-    if drive == "baidu":
-        client = _baidu_client()
-        if client:
-            cloud, dirs, cloud_ok, junk, unknown = _scan_cloud_baidu(sub, cfg, client)
+    try:
+        if drive == "baidu":
+            client = _baidu_client()
+            if client:
+                cloud, dirs, cloud_ok, junk, unknown = _scan_cloud_baidu(sub, cfg, client)
+            else:
+                cloud, dirs, cloud_ok, junk, unknown = [], [], False, [], []
         else:
-            cloud, dirs, cloud_ok, junk, unknown = [], [], False, [], []
-    else:
-        client = _client() if drive == "quark" else None
-        cloud, dirs, cloud_ok, junk, unknown = _scan_cloud(sub, cfg, client) if client else ([], [], False, [], [])
+            client = _client() if drive == "quark" else None
+            cloud, dirs, cloud_ok, junk, unknown = _scan_cloud(sub, cfg, client) if client else ([], [], False, [], [])
+    except Exception as exc:
+        core.log(f"云端扫描失败，保留原记录：{exc}")
+        cloud, dirs, cloud_ok, junk, unknown = [], [], False, [], []
     # 名字里认不出集数的（综艺日期命名、乱命名）：有 AI 就让它补编号，没有就留空只做提示。
     if unknown:
         try:
@@ -388,12 +450,15 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
         for item in unknown:
             number = int(guessed.get(str(item.get("name") or "")) or 0)
             if 0 < number < 1000:
-                item["episode"] = number
-                cloud.append(item)
-        unknown = [x for x in unknown if not int(x.get("episode") or 0)]
+                # AI 建议只用于展示，不参与拥有集数或删除判断。
+                item["suggested_episode"] = number
+                item["episode_source"] = "ai"
+    cloud.extend(unknown)
+    # 默认目录和历史任务路径可能指向同一目录，实际文件只登记一次。
+    cloud = list({(item.get("drive"), item["path"]): item for item in cloud}.values())
     duplicates = []
     if cloud:
-        cloud, duplicates = _dedupe(cloud)
+        _, duplicates = _dedupe(cloud)
     removed = {"removed": 0, "removed_bytes": 0}
     if prune and client and cloud_ok and (duplicates or junk):
         fids = [x["fid"] for x in duplicates] + [x["fid"] for x in junk]
@@ -406,6 +471,9 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
             count = _delete_cloud(client, fids)[0]
             empty = _prune_cloud(client, cloud, dirs).get("removed", 0)
         removed = {"removed": count, "removed_bytes": removed_bytes, "empty_folders": empty}
+        # 只有删除接口确认全部成功，才从实际文件索引中移除。
+        if count == len(fids):
+            cloud = [item for item in cloud if item not in duplicates]
     local = _scan_local(sub, cfg)
     _store(sub_id, cloud, local, cloud_ok)
     db = core.db_connect()
@@ -422,7 +490,9 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     unit = "期" if any("期" in str(x.get("name") or "") for x in (cloud + local)) else "集"
     return {"cloud": cloud_count, "local": local_count, "duplicates": len(duplicates),
             "removed": removed, "cloud_ok": cloud_ok, "unit": unit,
-            "unrecognized": len(unknown),
+             "unrecognized": len(unknown),
+            "episode_suggestions": [{"name": x["name"], "episode": x["suggested_episode"]}
+                                    for x in unknown if x.get("suggested_episode")],
             "unrecognized_samples": [str(x.get("name") or "") for x in unknown[:3]]}
 
 
@@ -466,9 +536,15 @@ def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
     if not client:
         return 0, [f"没有{name}网盘的授权，云端文件没有删除"]
     targets: dict[str, int] = {}
+    errors = []
 
     def add_folder(path: str) -> None:
         """按目录路径定位；找不到（已被删）就跳过。"""
+        normalized = path.replace("\\", "/")
+        root = str(cfg.get("save_root") or "/快影自动追剧").rstrip("/")
+        if (".." in normalized.split("/") or not any(normalized.startswith(base + "/")
+                for base in (root, "/快影自动追剧/临时下载"))):
+            return
         try:
             if drive == "baidu":
                 targets.setdefault(path, 0)
@@ -476,8 +552,8 @@ def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
                 fid = _find_folder(client, path)
                 if fid:
                     targets.setdefault(fid, 0)
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"{name}目录核对失败，文件没有删除：{exc}")
 
     if sub:
         # 追剧产生的文件按整部剧处理：各清晰度目录一起删（目录名和转存时保持一致）。
@@ -491,6 +567,8 @@ def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
             folder_name = f"{sub['title']} {quality}".strip()
             if drive == "baidu":
                 folder_name = re.sub(r'[\\/:*?"<>|]+', " ", folder_name).strip()
+            else:
+                folder_name = core.safe_filename(folder_name)
             if folder_name:
                 add_folder(f"{root}/{folder_name}")
     if folder:
@@ -509,9 +587,13 @@ def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
                 ok = client.delete_files([key]).get("status") == 200
             if ok:
                 removed += len(files)
-        except Exception:
+            else:
+                errors.append(f"{name}文件没能删除：{key}")
+        except FileNotFoundError:
             continue
-    notes = [] if removed else [f"{name}网盘里没有找到这个任务的文件（可能已删除，或当时选的是下载到 NAS）"]
+        except Exception as exc:
+            errors.append(f"{name}文件没能删除：{exc}")
+    notes = errors or ([] if removed else [f"{name}网盘里没有找到这个任务的文件（可能已删除，或当时选的是下载到 NAS）"])
     return removed, notes
 
 
@@ -519,36 +601,44 @@ def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
     paths: set[Path] = set()
     allowed: set[Path] = {core.download_root_path(cfg)}
     if str(job.get("download_root") or "").strip():
-        allowed.add(Path(job["download_root"]).expanduser().resolve())
+        try:
+            raw = core.validate_download_root(job["download_root"])
+            path = Path(raw).expanduser()
+            allowed.add((path if path.is_absolute() else core.HOME_DIR / path).resolve())
+        except ValueError:
+            pass
     if str(job.get("local_path") or "").strip():
         paths.add(Path(job["local_path"]))
-    if sub:
-        for row in core.db_connect().execute("""SELECT local_path,download_root FROM transfer_jobs
-          WHERE subscription_id=? AND action='download'""", (int(sub["id"]),)).fetchall():
-            if str(row["local_path"] or "").strip():
-                paths.add(Path(row["local_path"]))
-            if str(row["download_root"] or "").strip():
-                allowed.add(Path(row["download_root"]).expanduser().resolve())
-        try:
-            for path in core.download_root_path(cfg).iterdir():
-                # 和入库扫描用同一规则：只认本剧自己的下载目录（“剧名 清晰度”）。
-                if path.is_dir() and (path.name == sub["title"] or path.name.startswith(sub["title"] + " ")):
-                    paths.add(path)
-        except OSError:
-            pass
+    if sub and job.get("action") != "fetch":
+        owned, bases = _local_targets(sub, cfg)
+        paths.update(owned)
+        allowed.update(bases)
     removed, skipped, failed = 0, [], []
     for path in sorted(paths):
         try:
             resolved = path.expanduser().resolve()
         except OSError:
             continue
-        if not resolved.is_dir():
+        if not path.exists() and not localfiles.is_link(path):
             continue
-        if not any(resolved != root and resolved.is_relative_to(root) for root in allowed):
+        if not any(localfiles.safe_path(path, root) for root in allowed):
             skipped.append(str(resolved))
             continue
-        count = sum(len(names) for _, _, names in os.walk(resolved))
-        shutil.rmtree(resolved, ignore_errors=True)
+        try:
+            if resolved.is_file():
+                count = 1
+                resolved.unlink()
+            else:
+                # 整棵目录含链接时拒绝递归删除。
+                if any(localfiles.is_link(p) for p in resolved.rglob("*")):
+                    skipped.append(str(resolved))
+                    continue
+                count = sum(1 for p in resolved.rglob("*") if p.is_file()
+                            and p.name not in (localfiles.OWNER, localfiles.MANIFEST))
+                shutil.rmtree(resolved)
+        except OSError:
+            failed.append(str(resolved))
+            continue
         if resolved.exists():
             failed.append(str(resolved))
             continue
@@ -572,6 +662,12 @@ def delete_job_files(job_id: int, scope: str = "all") -> dict:
         raise ValueError("任务还在进行中，结束后才能删除")
     cfg = core.load_config()
     sub = _sub_of_job(job)
+    if sub:
+        with closing(core.db_connect()) as db:
+            running = db.execute("""SELECT 1 FROM transfer_jobs WHERE subscription_id=?
+                AND status IN ('queued','transferring','downloading','cleaning') LIMIT 1""", (sub["id"],)).fetchone()
+        if running:
+            raise ValueError("这部剧还有任务进行中，结束后才能删除文件")
     result = {"cloud": 0, "local": 0, "notes": []}
     if scope in ("cloud", "all"):
         if str(job.get("action") or "") == "fetch":
@@ -585,15 +681,28 @@ def delete_job_files(job_id: int, scope: str = "all") -> dict:
         result["notes"] += notes
     db = core.db_connect()
     if sub and (result["cloud"] or result["local"]):
-        locations = [loc for loc, key in (("cloud", "cloud"), ("local", "local")) if result[key]]
-        db.execute(f"""DELETE FROM subscription_files WHERE subscription_id=? AND location IN
-          ({','.join('?' * len(locations))})""", (int(sub["id"]), *locations))
+        if job.get("action") == "fetch":
+            db.execute("DELETE FROM subscription_files WHERE subscription_id=? AND location='local' AND path=?",
+                       (sub["id"], job.get("local_path") or ""))
+        else:
+            for row in db.execute("SELECT id,path FROM subscription_files WHERE subscription_id=? AND location='local'",
+                                  (sub["id"],)).fetchall():
+                if not Path(row["path"]).exists():
+                    db.execute("DELETE FROM subscription_files WHERE id=?", (row["id"],))
+            if result["cloud"]:
+                db.execute("DELETE FROM subscription_files WHERE subscription_id=? AND location='cloud'", (sub["id"],))
         # 撤销「已处理」标记：还在追剧的剧，下次巡检发现缺集会重新转存或下载。
         db.execute("UPDATE resources SET transferred_at=NULL WHERE subscription_id=?", (int(sub["id"]),))
-    db.execute("DELETE FROM transfer_jobs WHERE id=?", (int(job_id),))
+    blocked = any(any(word in note for word in ("安全", "失败", "没能删除", "没有删除下载", "授权", "需要在光鸭", "没有删除下载目录"))
+                  for note in result["notes"])
+    if not blocked:
+        db.execute("DELETE FROM transfer_jobs WHERE id=?", (int(job_id),))
+    result["record_retained"] = blocked
     db.commit()
     if result["cloud"] or result["local"]:
         core.log_activity(f"删除「{job['title']}」的文件：云端 {result['cloud']} 个，本地 {result['local']} 个")
+    elif blocked:
+        core.log_activity(f"保留任务记录「{job['title']}」：文件未完全删除，可重试")
     else:
         core.log_activity(f"移除任务记录「{job['title']}」：没有找到可删除的文件")
     return result

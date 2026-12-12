@@ -12,6 +12,7 @@ x-kuaiying-base: &kuaiying-base
     KUAIYING_CONFIG_FILE: /data/config.json
     KUAIYING_SEARCH_SERVICES: "${PANSOU_URL:-http://pansou:8888}"
     KUAIYING_DOWNLOAD_ROOT: /downloads
+    KUAIYING_ALLOWED_DOWNLOAD_BASES: /downloads
 
 services:
   kuaiying:
@@ -48,7 +49,7 @@ services:
     restart: unless-stopped
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
-      ENABLED_PLUGINS: "${PANSOU_PLUGINS:-labi,zhizhen,shandian,duoduo,muou,wanou,xiaokupan,yingso}"
+      ENABLED_PLUGINS: "${PANSOU_PLUGINS:-diduan,libvio,lou1,susu,aipan,duoduo,dyyjpro,erxiaopan,huban,meitizy,miosou,muou,quarkres,ikantv,kkv,leso,melost,xiaoyu,xiaozhang,yingso,yunso,zxzj,u3c3}"
       CHANNELS: "${PANSOU_CHANNELS:-tgsearchers7}"
       CACHE_ENABLED: "true"
       CACHE_PATH: /app/cache

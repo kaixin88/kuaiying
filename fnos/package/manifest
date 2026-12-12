@@ -1,5 +1,5 @@
 appname = KuaiyingAuto
-version = 1.0.27
+version = 1.0.29
 display_name = 快影自动追剧-影视助手
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：支持夸克网盘、百度网盘、光鸭云盘，搜豆瓣片源并校验后转存或下载，点「追剧」后定时巡检、有新集自动更新。夸克与百度用扫码或 Cookie 授权，光鸭用官方客户端扫码授权。
 source = thirdparty
@@ -14,5 +14,5 @@ desktop_applaunchname = KuaiyingAuto.Application
 ctl_stop = true
 checkport = false
 disable_authorization_path = true
-changelog = 搜索不再被响应时限截断：网页最多等 20 秒，慢查询先回「后台查询中」并自动刷新，搜索继续跑；验活最多等 8 秒，慢链接先按「待确认」展示；内置搜片插件换成实测可用的 23 个（原 8 个里 5 个已失效），同一关键词片源约提升 5 倍。
+changelog = 按审查修复文件归属、长文件名碰撞、残留清理和任务重启恢复，下载队列跨进程排队，分享加集后可补集；同时修正目标盘未列入全局来源时追剧零候选、单文件清理找不到清单、启动恢复误伤排队任务，清理核验加 mtime 快路径不再重读整部剧。
 

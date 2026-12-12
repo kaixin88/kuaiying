@@ -57,14 +57,19 @@ def ui_token() -> str:
     env_token = os.environ.get("KUAIYING_UI_TOKEN", "").strip()
     if len(env_token) >= 32:
         return env_token
-    if TOKEN_FILE.exists():
-        value = TOKEN_FILE.read_text(encoding="utf-8").strip()
-        if len(value) >= 32:
-            return value
-    value = secrets.token_urlsafe(32)
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_FILE.write_text(value, encoding="utf-8")
-    return value
+    from filelock import FileLock
+    with FileLock(TOKEN_FILE.with_suffix(".lock")):
+        if TOKEN_FILE.exists():
+            value = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if len(value) >= 32:
+                os.chmod(TOKEN_FILE, 0o600)
+                return value
+        value = secrets.token_urlsafe(32)
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            target.write(value)
+        return value
 
 
 def authorized_drives() -> list[str]:
@@ -98,10 +103,12 @@ def public_config(cfg: dict) -> dict:
 
 def state_payload() -> dict:
     cfg = core.load_config()
+    download_error = ""
     try:
         download_root = str(core.download_root_path(cfg))
-    except OSError:
+    except (OSError, ValueError) as exc:
         download_root = cfg.get("download_root") or "downloads"
+        download_error = str(exc)
     auth_map = {}
     for drive in core.DRIVES:
         try:
@@ -117,6 +124,7 @@ def state_payload() -> dict:
             entry["verified"] = verified[drive]
         auth_state[drive] = entry
     return {"config": public_config(cfg), "resolved_download_root": download_root,
+            "download_root_error": download_error,
             "auth": auth_state,
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "jobs": core.list_transfer_jobs(),
@@ -231,8 +239,12 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
     return result
 
 
-def _pool_key(title: str) -> str:
-    return re.sub(r"\s+", "", str(title or "")).lower()
+def _pool_key(title: str, cfg: dict | None = None, mode="full") -> tuple:
+    cfg = cfg or core.load_config()
+    return (str(core.DB_FILE), re.sub(r"\s+", "", str(title or "")).lower(), mode,
+            tuple(sorted(cfg.get("source_drives") or [])), tuple(sorted(cfg.get("qualities") or [])),
+            json.dumps([cfg.get("search_services"), cfg.get("internal_search_services"),
+                        cfg.get("kuaisou_enabled", True)], sort_keys=True))
 
 
 # 搜索在后台线程里跑，HTTP 最多等 SEARCH_WAIT 秒；超时就先回「后台查询中」，
@@ -244,13 +256,13 @@ SEARCH_TASK_TTL = 600
 
 
 def full_search_task(title: str, cfg: dict) -> dict:
-    key = (str(core.DB_FILE), _pool_key(title))
+    key = _pool_key(title, cfg)
     now = time.time()
     with SEARCH_TASK_LOCK:
         for old in [k for k, v in SEARCH_TASKS.items() if now - v["started"] > SEARCH_TASK_TTL]:
             SEARCH_TASKS.pop(old, None)
         task = SEARCH_TASKS.get(key)
-        if task and not task["done"]:
+        if task and not (task["done"] and task.get("error")):
             return task
         task = {"started": now, "done": False, "event": threading.Event(),
                 "error": "", "meta": {}}
@@ -259,7 +271,7 @@ def full_search_task(title: str, cfg: dict) -> dict:
     def work():
         try:
             items, meta = core.aggregate_search(title, cfg, True, include_fast=True)
-            pool_store(title, items, verify=True)
+            pool_store(title, items, verify=True, cfg=cfg)
             task["meta"] = meta or {}
         except Exception as exc:
             task["error"] = str(exc)
@@ -271,22 +283,23 @@ def full_search_task(title: str, cfg: dict) -> dict:
     return task
 
 
-def pool_store(title: str, rows: list[dict], verify: bool) -> int:
+def pool_store(title: str, rows: list[dict], verify: bool, cfg: dict | None = None) -> int:
     """把一次搜索的全部候选存进池子，返回可用总条数（超过上限只留前 300 条）。"""
-    rows = [x for x in rows if x.get("pan_type")][:POOL_MAX_ROWS]
+    rows = [x for x in rows if x.get("pan_type") in core.DRIVES
+            and core.detect_pan(x.get("share_url") or "") == x.get("pan_type")][:POOL_MAX_ROWS]
     now = time.time()
     with POOL_LOCK:
         for key in [k for k, v in SEARCH_POOLS.items() if now - v["ts"] > 3600]:
             SEARCH_POOLS.pop(key, None)
-        SEARCH_POOLS[_pool_key(title)] = {"rows": rows, "verify": verify, "ts": now,
+        SEARCH_POOLS[_pool_key(title, cfg, "full" if verify else "all")] = {"rows": rows, "verify": verify, "ts": now,
                                           "total": len(rows)}
     return len(rows)
 
 
-def pool_page(title: str, page: int) -> tuple[list[dict], dict]:
+def pool_page(title: str, page: int, cfg: dict | None = None, mode="full") -> tuple[list[dict], dict]:
     """按页取候选；验活模式下空页自动往后翻，最多连翻 3 页，避免一整页全失效。"""
     with POOL_LOCK:
-        pool = SEARCH_POOLS.get(_pool_key(title))
+        pool = SEARCH_POOLS.get(_pool_key(title, cfg, mode))
         if pool:
             pool["ts"] = time.time()
     if not pool:
@@ -350,7 +363,11 @@ def storage_overview() -> dict:
                 add(mount)
         except OSError:
             pass
-    add(str(core.download_root_path()))
+    try:
+        add(str(core.download_root_path()))
+    except (OSError, ValueError):
+        # 旧版本可能存了非法下载目录；存储列表仍要能用，方便用户进去改回正常目录。
+        pass
     add(str(core.DATA_DIR))
     roots = sorted(roots, key=lambda x: (not x["writable"], x["path"].count("/"), x["path"]))
     return {"docker": docker, "uid": getattr(os, "getuid", lambda: 1000)(),
@@ -396,6 +413,10 @@ MCP 配置：
 class Handler(BaseHTTPRequestHandler):
     server_version = "Kuaiying/2.0"
 
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
     def _send(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8"):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -414,10 +435,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def body(self) -> dict:
         try:
-            size = min(int(self.headers.get("Content-Length") or 0), 2_000_000)
-            return json.loads(self.rfile.read(size) or b"{}")
-        except Exception:
-            return {}
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("Content-Length 必须是非负整数")
+        if size < 0 or size > 2_000_000:
+            self.close_connection = True
+            raise ValueError("请求体大小必须在 0 到 2000000 字节之间")
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("不支持此请求传输格式")
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            raise ValueError("请求体不完整")
+        try:
+            value = json.loads(raw or b"{}")
+        except (ValueError, UnicodeError):
+            raise ValueError("请求体必须是有效 JSON")
+        if not isinstance(value, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return value
 
     def allowed(self) -> bool:
         parsed = urlparse(self.path)
@@ -497,11 +532,12 @@ class Handler(BaseHTTPRequestHandler):
             self.error(exc, 500)
 
     def do_POST(self):
-        data = self.body()
         if not self.allowed():
+            self.close_connection = True
             return
         route = urlparse(self.path).path
         try:
+            data = self.body()
             if route == "/api/search":
                 title = core.validate_title(data.get("title"))
                 cfg = core.load_config()
@@ -565,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     if task.get("error"):
                         raise RuntimeError(task["error"])
-                    result, page_meta = pool_page(title, 1)
+                    result, page_meta = pool_page(title, 1, search_cfg)
                     resource_error = "" if result else str(clean_meta.get("warning") or "")
                 except Exception as exc:
                     result, resource_error = [], str(exc)
@@ -575,7 +611,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/search/resources/status":
                 title = core.validate_title(data.get("title"))
                 drives = authorized_drives()
-                key = (str(core.DB_FILE), _pool_key(title))
+                search_cfg = dict(core.load_config(), source_drives=drives)
+                key = _pool_key(title, search_cfg)
                 with SEARCH_TASK_LOCK:
                     task = SEARCH_TASKS.get(key)
                 if task and not task["done"]:
@@ -589,7 +626,7 @@ class Handler(BaseHTTPRequestHandler):
                                "drives": drives, "total": 0, "page": 1, "page_size": PAGE_SIZE,
                                "has_more": False, "resource_error": task["error"]})
                     return
-                result, page_meta = pool_page(title, 1)
+                result, page_meta = pool_page(title, 1, search_cfg)
                 resource_error = ""
                 if not result and task:
                     resource_error = str((task.get("meta") or {}).get("warning") or "")
@@ -598,7 +635,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/search/resources/more":
                 title = core.validate_title(data.get("title"))
                 page = int(data.get("page") or 2)
-                result, page_meta = pool_page(title, page)
+                search_cfg = dict(core.load_config(), source_drives=authorized_drives())
+                result, page_meta = pool_page(title, page, search_cfg, "all" if data.get("mode") == "all" else "full")
                 core.log_activity(f"网页加载更多：{title} 第 {page_meta['page']} 页，{len(result)} 条")
                 self.json({"ok": True, "title": title, "results": result, **page_meta})
             elif route == "/api/search/resources/all":
@@ -613,8 +651,8 @@ class Handler(BaseHTTPRequestHandler):
                 page_meta = {"page": 1, "total": 0, "page_size": PAGE_SIZE, "has_more": False}
                 try:
                     rows, resource_error = core.all_results(title, search_cfg)
-                    pool_store(title, rows, verify=False)
-                    result, page_meta = pool_page(title, 1)
+                    pool_store(title, rows, verify=False, cfg=search_cfg)
+                    result, page_meta = pool_page(title, 1, search_cfg, "all")
                 except Exception as exc:
                     result, resource_error = [], str(exc)
                 core.log_activity(f"网页放出全部结果：{title}，共 {page_meta['total']} 条")
@@ -658,6 +696,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
                 job_id = _job_id(route)
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})
+            elif route.startswith("/api/jobs/") and route.endswith("/retry"):
+                self.json({"ok": True, "job": jobs.retry_job(_job_id(route))})
             elif route.startswith("/api/jobs/") and route.endswith("/delete"):
                 job_id = _job_id(route)
                 if not data.get("confirm"):
@@ -709,88 +749,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok": True, "reply": reply[:200], "model": cfg.get("ai_model") or "",
                            "elapsed_ms": int((time.time() - started) * 1000)})
             elif route == "/api/settings":
-                cfg = core.load_config()
-                previous_target = cfg["target_drive"]
-                allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
-                           "download_root", "download_threads", "cleanup_after_download", "subscription_save_mode",
-                           "interval_minutes", "verify_sample",
-                           "auto_clean_partials", "partial_min_age_hours", "ai_base_url", "ai_model",
-                           "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
-                for key in allowed:
-                    if key not in data:
-                        continue
-                    value = data[key]
-                    if key in ("source_drives", "qualities"):
-                        value = value if isinstance(value, list) else []
-                    elif key == "search_services":
-                        value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
-                        value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
-                    elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
-                        value = bool(value)
-                    elif key == "download_threads":
-                        try:
-                            value = int(value)
-                        except (TypeError, ValueError):
-                            raise ValueError("每文件分片数必须是整数 4、5 或 6")
-                        if value not in (4, 5, 6):
-                            raise ValueError("每文件分片数只能是 4、5 或 6 段")
-                    elif key == "interval_minutes":
-                        try:
-                            value = int(value)
-                        except (TypeError, ValueError):
-                            raise ValueError("追剧间隔必须是整数分钟")
-                        if value < core.MIN_INTERVAL_MINUTES:
-                            # 以前静默改成 20，AI 拿到 ok 会向用户复述错误结果。
-                            raise ValueError(f"追剧间隔最小 {core.MIN_INTERVAL_MINUTES} 分钟")
-                    elif key in ("verify_sample", "partial_min_age_hours", "ai_min_candidates", "ai_timeout"):
-                        try:
-                            value = max(1, int(value))
-                        except (TypeError, ValueError):
-                            raise ValueError(f"{key} 必须是正整数")
-                    elif key == "download_root":
-                        value = str(value).strip()
-                        if not value:
-                            raise ValueError("下载目录不能为空；先调用 list_storage 选一个可写目录")
-                    else:
-                        value = str(value).strip()
-                    if key == "ai_api_key" and not value:
-                        continue
-                    cfg[key] = value
-                # 接收盘一旦被用户改过，搜索来源跟着收窄到同一个网盘，避免来源和接收不一致。
-                if str(data.get("target_drive") or "") and cfg["target_drive"] != previous_target:
-                    cfg["source_drives"] = [cfg["target_drive"]]
-                    cfg["first_drive"] = cfg["target_drive"]
-                if not cfg["source_drives"]:
-                    raise ValueError("至少选择一个来源网盘")
-                if cfg["target_drive"] not in core.DRIVES:
-                    raise ValueError("接收转存的网盘不正确")
-                if not cfg["qualities"]:
-                    raise ValueError("至少选择一个清晰度")
-                if cfg.get("subscription_save_mode") not in ("cloud", "local"):
-                    raise ValueError("追剧默认保存位置不正确")
-                base = str(cfg.get("ai_base_url") or "").strip().rstrip("/")
-                if base and not base.startswith(("http://", "https://")):
-                    raise ValueError("AI 接口地址必须以 http:// 或 https:// 开头")
-                cfg["ai_base_url"] = base
-                cfg["ai_model"] = str(cfg.get("ai_model") or "").strip()
-                if cfg.get("ai_clean_enabled"):
-                    if not (cfg.get("ai_base_url") and cfg.get("ai_model") and cfg.get("ai_api_key")):
-                        raise ValueError("启用 AI 清洗需要填写接口地址、模型和 API Key")
-                save_root = str(cfg.get("save_root") or "").strip()
-                if not save_root.startswith("/") or ".." in save_root.split("/"):
-                    raise ValueError("网盘保存目录必须是以 / 开头的绝对路径")
-                cfg["save_root"] = save_root.rstrip("/") or "/快影自动追剧"
-                if cfg.get("download_root"):
-                    cfg["download_root"] = core.validate_download_root(cfg["download_root"])
-                    root = Path(cfg["download_root"]).expanduser()
-                    if not root.is_absolute():
-                        root = core.HOME_DIR / root
-                    try:
-                        root.mkdir(parents=True, exist_ok=True)
-                    except OSError as exc:
-                        raise ValueError(f"下载目录无法使用：{root}。请确认这个目录存在，且允许本应用写入（{exc.strerror or exc}）")
-                core.save_config(cfg)
-                self.json({"ok": True, "resolved_download_root": str(core.download_root_path(cfg))})
+                # 锁覆盖读取、校验和写回，避免与其它设置请求/首次授权互相覆盖。
+                with core.CONFIG_LOCK:
+                    self.save_settings(data)
             elif route == "/api/fs/mkdir":
                 parent = core.assert_path_allowed(Path(str(data.get("parent") or "")).expanduser())
                 name = core.safe_filename(str(data.get("name") or ""), "")
@@ -808,7 +769,6 @@ class Handler(BaseHTTPRequestHandler):
                     sub_id = core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
                                                    cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""),
                                                    episode_total=0)
-                    # 立即返回，让 AI/前端先说「已加入追剧」；总集数和首轮巡检都在后台补。
                     core.trigger_run_now()
                     self.json({"ok": True, "id": sub_id, "run_now": "queued"})
             elif route == "/api/subscription/clean":
@@ -827,17 +787,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok": True})
             elif route == "/api/auth/cookie":
                 pan = str(data.get("pan"))
-                core.save_drive_cookie(pan, str(data.get("cookie")))
+                cookie = str(data.get("cookie") or "").strip()
+                if pan not in ("quark", "baidu"):
+                    raise ValueError("该网盘不使用 Cookie 授权")
+                verified = bool(account.validate_cookie(pan, cookie).get("name"))
+                if not verified:
+                    raise ValueError("Cookie 验证失败，现有授权已保留，请重新获取")
+                core.save_drive_cookie(pan, cookie)
+                core.mark_auth_verified(pan, True)
                 account.forget(pan)
-                # 立刻拿这份 Cookie 调一次账号信息：坏的 Cookie 以前也返回 ok=true，
-                # 用户以为授权成功，直到转存才报错。
-                verified = False
-                if pan in ("quark", "baidu"):
-                    verified = bool((account.fetch_profile(pan) or {}).get("name"))
-                    core.mark_auth_verified(pan, verified)
-                self.json({"ok": verified if pan in ("quark", "baidu") else True,
-                           "verified": verified,
-                           "error": "" if verified else "Cookie 已保存，但网盘没有返回账号信息，可能已失效，请重新获取"})
+                self.json({"ok": True, "verified": True})
             elif route == "/api/auth/qr/start":
                 session_id = auth.start_qr(str(data.get("pan") or ""))
                 self.json({"ok": True, "session_id": session_id})
@@ -852,8 +811,90 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.error(exc, 400)
 
+    def save_settings(self, data):
+        cfg = core.load_config()
+        previous_target = cfg["target_drive"]
+        allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
+                   "download_root", "download_threads", "cleanup_after_download", "subscription_save_mode",
+                   "interval_minutes", "verify_sample", "auto_clean_partials", "partial_min_age_hours",
+                   "ai_base_url", "ai_model", "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
+        for key in allowed:
+            if key not in data:
+                continue
+            value = data[key]
+            if key in ("source_drives", "qualities"):
+                value = value if isinstance(value, list) else []
+            elif key == "search_services":
+                value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
+                value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
+            elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
+                value = bool(value)
+            elif key == "download_threads":
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    raise ValueError("每文件分片数必须是整数 4、5 或 6")
+                if value not in (4, 5, 6):
+                    raise ValueError("每文件分片数只能是 4、5 或 6 段")
+            elif key == "interval_minutes":
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    raise ValueError("追剧间隔必须是整数分钟")
+                if value < core.MIN_INTERVAL_MINUTES:
+                    raise ValueError(f"追剧间隔最小 {core.MIN_INTERVAL_MINUTES} 分钟")
+            elif key in ("verify_sample", "partial_min_age_hours", "ai_min_candidates", "ai_timeout"):
+                try:
+                    value = max(1, int(value))
+                except (TypeError, ValueError):
+                    raise ValueError(f"{key} 必须是正整数")
+            elif key == "download_root":
+                value = str(value).strip()
+                if not value:
+                    raise ValueError("下载目录不能为空；先调用 list_storage 选一个可写目录")
+            else:
+                value = str(value).strip()
+            if key == "ai_api_key" and not value:
+                continue
+            cfg[key] = value
+        if str(data.get("target_drive") or "") and cfg["target_drive"] != previous_target:
+            cfg["source_drives"] = [cfg["target_drive"]]
+            cfg["first_drive"] = cfg["target_drive"]
+        if not cfg["source_drives"] or any(p not in core.DRIVES for p in cfg["source_drives"]):
+            raise ValueError("至少选择一个有效来源网盘")
+        if cfg["target_drive"] not in core.DRIVES:
+            raise ValueError("接收转存的网盘不正确")
+        if not cfg["qualities"] or any(q not in core.QUALITY_RANK for q in cfg["qualities"]):
+            raise ValueError("至少选择一个有效清晰度")
+        if cfg.get("subscription_save_mode") not in ("cloud", "local"):
+            raise ValueError("追剧默认保存位置不正确")
+        base = str(cfg.get("ai_base_url") or "").strip().rstrip("/")
+        if base and not base.startswith(("http://", "https://")):
+            raise ValueError("AI 接口地址必须以 http:// 或 https:// 开头")
+        cfg["ai_base_url"] = base
+        cfg["ai_model"] = str(cfg.get("ai_model") or "").strip()
+        if cfg.get("ai_clean_enabled"):
+            if not (cfg.get("ai_base_url") and cfg.get("ai_model") and cfg.get("ai_api_key")):
+                raise ValueError("启用 AI 清洗需要填写接口地址、模型和 API Key")
+        save_root = str(cfg.get("save_root") or "").strip()
+        if not save_root.startswith("/") or ".." in save_root.split("/"):
+            raise ValueError("网盘保存目录必须是以 / 开头的绝对路径")
+        cfg["save_root"] = save_root.rstrip("/") or "/快影自动追剧"
+        if cfg.get("download_root"):
+            cfg["download_root"] = core.validate_download_root(cfg["download_root"])
+            root = Path(cfg["download_root"]).expanduser()
+            if not root.is_absolute():
+                root = core.HOME_DIR / root
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ValueError(f"下载目录无法使用：{root}。请确认这个目录存在，且允许本应用写入（{exc.strerror or exc}）")
+        core.save_config(cfg)
+        self.json({"ok": True, "resolved_download_root": str(core.download_root_path(cfg))})
+
     def log_message(self, fmt, *args):
-        print(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}", flush=True)
+        message = re.sub(r"([?&]key=)[^&\s\"]+", r"\1[redacted]", fmt % args)
+        print(f"[{self.log_date_time_string()}] {self.address_string()} {message}", flush=True)
 
 
 def adopt_first_drive() -> None:
@@ -874,8 +915,10 @@ def adopt_first_drive() -> None:
 def serve(host: str = "127.0.0.1", port: int = 8765):
     token = ui_token()
     adopt_first_drive()
+    jobs.recover_interrupted(grace_seconds=10)
+    jobs.start_recovery_service()
     core.log_activity("NAS 用户网页已启动")
-    print(f"快影用户网页：http://127.0.0.1:{port}/?key={token}", flush=True)
+    print(f"快影用户网页：http://127.0.0.1:{port}/ （访问密钥见 {TOKEN_FILE}）", flush=True)
     ThreadingHTTPServer((host, port), Handler).serve_forever()
 
 

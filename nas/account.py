@@ -41,9 +41,9 @@ def _profile(name="", avatar="") -> dict:
     return {"name": _clean_name(name), "avatar": _clean_avatar(avatar)}
 
 
-def _fetch_quark() -> dict:
+def _fetch_quark(cookie=None) -> dict:
     from drives.quark_cli import QuarkClient
-    cookie = (core.load_auth().get("quark") or {}).get("cookie")
+    cookie = cookie if cookie is not None else (core.load_auth().get("quark") or {}).get("cookie")
     if not cookie:
         return dict(EMPTY)
     client = QuarkClient(cookie=cookie, timeout=REQUEST_TIMEOUT)
@@ -51,9 +51,9 @@ def _fetch_quark() -> dict:
     return _profile(data.get("nickname"), data.get("avatarUri"))
 
 
-def _fetch_baidu() -> dict:
+def _fetch_baidu(cookie=None) -> dict:
     from baidu_share import Baidu
-    cookie = (core.load_auth().get("baidu") or {}).get("cookie")
+    cookie = cookie if cookie is not None else (core.load_auth().get("baidu") or {}).get("cookie")
     if not cookie:
         return dict(EMPTY)
     client = Baidu(cookie)
@@ -79,6 +79,16 @@ def _fetch_guangya() -> dict:
 
 
 FETCHERS = {"quark": _fetch_quark, "baidu": _fetch_baidu, "guangya": _fetch_guangya}
+
+
+def validate_cookie(drive: str, cookie: str) -> dict:
+    """Validate a candidate credential without replacing the working account."""
+    if "=" not in cookie or (drive == "baidu" and "BDUSS=" not in cookie):
+        return dict(EMPTY)
+    try:
+        return (_fetch_quark if drive == "quark" else _fetch_baidu)(cookie)
+    except Exception:
+        return dict(EMPTY)
 
 
 def fetch_profile(drive: str) -> dict:

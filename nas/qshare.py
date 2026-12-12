@@ -11,11 +11,24 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dri
 from quark_cli import QuarkClient, DRIVE_DOMAIN, API_ENDPOINTS, parse_share_url  # noqa: E402
 
 
+def all_files(client, fid):
+    rows, page = [], 1
+    while True:
+        result = client.list_files(fid, page=page, size=200)
+        if result.get("status", 200) != 200 or not isinstance(result.get("data"), dict):
+            raise RuntimeError("读取夸克目录失败")
+        items = result["data"].get("list") or []
+        rows.extend(items)
+        if len(items) < 200:
+            return rows
+        page += 1
+
+
 def ensure_dir(client, path):
     fid = "0"
     for part in [p for p in path.strip("/").split("/") if p]:
         found = None
-        listing = client.list_files(fid, size=200).get("data", {}).get("list", [])
+        listing = all_files(client, fid)
         for item in listing:
             if item.get("file_name") == part and item.get("file_type") == 0:
                 found = item["fid"]
@@ -114,7 +127,8 @@ def main():
         if not stoken:
             print(json.dumps({"ok": False, "error": "分享校验失败，请检查链接和提取码"}, ensure_ascii=False))
             return
-        name = re.sub(r'[\\/:*?"<>|]+', " ", (args.title or raw_title or share_id)).strip()[:80]
+        from core import safe_filename
+        name = safe_filename(args.title or raw_title or share_id)
         folder = f"{args.folder.rstrip('/')}/{name}"
         fid = ensure_dir(client, folder)
         save = client._request("POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
@@ -126,10 +140,11 @@ def main():
             return
         task_id = (save.get("data") or {}).get("task_id")
         if task_id:
-            wait_save_task(client, task_id)
+            if not wait_save_task(client, task_id):
+                raise RuntimeError("夸克转存任务未完成，请稍后重试")
         items = []
         for _ in range(24):
-            items = client.list_files(fid, size=200).get("data", {}).get("list", [])
+            items = all_files(client, fid)
             if items:
                 break
             time.sleep(5)

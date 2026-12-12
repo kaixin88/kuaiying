@@ -37,8 +37,8 @@ class Baidu:
     def req(self, path, params=None, data=None, timeout=45):
         url = PAN + path + ("?" + urllib.parse.urlencode(params) if params else "")
         body = urllib.parse.urlencode(data).encode() if data else None
-        response = self.opener.open(urllib.request.Request(url, data=body), timeout=timeout)
-        return json.loads(response.read().decode("utf-8", "ignore"))
+        with self.opener.open(urllib.request.Request(url, data=body), timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8", "ignore"))
 
     def token(self):
         if not self.bdstoken:
@@ -61,8 +61,19 @@ class Baidu:
                   "app_id": 250528, "bdstoken": self.token(), "clienttype": 0}
         if with_dlink:
             params["dlink"] = 1
-        data = self.req("/api/list", params)
-        return data.get("list") or []
+        rows = []
+        while True:
+            data = self.req("/api/list", params)
+            error = data.get("errno")
+            if error in (-9, 2):
+                raise FileNotFoundError("百度目录不存在：" + path)
+            if error != 0:
+                raise RuntimeError("读取百度目录失败：" + str(data))
+            items = data.get("list") or []
+            rows.extend(items)
+            if len(items) < params["num"]:
+                return rows
+            params["page"] += 1
 
 
 def parse_share(url, passcode=""):
@@ -96,12 +107,18 @@ def resolve(client, surl, pwd):
 
 
 def list_files(client, shareid, share_uk, dir_path="/"):
-    data = client.req("/share/list", {"uk": share_uk, "shareid": shareid, "order": "other", "desc": 1,
-        "showempty": 0, "web": 1, "page": 1, "num": 100, "dir": dir_path,
-        "t": int(time.time() * 1000), "channel": "chunlei", "app_id": 250528, "clienttype": 0})
-    if data.get("errno") not in (0, None):
-        raise RuntimeError("读取百度分享文件失败：" + str(data))
-    return data.get("list") or []
+    rows, page = [], 1
+    while True:
+        data = client.req("/share/list", {"uk": share_uk, "shareid": shareid, "order": "other", "desc": 1,
+            "showempty": 0, "web": 1, "page": page, "num": 100, "dir": dir_path,
+            "t": int(time.time() * 1000), "channel": "chunlei", "app_id": 250528, "clienttype": 0})
+        if data.get("errno") != 0:
+            raise RuntimeError("读取百度分享文件失败：" + str(data))
+        items = data.get("list") or []
+        rows.extend(items)
+        if len(items) < 100:
+            return rows
+        page += 1
 
 
 def transfer(client, shareid, share_uk, sekey, fsids, to_dir):

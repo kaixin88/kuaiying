@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import http.client
 import os
+import re
+import socket
+import struct
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingMixIn, UnixStreamServer
@@ -18,11 +21,18 @@ UPSTREAM_HOST = os.environ.get("UPSTREAM_HOST", "127.0.0.1")
 UPSTREAM_PORT = int(os.environ.get("UPSTREAM_PORT", "18765"))
 TOKEN_FILE = Path(os.environ.get("UI_TOKEN_FILE", "ui-token.txt"))
 MAX_BODY = 2_000_000
+# 飞牛网关通常以 root 连接；额外代理用户由部署者显式声明 UID。
+TRUSTED_UIDS = {0, os.getuid()} | {int(value) for value in
+    os.environ.get("KUAIYING_GATEWAY_UIDS", "").split(",") if value.strip().isdigit()}
 
 
 class GatewayHandler(BaseHTTPRequestHandler):
     server_version = "KuaiyingGateway/1.0"
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
 
     def address_string(self):
         return "fnos-gateway"
@@ -42,11 +52,26 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return path
 
     def _proxy(self):
+        if not hasattr(socket, "SO_PEERCRED"):
+            self._send(403, b"Unable to verify local gateway identity.", "text/plain")
+            return
+        _, uid, _ = struct.unpack("3i", self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid not in TRUSTED_UIDS:
+            self.close_connection = True
+            self._send(403, b"Local gateway identity is not authorized.", "text/plain")
+            return
         token = self._token()
         if len(token) < 32:
             self._send(503, b"Kuaiying is starting, please retry.", "text/plain; charset=utf-8")
             return
-        length = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self._send(400, b"Invalid request length.", "text/plain")
+            return
         body = self.rfile.read(length) if length else None
         headers = {}
         for key, value in self.headers.items():
@@ -96,7 +121,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._proxy()
 
     def log_message(self, fmt, *args):
-        print(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}", flush=True)
+        message = re.sub(r"([?&]key=)[^&\s\"]+", r"\1[redacted]", fmt % args)
+        print(f"[{self.log_date_time_string()}] {self.address_string()} {message}", flush=True)
 
 
 class GatewayServer(ThreadingMixIn, UnixStreamServer):
@@ -111,7 +137,7 @@ def main():
     except FileNotFoundError:
         pass
     with GatewayServer(str(SOCKET_PATH), GatewayHandler) as httpd:
-        os.chmod(SOCKET_PATH, 0o666)
+        os.chmod(SOCKET_PATH, 0o660)
         print(f"gateway listening on {SOCKET_PATH} -> {UPSTREAM_HOST}:{UPSTREAM_PORT}", flush=True)
         httpd.serve_forever()
 

@@ -9,18 +9,57 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.11", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: nas/requirements.txt
       - name: Install dependencies
         run: pip install -r nas/requirements.txt
       - name: Compile
         working-directory: nas
-        run: python -m py_compile core.py web.py jobs.py kuaiying.py
+        run: python -m compileall -q -x 'vendor' .
       - name: Run tests
         working-directory: nas
-        run: python -m unittest tests.test_core tests.test_kuaisou tests.test_web_jobs tests.test_cleanup_ai tests.test_account tests.test_mcp
+        run: python -m unittest discover -s tests -v
+      - name: Check browser JavaScript
+        run: node --check nas/static/app.js
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -t kuaiying:smoke .
+      - name: Verify default mount and settings API
+        run: |
+          mkdir -p smoke/data smoke/downloads
+          sudo chown -R 1000:1000 smoke
+          docker run -d --name kuaiying-smoke -p 127.0.0.1:8765:8765 \
+            -e KUAIYING_DOWNLOAD_ROOT=/downloads -e KUAIYING_ALLOWED_DOWNLOAD_BASES=/downloads \
+            -e KUAIYING_UI_TOKEN=smoke-test-token-with-at-least-32-characters \
+            -v "$PWD/smoke/data:/data" -v "$PWD/smoke/downloads:/downloads" kuaiying:smoke
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8765/api/health && break
+            sleep 1
+          done
+          curl -fsS -X POST http://127.0.0.1:8765/api/settings \
+            -H 'Authorization: Bearer smoke-test-token-with-at-least-32-characters' \
+            -H 'Content-Type: application/json' --data '{"download_root":"/downloads"}' \
+            | python3 -c 'import json,sys; assert json.load(sys.stdin)["resolved_download_root"] == "/downloads"'
+          curl -fsS -X POST http://127.0.0.1:8765/api/fs/mkdir \
+            -H 'Authorization: Bearer smoke-test-token-with-at-least-32-characters' \
+            -H 'Content-Type: application/json' --data '{"parent":"/downloads","name":"mount-check"}'
+          test -d smoke/downloads/mount-check
+          test ! -d smoke/data/downloads
+      - name: Container logs
+        if: always()
+        run: docker logs kuaiying-smoke || true
+      - name: Stop test container
+        if: always()
+        run: docker rm -f kuaiying-smoke || true

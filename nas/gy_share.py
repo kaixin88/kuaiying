@@ -186,12 +186,23 @@ def _files(items):
 
 
 def find_folder(name, parent=""):
-    _, items = run_ops([{"id": "ls", "type": "list", "remote_parent_id": parent,
-                         "page_size": 100}], scene="browse", wait=8)
-    for file in _files(items):
+    for file in list_folder(parent):
         if file.get("type") == "directory" and (file.get("name") or "").strip() == name:
             return file.get("id")
     return None
+
+
+def list_folder(parent=""):
+    page = 0
+    while True:
+        _, items = run_ops([{"id": "ls", "type": "list", "remote_parent_id": parent,
+                             "page": page, "page_size": 100}], scene="browse", wait=8)
+        if not items or any(item.get("state") != "SUCCEEDED" for item in items):
+            raise RuntimeError("读取光鸭目录失败或尚未完成")
+        yield from _files(items)
+        if not any((item.get("result") or {}).get("has_more") for item in items):
+            return
+        page += 1
 
 
 def ensure_folder(name, parent=""):
@@ -215,9 +226,7 @@ def ensure_path(path: str) -> str:
 
 
 def list_ids(folder):
-    _, items = run_ops([{"id": "ls", "type": "list", "remote_parent_id": folder,
-                         "page_size": 100}], scene="browse", wait=8)
-    return [f.get("id") for f in _files(items) if f.get("type") == "file"]
+    return [f.get("id") for f in list_folder(folder) if f.get("type") == "file"]
 
 
 def main():

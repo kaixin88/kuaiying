@@ -67,7 +67,8 @@ class BaiduLibraryTests(unittest.TestCase):
             result = library.sync(sub_id, self.cfg, prune=True)
         self.assertEqual(result["cloud"], 3)
         self.assertEqual(result["duplicates"], 1)
-        self.assertEqual(result["removed"]["removed"], 2)  # 较小的重复集 + 说明文件
+        self.assertEqual(result["removed"]["removed"], 1)  # 只清重复集，保留说明与媒体附件。
+        self.assertNotIn(self.root + "/说明.txt", fake.deleted)
         self.assertEqual(result["removed"]["empty_folders"], 0)
         self.assertIn(self.root + "/测试剧.E01.mp4", fake.deleted)
         self.assertNotIn(self.root + "/测试剧.E01.mkv", fake.deleted)

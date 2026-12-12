@@ -42,7 +42,7 @@
 kuaiying.py run --daemon ──> core.run_once ──> core.run_subscription ──> 同上
 ```
 
-线程模型：`ThreadingHTTPServer`，每个请求一个线程；网页任务另起 daemon 线程执行，HTTP 立即返回任务记录。没有队列、没有 worker 进程，进程重启会中断进行中的任务（记录保留为中间状态）。
+线程模型：`ThreadingHTTPServer`，每个请求一个线程；网页任务由 daemon 线程执行，SQLite `task_key` 唯一索引和 `JOB_SUBMIT_LOCK` 负责原子提交；任务执行有每任务 UUID、心跳和 OS 文件锁。服务重启后，持有锁的任务不会被误判；无人持有执行锁的中间任务标为 error/interrupted，可由网页重试。
 
 ---
 
@@ -53,8 +53,10 @@ nas/
 ├── kuaiying.py          # CLI 入口与子命令分发
 ├── web.py               # HTTP 服务、鉴权、API 路由、状态聚合
 ├── static/              # index.html + app.js + style.css，纯本地资源，无 CDN
-├── jobs.py              # 网页一次性任务：转存 → 下载 → 清理
-├── downloads.py         # 三网盘下载、.part 校验、安全清理
+├── jobs.py              # 网页一次性任务：转存 → 下载 → 清理、恢复
+├── downloads.py         # 三网盘下载、任务级分片与文件清单校验
+├── localfiles.py        # 本地归属标记、路径边界、远端/本地文件清单
+├── filelock.py          # 线程/跨进程文件锁
 ├── core.py              # 配置、SQLite、豆瓣搜索、聚合搜索、校验、自动追剧
 ├── library.py           # 追剧入库文件：扫夸克目录/本地任务、按季集去重、详情与清理
 ├── ai.py                # 可选 AI 片源清洗（OpenAI 兼容接口；未配置不启用）
@@ -67,7 +69,7 @@ nas/
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
 ├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
-├── tests/               # 178 项自动化测试（含清理、AI 清洗、账号资料、百度授权与任务删除）
+├── tests/               # 全量 unittest 回归（含报告整改与跨进程场景）
 ├── systemd/             # 两个 user service 样例
 ├── install.sh           # venv + 依赖；光鸭 Node 20 仅在 INSTALL_GUANGYA=1 时安装
 ├── nss_agent.py         # 旧定时任务兼容壳，只接受 --once
@@ -106,7 +108,7 @@ nas/
 | `search_services` | `[]` | 用户额外配置的聚合搜索服务，字符串或 `{url, headers, token, name}`；通常留空 |
 | `internal_search_services` | `[]` | 应用自带 Pansou 的运行时地址，由生命周期脚本通过环境变量注入，不写入配置文件 |
 | `save_root` | `/快影自动追剧` | 网盘保存根目录，必须 `/` 开头且不含 `..` 段 |
-| `interval_minutes` | `60` | 自动追剧间隔，读取时下限 5 |
+| `interval_minutes` | `60` | 自动追剧间隔，读取时下限 20 |
 | `request_timeout` | `25` | 单次搜索请求超时，仅配置文件可改 |
 | `verify_links` | `true` | 追剧落库时是否验活，仅配置文件可改 |
 | `verify_sample` | `40` | 每轮复核条数，下限 1 |
@@ -146,12 +148,14 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 任一阶段异常 ──> error（error 字段保留原始原因）
 ```
 
-- `status`：`queued`、`transferring`、`downloading`、`cleaning`、`completed`、`error`。
+- `status`：`queued`、`transferring`、`downloading`、`cleaning`、`completed`、`error`；error 且提示执行中断的任务可重试。
 - `cleanup_status`：`not_requested`、`pending`、`done`、`failed`。
 - `progress` 0–100；下载时封顶 99，完成才置 100。
 - 转存和下载只落盘到目标网盘，不再生成分享；`own_url` 为历史字段，新任务不再写入。
 - 自动追剧创建的任务写入 `subscription_id`；删除追剧时同步删除这些任务，正在运行的任务在下一个检查点退出。
-- 创建任务前按「同剧 + 同分享链接（忽略查询参数和末尾斜杠）+ 同动作」查重，已有排队/运行/完成任务时直接复用，不再新建。
+- 活跃任务按持久化任务键原子查重，键包括剧名、分享规范 URL、动作、目标盘/位置、订阅和内容版本。成功历史保留审计，不会挡住后来新增的集数。
+- `job_uuid` 不复用；执行器更新要求 UUID、worker 一致。下载根与段数随任务保存快照。`sync_pending` 表示本地文件已完成下载、入库扫描待重试。
+- 中断恢复将失联任务标为 `error`，`POST /api/jobs/<id>/retry` 重新提交；不提供原任务跨重启续传。网页任务卡对失败/中断任务显示重试按钮。
 
 ### 3.3 运行数据
 
@@ -160,8 +164,11 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 | `data/auth/cookies.json` | 夸克、百度 Cookie | 写入时 `chmod 600` |
 | `data/auth/guangya-state/` | 光鸭客户端访问令牌状态 | 由 vendor 客户端维护 |
 | `data/auth/guangya-profile/` | 光鸭客户端 profile | 同上 |
-| `data/ui-token.txt` | 网页访问密钥 | 文件存在且长度 ≥32 时复用；删除即轮换 |
+| `data/ui-token.txt` | 网页访问密钥 | 文件权限 0600；文件存在且长度 ≥32 时复用；删除即轮换 |
+| `data/workers/*.lock` | 任务执行租约 | 内核锁随进程退出释放；恢复扫描据此识别失联任务 |
 | `downloads/` | 默认本地下载目录 | 网页可改，`.gitignore` 排除 |
+
+飞牛网关 Socket 权限为 0660，并用 Linux SO_PEERCRED 检查连接 UID。默认允许 root 和应用运行用户；平台代理若使用其它 UID，需通过 `KUAIYING_GATEWAY_UIDS=123,456` 显式设置并配置该用户的 Socket 组访问权限。
 
 ---
 
@@ -169,16 +176,16 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 ### 4.1 网页搜索
 
-`POST /api/search {title}` 同时做两件事，再用验活结果决定资源列表：
+`POST /api/search {title}` 先返回豆瓣；前端随后并发调快搜和完整资源搜索，完整搜索可在后台继续并通过 status 读取：
 
 1. **豆瓣影片**：`core.douban_search()` 请求 `m.douban.com/rexxar/api/v2/search/subjects?q=&type=movie`，返回片名、海报、评分、地区/类型；不跟用户点击，前端只在右侧给「追剧」按钮。搜不到时用 `core.title_core()` 剥掉类型词（漫剧/短剧/国漫/4K…）再搜一轮。结果在进程内缓存 10 分钟，避免豆瓣限流；失败只提示，不影响资源搜索。
 2. **资源聚合**：`core.aggregate_search()` 默认先聚合内置快搜，再依次请求应用自带的 Pansou（生命周期注入的 `internal_search_services`）和用户额外配置的 `search_services`；单服务异常不阻断后续。设置页不再探测或展示本机 Pansou 地址。关键词按 `core.title_variants()` 从严格到宽松排列（原串 → 剥掉漫剧/短剧/4K 等已知类型词 → 空格前的片名），拿到 5 条以上就只用原串，少于 5 条才退到更宽松的片名补搜。
 3. `search_one()`：地址含 `{query}` 直接替换；否则补 `/api/search?kw=...&pan_types=quark,guangya,baidu`；可带自定义 `headers` 和 Bearer `token`。
 4. `candidates_from_response()` 兼容 `data.merged_by_type` 与 `items/list/results`；按链接 host 识别网盘；过滤预告/花絮/样片/特辑/解说/原声带；要求片源标题包含 `title_core()` 得到的核心片名（「逆徒 漫剧」只认「逆徒」）；`clean_note()` 去掉标题里的分享链接和「【标题】：」前缀。
 5. 结果按 `signature`（`pan + 链接最后一段`）去重；已找到结果但缺少用户所选清晰度时继续查下一个服务，齐全则提前停止。
-6. **验活后才展示**：`web.verify_candidates()` 用 8 线程并发校验每页 20 条，失效或校验异常的候选直接丢弃，不返回给前端；15 分钟内同一链接复用校验结果。按「清晰度优先 → 集数多 → 体积大」排序。
+6. **分批验活**：`web.verify_candidates()` 用 8 线程并发校验每页 20 条；确认失效的丢弃，超过验活等待时间的标 `unverified`，已经确认可用的直接展示；15 分钟内同一链接复用结果。
 7. **分页**：一次搜索的全部候选（最多 300 条）存在进程内的 `web.SEARCH_POOLS`，首屏只验活并返回第一页 20 条，前端底部「加载更多」调 `/api/search/resources/more` 取下一页；整页全失效时后端自动往后翻，最多连翻 3 页。池子过一小时或重启后失效，前端提示重新搜索。
-8. 网页只缓存可用候选，进程内存保存 1 小时；重启即失效，前端提示"搜索结果已过期"。资源搜索始终使用应用自带 Pansou；只有自带服务未就绪且快搜关闭时才提示没有可用搜索源。
+8. 候选池按来源盘、清晰度、搜索模式和服务配置分开，保存 1 小时；已完成后台搜索复用 10 分钟。重启即失效。只有自带服务未就绪且快搜关闭时才提示没有可用搜索源。
 9. **兜底「放出全部结果」**：搜索为空时前端给一个按钮，走 `POST /api/search/resources/all` → `core.all_results()`：不按片名、清晰度过滤，也不验活，只按分享链接去重、按文件数/体积排序，最多 300 条候选、同样分页展示，逐条标「未验活」。未授权网盘的行不显示转存按钮。
 
 实测「抓娃娃」：豆瓣 16 条、可用资源 63 条，首屏搜索约 6 秒（含逐条验活）。
@@ -203,11 +210,11 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 1. `save_to_drive()` 只转存到网盘（固定传 `--no-share`，不再建分享）；失败抛异常，任务直接 `error`。
 2. 纯转存到此结束，`completed`。
-3. 下载动作解析本地根目录，`download_remote()` 下载并逐文件核对大小。
+3. 下载动作解析本地根目录，`download_remote()` 下载并逐文件核对唯一远端 ID→本地路径、大小和可用的远端校验和，保存 SHA-256 清单。
 4. 结果为空或目录不存在 → 抛错，**网盘文件保留**。
 5. 只有勾选清理、下载成功、且远端目录位于 `/快影自动追剧/临时下载/` 之下并带任务标识，才调用 `cleanup_remote()`。
 6. 清理失败：本地文件保留，`cleanup_status=failed`，前端显示"重试清理"。
-7. `retry_cleanup()` 还要求任务 `completed`、`local_path` 仍存在；本地被删就拒绝清理，防止"只删云端、本地也没了"。
+7. `retry_cleanup()` 要求任务 `completed` 且本地清单逐文件重验通过；目录存在但文件缺失或内容改变也拒绝清理。
 
 `jobs._cleanup()` 的前缀校验是硬保护，不要为了"清理更灵活"放宽到 `save_root` 任意子目录。
 
@@ -217,9 +224,9 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 1. 取 `enabled=1` 的追剧，优先跑从未运行过的。
 2. 每部剧 `run_subscription()`：合并全局配置与剧级 `qualities_json` / `target_drive`；搜索 → `store_resources()` 落库并验活（`verify_links`）。
-3. 跨清晰度统一去重：候选按「清晰度优先 2160p/remux、覆盖集数、文件大小」排序，一轮最多成功转存一条；已经转存过的季/集范围不会再转，避免同集多份。
+3. 候选限制到追剧目标盘，按清晰度、覆盖集数、大小排序，每轮最多尝试 5 条。本地模式一次只提交一条异步下载。已拥有范围按目标位置的实际文件计算；同分享内容版本变化允许再次处理。
 4. 单条转存失败只记活动日志，继续下一条；整部剧异常记"本轮失败"。
-5. 转存成功后调用 `library.sync(..., prune=True)`：扫目标网盘目录，按季/集保留一份（优先高清晰度，再比体积），删掉重复视频和空目录，并生成一条已完成任务。
+5. 转存后调用 `library.sync(..., prune=True)`：确定性集号可去重，AI 建议集号不进入自动删除和覆盖判断，字幕/NFO/海报保留。所有下载路径在发布完成前自动扫描入库。
 6. 最后 `verify_round()` 抽 `verify_sample` 条 6 小时内未检查的 active 资源验活，失效标 `dead`，**不删除任何网盘文件**。
 
 `QUALITY_RANK` 现在参与 `run_subscription()` 排序；清晰度列表是"可接受的最高优先顺序"，不再每个清晰度各存一份。
@@ -412,8 +419,8 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度只保留�
 1. **鉴权**：除首页、静态资源、健康检查外，所有 API 必须校验 token；token 只从 query 或 `Authorization` 头读取。
 2. **静态资源**：解析后的路径必须位于 `STATIC` 目录内。
 3. **清理路径**：必须严格以 `/快影自动追剧/临时下载/` 开头，且不是该根目录本身。
-4. **清理前置条件**：本地下载非空且大小核对通过；失败、空结果、校验不一致都不得清理。
-5. **清理重试**：仅 `completed` 且有现存本地目录的任务可重试；本地不存在则拒绝。
+4. **清理前置条件**：每个唯一远端 ID 有唯一且已核验的本地文件；清理前重验 SHA-256 清单，失败、空结果、路径重复、内容改变都不得清理。
+5. **清理重试**：仅 `completed` 且清单复核成功的任务可重试，重试线程同样持有任务锁和 UUID 写栅栏。
 6. **根目录保护**：三网盘下载/清理都拒绝根目录。
 7. **文件名**：写本地或远端目录名前过 `core.safe_filename()`，去控制字符、路径分隔符和 `..`。
 8. **凭据**：只存 `data/`，不入 Git；`cookies.json` 权限 600；网页密钥不写进 README、日志或截图。
@@ -479,7 +486,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前 178 项：
+当前测试使用 discover 运行全部模块；报告整改新增覆盖见 `tests/test_review_upgrade.py`，验证数量和限制见 [优化升级说明](../优化升级说明.md)。
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -595,7 +602,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 178 项测试，记录基线。
+3. 跑本地 221 项测试，记录基线。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

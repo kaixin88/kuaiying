@@ -9,6 +9,7 @@ from pathlib import Path
 
 import core
 import housekeeping
+import localfiles
 
 
 class HousekeepingTests(unittest.TestCase):
@@ -77,7 +78,10 @@ class HousekeepingTests(unittest.TestCase):
         stale = self.downloads / "某某剧 临时下载"
         stale.mkdir()
         (stale / "a.part").write_bytes(b"x" * 1024)
+        localfiles.mark(stale, {"id": 9999, "job_uuid": "orphan-staging"}, "staging")
         old = time.time() - 48 * 3600
+        for item in stale.iterdir():
+            os.utime(item, (old, old))
         os.utime(stale, (old, old))
         fresh = self.downloads / "另一部 临时下载"
         fresh.mkdir()
@@ -90,7 +94,10 @@ class HousekeepingTests(unittest.TestCase):
         stale = self.downloads / "剧 临时下载"
         stale.mkdir()
         (stale / "a.part").write_bytes(b"x" * 1024)
+        localfiles.mark(stale, {"id": 9999, "job_uuid": "orphan-staging"}, "staging")
         old = time.time() - 48 * 3600
+        for item in stale.iterdir():
+            os.utime(item, (old, old))
         os.utime(stale, (old, old))
         result = housekeeping.clean_residue(self.cfg, confirm=True)
         self.assertEqual((result["files"], result["resources"], result["shares"]), (1, 1, 1))
@@ -123,7 +130,7 @@ class HousekeepingTests(unittest.TestCase):
         self.assertTrue(core.AUTH_FILE.exists())
         seq = core.db_connect().execute(
             "SELECT COUNT(*) FROM sqlite_sequence WHERE name='subscriptions'").fetchone()[0]
-        self.assertEqual(seq, 0)
+        self.assertEqual(seq, 1)  # 执行对象的编号永不复用。
         self.db.execute("INSERT INTO subscriptions(title) VALUES ('重置后还能加')")
         self.db.commit()
 

@@ -47,6 +47,8 @@ Get-ChildItem $sr -File | Where-Object { $_.Name -notin @("config.json") -and $_
 foreach ($sourceDir in @("drives", "static", "vendor", "systemd")) {
     Copy-Item "$sr\$sourceDir" $appDest -Recurse -Force
 }
+Get-ChildItem $appDest -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+Get-ChildItem $appDest -Recurse -File -Include *.pyc, *.pyo | Remove-Item -Force
 if (-not (Test-Path (Join-Path $appDest "kuaiying.py"))) { throw "复制应用源码失败" }
 
 # 3. 纯 Python 依赖（不包含 Windows/Linux 原生扩展；二维码改用 SVG 后无需 Pillow）

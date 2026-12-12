@@ -13,6 +13,9 @@ from core import (DRIVES, DRIVE_NAMES, add_subscription, aggregate_search, auth_
 
 
 def cmd_run(args):
+    import jobs
+    jobs.recover_interrupted(grace_seconds=10)
+    jobs.start_recovery_service()
     if args.daemon:
         while True:
             run_once()

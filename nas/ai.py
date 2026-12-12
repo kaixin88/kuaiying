@@ -69,6 +69,7 @@ RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 
 
 def chat(cfg: dict, messages: list[dict], timeout: int = 30) -> str:
+    import core
     url = _endpoint(cfg)
     if not url:
         raise RuntimeError("没有配置 AI 接口地址")
@@ -78,7 +79,7 @@ def chat(cfg: dict, messages: list[dict], timeout: int = 30) -> str:
     # 网关/上游偶发 429/5xx 时短暂退避一次；仍然失败就交给本地规则兜底。
     for attempt in range(2):
         try:
-            raw = _post(cfg, body, timeout)
+            raw = _post(cfg, body, core.remaining_timeout(cfg, timeout))
             try:
                 return _content_from_response(json.loads(raw))
             except json.JSONDecodeError as exc:
@@ -96,7 +97,7 @@ def chat(cfg: dict, messages: list[dict], timeout: int = 30) -> str:
             last_error = f"AI 请求失败：{exc}"
             if attempt == 1:
                 raise RuntimeError(last_error) from exc
-        time.sleep(0.8 if attempt == 0 else 0)
+        time.sleep(min(0.8, core.remaining_timeout(cfg, 0.8)) if attempt == 0 else 0)
     raise RuntimeError(last_error)
 
 

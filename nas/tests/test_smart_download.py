@@ -66,8 +66,11 @@ class DownloadQueueTests(unittest.TestCase):
         held = downloads.DOWNLOAD_LOCK.acquire(blocking=False)
         self.assertTrue(held)
         result: dict = {}
-        thread = threading.Thread(
-            target=lambda: result.setdefault("ok", jobs._wait_download_slot(job_id)))
+        def wait():
+            result["ok"] = jobs._wait_download_slot(job_id)
+            if result["ok"]:
+                downloads.DOWNLOAD_LOCK.release()
+        thread = threading.Thread(target=wait)
         try:
             thread.start()
             time.sleep(0.4)
@@ -78,8 +81,6 @@ class DownloadQueueTests(unittest.TestCase):
             downloads.DOWNLOAD_LOCK.release()
         thread.join(5)
         self.assertTrue(result.get("ok"))
-        # _wait_download_slot 成功后由调用方释放，这里模拟调用方归还全局槽。
-        downloads.DOWNLOAD_LOCK.release()
 
 
 if __name__ == "__main__":

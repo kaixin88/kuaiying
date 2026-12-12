@@ -10,6 +10,9 @@ import time
 from pathlib import Path
 
 import core
+import localfiles
+import maintenance
+from contextlib import closing
 
 FINISHED = ("completed", "error")
 TEMP_DIR_HOURS = 24
@@ -29,21 +32,41 @@ def clean_jobs(keep_days: int = 0) -> dict:
 
 
 def _temp_dirs(cfg: dict) -> list[dict]:
-    """下载根目录下由本应用建的临时目录（名字带「临时下载」），只报 24 小时没动过的。"""
+    """只回收有归属标记、任务已失效且整棵目录过期的 staging。"""
     try:
         root = core.download_root_path(cfg)
-    except OSError:
+    except (OSError, ValueError):
         return []
     out = []
     if not root.is_dir():
         return out
     deadline = time.time() - TEMP_DIR_HOURS * 3600
     for path in root.iterdir():
-        if not path.is_dir() or "临时下载" not in path.name:
+        if not path.is_dir() or not localfiles.safe_path(path, root):
             continue
+        owner = localfiles.read_json(path / localfiles.OWNER)
+        if owner.get("app") != "kuaiying" or owner.get("kind") != "staging" or not owner.get("job_uuid"):
+            continue
+        with closing(core.db_connect()) as db:
+            job = db.execute("SELECT status FROM transfer_jobs WHERE job_uuid=?", (owner["job_uuid"],)).fetchone()
+        if job and job["status"] not in FINISHED:
+            continue
+        import jobs
+        worker_lock = jobs._job_lock(int(owner.get("job_id") or 0))
+        if not worker_lock.acquire(blocking=False):
+            continue
+        worker_lock.release()
         try:
             mtime = path.stat().st_mtime
-            size = sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+            entries = list(path.rglob("*"))
+            if any(localfiles.is_link(f) for f in entries):
+                continue
+            files = [f for f in entries if f.is_file()]
+            # 完整媒体以及未知用户文件始终保留。
+            if any(f.name != localfiles.OWNER and not maintenance.is_partial(f.name) for f in files):
+                continue
+            mtime = max([mtime] + [f.stat().st_mtime for f in entries])
+            size = sum(f.stat().st_size for f in files)
         except OSError:
             continue
         if mtime <= deadline:
@@ -91,18 +114,21 @@ def clean_residue(cfg: dict | None = None, confirm: bool = False) -> dict:
     before = scan(cfg)
     db = core.db_connect()
     removed = {"files": 0, "resources": 0, "shares": 0, "job_links": 0, "temp_dirs": 0, "temp_bytes": 0}
-    for key, sql in (
-        ("files", "DELETE FROM subscription_files WHERE subscription_id NOT IN (SELECT id FROM subscriptions)"),
-        ("resources", "DELETE FROM resources WHERE subscription_id NOT IN (SELECT id FROM subscriptions)"),
-        ("shares", "DELETE FROM own_shares WHERE resource_id NOT IN (SELECT id FROM resources)"),
-    ):
-        removed[key] = int(db.execute(sql).rowcount or 0)
-    removed["job_links"] = int(db.execute(
-        "UPDATE transfer_jobs SET subscription_id=NULL WHERE subscription_id IS NOT NULL "
-        "AND subscription_id NOT IN (SELECT id FROM subscriptions)").rowcount or 0)
-    db.commit()
+    with core.transaction(db):
+        for key, sql in (
+            ("files", "DELETE FROM subscription_files WHERE subscription_id NOT IN (SELECT id FROM subscriptions)"),
+            ("resources", "DELETE FROM resources WHERE subscription_id NOT IN (SELECT id FROM subscriptions)"),
+            ("shares", "DELETE FROM own_shares WHERE resource_id NOT IN (SELECT id FROM resources)"),
+        ):
+            removed[key] = int(db.execute(sql).rowcount or 0)
+        removed["job_links"] = int(db.execute(
+            "UPDATE transfer_jobs SET subscription_id=NULL WHERE subscription_id IS NOT NULL "
+            "AND subscription_id NOT IN (SELECT id FROM subscriptions)").rowcount or 0)
     for item in before["temp_dirs"]:
         path = Path(item["path"])
+        # 删除时重新核对，避免预览后开始写入/恢复执行的目录被删除。
+        if str(path) not in {x["path"] for x in _temp_dirs(cfg)}:
+            continue
         try:
             shutil.rmtree(path)
         except OSError:
@@ -135,22 +161,16 @@ def reset_records(phrase: str = "", confirm: bool = False) -> dict:
     """
     if not confirm or str(phrase or "").strip() != "清空":
         raise ValueError("这是不可撤销的重置：请在输入框里打「清空」再点确认")
-    db = core.db_connect()
-    counts = {
-        "subscriptions": _count(db, "SELECT COUNT(*) FROM subscriptions"),
-        "files": _count(db, "SELECT COUNT(*) FROM subscription_files"),
-        "resources": _count(db, "SELECT COUNT(*) FROM resources"),
-        "jobs": _count(db, "SELECT COUNT(*) FROM transfer_jobs"),
-        "activity": _count(db, "SELECT COUNT(*) FROM activity"),
-    }
-    for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity"):
-        db.execute(f"DELETE FROM {table}")
-    db.execute("DELETE FROM sqlite_sequence WHERE name IN "
-               "('transfer_jobs','own_shares','resources','subscription_files','subscriptions','activity')")
-    db.commit()
-    try:
-        db.execute("VACUUM")
-    except Exception:
-        pass
-    db.close()
+    # 提交与重置共用跨进程锁；不重置任何序列，旧执行器的 UUID 写栅栏立即失效。
+    with core.JOB_SUBMIT_LOCK, closing(core.db_connect()) as db, core.transaction(db):
+        counts = {
+            "subscriptions": _count(db, "SELECT COUNT(*) FROM subscriptions"),
+            "files": _count(db, "SELECT COUNT(*) FROM subscription_files"),
+            "resources": _count(db, "SELECT COUNT(*) FROM resources"),
+            "jobs": _count(db, "SELECT COUNT(*) FROM transfer_jobs"),
+            "activity": _count(db, "SELECT COUNT(*) FROM activity"),
+        }
+        db.execute("UPDATE transfer_jobs SET cancel_requested=1")
+        for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity", "runtime_flags"):
+            db.execute(f"DELETE FROM {table}")
     return counts

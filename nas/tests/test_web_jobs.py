@@ -9,12 +9,14 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import http.client
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 import core
 import jobs
+import localfiles
 import web
 
 
@@ -310,6 +312,36 @@ class WebTests(unittest.TestCase):
         self.assertEqual(created["run_now"], "queued")
         trigger.assert_called_once()
 
+    def test_bad_cookie_keeps_existing_working_credential(self):
+        before = core.load_auth()["quark"]["cookie"]
+        with mock.patch.object(web.account, "validate_cookie", return_value={"name": ""}):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.request("/api/auth/cookie", "POST", {"pan": "quark", "cookie": "__pus=bad"})
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertEqual(core.load_auth()["quark"]["cookie"], before)
+
+    def test_request_authentication_precedes_body_read_and_size_is_bounded(self):
+        for authorized, size, expected in ((False, "100000000", 401), (True, "-1", 400),
+                                           (True, "2000001", 400)):
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+            try:
+                connection.putrequest("POST", "/api/settings")
+                connection.putheader("Content-Length", size)
+                if authorized:
+                    connection.putheader("Authorization", "Bearer " + self.key)
+                connection.endheaders()
+                response = connection.getresponse()
+                self.assertEqual(response.status, expected)
+                response.read()
+            finally:
+                connection.close()
+
+    def test_invalid_download_root_is_visible_without_breaking_settings(self):
+        core.save_config({"download_root": "../../forbidden"})
+        _, state = self.request("/api/state")
+        self.assertTrue(state["download_root_error"])
+        self.assertEqual(state["config"]["download_root"], "../../forbidden")
+
 
 class JobTests(unittest.TestCase):
     def setUp(self):
@@ -337,7 +369,7 @@ class JobTests(unittest.TestCase):
             target = root / "测试剧 1080p"
             target.mkdir(parents=True)
             (target / "episode.mkv").write_bytes(b"complete")
-            return {"path": str(target), "files": 1, "bytes": 8}
+            return localfiles.save_manifest(target, [{"id": "episode-1", "relative": "episode.mkv", "size": 8}])
         def cleanup(drive, folder):
             events.append("cleanup")
             self.assertTrue(folder.startswith(jobs.TEMP_REMOTE_ROOT + "/"))
@@ -387,7 +419,7 @@ class JobTests(unittest.TestCase):
             target = root / "done"
             target.mkdir(parents=True)
             (target / "video.mkv").write_bytes(b"ok")
-            return {"path": str(target), "files": 1, "bytes": 2}
+            return localfiles.save_manifest(target, [{"id": "video-1", "relative": "video.mkv", "size": 2}])
         with mock.patch.object(core, "save_to_drive", return_value=own), \
              mock.patch.object(jobs.downloads, "download_remote", side_effect=download), \
              mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=RuntimeError("网盘繁忙")):

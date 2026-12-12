@@ -53,9 +53,12 @@ def _cache_put(key: str, value, ttl: int) -> None:
                 _CACHE.pop(old[0], None)
 
 
-def _request_json(url: str, timeout: int) -> dict:
+def _request_json(url: str, timeout: float, deadline: float | None = None) -> dict:
     """快搜在 Cloudflare 后面，Python 自带 TLS 偶发握手超时；优先用 curl。"""
-    timeout = max(8, int(timeout))
+    deadline = min(deadline or float("inf"), time.monotonic() + timeout)
+    def remaining():
+        return core.remaining_timeout({"_deadline": deadline}, timeout)
+    timeout = remaining()
     curl = shutil.which("curl")
     if curl:
         cmd = [curl, "-fsS", "--connect-timeout", "8", "--max-time", str(timeout),
@@ -67,7 +70,10 @@ def _request_json(url: str, timeout: int) -> dict:
         last_error = ""
         for attempt in range(2):
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 3)
+                left = remaining()
+                cmd[cmd.index("--max-time") + 1] = str(left)
+                cmd[cmd.index("--connect-timeout") + 1] = str(min(8, left))
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=left)
             except (OSError, subprocess.SubprocessError) as exc:
                 last_error = str(exc)
             else:
@@ -81,7 +87,7 @@ def _request_json(url: str, timeout: int) -> dict:
                     return data
                 last_error = (proc.stderr or "接口请求失败").strip()[:120]
             if attempt == 0:
-                time.sleep(0.8)
+                time.sleep(min(0.8, remaining()))
         raise KuaiSouError(last_error or "接口请求失败")
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
@@ -90,7 +96,7 @@ def _request_json(url: str, timeout: int) -> dict:
         "Referer": "https://kuaisou.us.ci/",
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=remaining()) as resp:
             raw = resp.read().decode("utf-8", "replace")
         data = json.loads(raw) if raw.strip() else {}
         if isinstance(data, dict) and data.get("ok") is False:
@@ -106,7 +112,7 @@ def _search_catalog(title: str, cfg: dict | None) -> list[dict]:
     base = _base(cfg)
     timeout = int((cfg or {}).get("kuaisou_timeout") or 20)
     url = f"{base}/v1/catalog/search?" + urllib.parse.urlencode({"kw": title})
-    data = _request_json(url, timeout)
+    data = _request_json(url, core.remaining_timeout(cfg or {}, timeout), (cfg or {}).get("_deadline"))
     items = data.get("items") if isinstance(data, dict) else []
     return [x for x in items or [] if isinstance(x, dict)]
 
@@ -115,7 +121,7 @@ def _item(douban_id: str, cfg: dict | None) -> dict | None:
     base = _base(cfg)
     timeout = int((cfg or {}).get("kuaisou_timeout") or 20)
     url = f"{base}/v1/catalog/item/{urllib.parse.quote(str(douban_id))}"
-    data = _request_json(url, timeout)
+    data = _request_json(url, core.remaining_timeout(cfg or {}, timeout), (cfg or {}).get("_deadline"))
     item = data.get("item") if isinstance(data, dict) else None
     return item if isinstance(item, dict) else None
 
@@ -170,7 +176,7 @@ def normalize_resource(item: dict, resource: dict) -> dict | None:
     link = str(resource.get("share_url") or resource.get("url") or "").strip()
     if not link.startswith(("http://", "https://")):
         return None
-    pan = core.detect_pan(link, str(resource.get("pan_type") or ""))
+    pan = core.detect_pan(link)
     if pan not in core.DRIVES:
         return None
     if str(resource.get("availability") or "active").lower() == "dead":
@@ -226,7 +232,7 @@ def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dic
     douban_id = str(douban_id or "").strip()
     cfg = cfg or {}
     ttl = int(cfg.get("kuaisou_cache_seconds") or 600)
-    key = f"item:{douban_id}" if douban_id else f"search:{_norm_title(title)}"
+    key = _base(cfg) + (f":item:{douban_id}" if douban_id else f":search:{_norm_title(title)}")
     cached = _cache_get(key)
     if cached is not None:
         return list(cached)
@@ -270,7 +276,7 @@ def search_all(title: str, cfg: dict | None = None) -> list[dict]:
     if not title:
         return []
     cfg = cfg or {}
-    key = f"all:{_norm_title(title)}"
+    key = f"{_base(cfg)}:all:{_norm_title(title)}"
     cached = _cache_get(key)
     if cached is not None:
         return list(cached)
