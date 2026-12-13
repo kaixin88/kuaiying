@@ -147,6 +147,9 @@ def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dic
     done = 0
     threads = _download_threads()
     for item in files:
+        job = getattr(_context, "job", None)
+        if job and core.job_canceled(job["id"]):
+            raise RuntimeError("任务已取消")
         target = destination.joinpath(*item["relative"].split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
@@ -209,6 +212,9 @@ def _download_baidu(remote_folder: str, root: Path, title: str, progress) -> dic
     total = sum(x["size"] for x in files)
     done = 0
     for item in files:
+        job = getattr(_context, "job", None)
+        if job and core.job_canceled(job["id"]):
+            raise RuntimeError("任务已取消")
         target = destination.joinpath(*item["relative"].split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_name(target.name + ".part")

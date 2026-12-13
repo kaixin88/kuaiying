@@ -133,13 +133,32 @@ def _cancel_partials(job, cfg):
     # A reset removes the record: do not infer a new task's directory from its ID.
     if not current or current.get("job_uuid") != job.get("job_uuid"):
         return 0
-    path = Path(current.get("local_path") or "")
+    raw = str(current.get("local_path") or "").strip()
+    if not raw:
+        return 0
+    path = Path(raw)
+    target_dir = path.parent if path.is_file() else path
     root = core.safe_job_download_root(job.get("download_root"), cfg)
-    owner = localfiles.read_json(path / localfiles.OWNER)
-    if (path.is_dir() and localfiles.safe_path(path, root) and
+    owner = localfiles.read_json(target_dir / localfiles.OWNER)
+    if (target_dir.is_dir() and localfiles.safe_path(target_dir, root) and
             owner.get("job_uuid") == job.get("job_uuid")):
-        return downloads.clear_partials(path)
+        return downloads.clear_partials(target_dir)
     return 0
+
+
+def _finalize_canceled_job(job_id: int, job: dict, cfg: dict, removed: int = 0) -> None:
+    """工作线程检测到取消信号退出前，把仍在表中的任务收敛为明确的已取消状态。"""
+    current = core.get_transfer_job(job_id)
+    if not current or current.get("job_uuid") != job.get("job_uuid"):
+        return  # 已被移除追剧或清空记录删掉，不再回写
+    try:
+        removed += _cancel_partials(job, cfg)
+    except Exception:
+        pass
+    message = "任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+    core.update_transfer_job(job_id, allow_canceled=True, status="error",
+                             error=message, message=message)
+    core.log_activity(f"已取消任务：{job['title']}")
 
 
 def _candidate(job: dict) -> dict:
@@ -210,10 +229,11 @@ def run_job(job_id: int) -> None:
     job = core.get_transfer_job(job_id)
     if not job:
         return
-    if core.job_canceled(job_id):
-        return
     cfg = core.load_config()
     cfg.update(json_config(job))
+    if core.job_canceled(job_id):
+        _finalize_canceled_job(job_id, job, cfg)
+        return
     core.update_transfer_job(job_id, status="transferring", progress=2, message="正在转存到 " + job["target_drive"])
     remote_title = job["title"]
     remote_root = cfg.get("save_root") or "/快影自动追剧"
@@ -223,9 +243,11 @@ def run_job(job_id: int) -> None:
         remote_title = f"{job['title']} · {'临时下载' if cleanup else '下载'} {job_id}"
     remote_cfg = dict(cfg)
     remote_cfg["save_root"] = remote_root
+    removed_partials = 0
     try:
         transfer = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
         if core.job_canceled(job_id):
+            _finalize_canceled_job(job_id, job, cfg)
             return
         core.update_transfer_job(job_id, own_url="", own_passcode="",
             remote_folder=transfer.get("folder") or "", progress=8, message="网盘转存完成")
@@ -235,11 +257,13 @@ def run_job(job_id: int) -> None:
             core.log_activity(f"网页转存成功：{job['title']}")
             return
         if core.job_canceled(job_id):
+            _finalize_canceled_job(job_id, job, cfg)
             return
         root = core.safe_job_download_root(job.get("download_root"), cfg)
         core.update_transfer_job(job_id, download_root=str(root), progress=5,
             message="转存完成，等待下载")
         if not _wait_download_slot(job_id):
+            _finalize_canceled_job(job_id, job, cfg)
             return
         try:
             core.update_transfer_job(job_id, status="downloading", progress=5,
@@ -247,11 +271,19 @@ def run_job(job_id: int) -> None:
             local = downloads.download_remote(job["target_drive"], transfer["folder"], root,
                                               f"{job['title']} {job.get('quality') or ''}".strip(),
                                               lambda d, t, c: _progress(job_id, d, t, c))
+        except Exception:
+            if core.job_canceled(job_id):
+                try:
+                    removed_partials += _cancel_partials(job, cfg)
+                except Exception:
+                    pass
+            raise
         finally:
             downloads.DOWNLOAD_LOCK.release()
         if not local.get("files") or not Path(local["path"]).is_dir():
             raise RuntimeError("下载结果为空，已保留网盘文件")
         if core.job_canceled(job_id):
+            _finalize_canceled_job(job_id, job, cfg, removed_partials)
             return
         core.update_transfer_job(job_id, local_path=local["path"], progress=100,
             downloaded_bytes=local.get("bytes") or 0, message="本地文件下载并核验完成")
@@ -267,12 +299,9 @@ def run_job(job_id: int) -> None:
         core.log_activity(f"网页下载成功：{job['title']}，{local['files']} 个文件；{cleanup_message}")
     except Exception as exc:
         message = str(exc)
-        if "任务已取消" in message:
-            try:
-                removed = _cancel_partials(job, cfg)
-            except Exception:
-                removed = 0
-            message = f"任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+        if core.job_canceled(job_id) or "任务已取消" in message:
+            _finalize_canceled_job(job_id, job, cfg, removed_partials)
+            return
         core.update_transfer_job(job_id, status="error", error=message, message=message)
         core.log_activity(f"网页任务失败：{job['title']}，{message}")
         # 自动追剧提交的下载失败：撤销已处理标记，下一轮巡检重新尝试。
@@ -331,14 +360,17 @@ def run_fetch(job_id: int) -> None:
     job = core.get_transfer_job(job_id)
     if not job:
         return
-    if core.job_canceled(job_id):
-        return
     cfg = core.load_config()
     cfg.update(json_config(job))
+    if core.job_canceled(job_id):
+        _finalize_canceled_job(job_id, job, cfg)
+        return
+    removed_partials = 0
     try:
         root = core.safe_job_download_root(job.get("download_root"), cfg)
         core.update_transfer_job(job_id, download_root=str(root), progress=3, message="等待下载")
         if not _wait_download_slot(job_id):
+            _finalize_canceled_job(job_id, job, cfg)
             return
         try:
             core.update_transfer_job(job_id, status="downloading", progress=3,
@@ -346,9 +378,17 @@ def run_fetch(job_id: int) -> None:
             local = downloads.download_any(job["target_drive"], job["source_url"],
                                            str(job.get("quality") or "") or "file", root, job["title"],
                                            lambda d, t, c: _progress(job_id, d, t, c))
+        except Exception:
+            if core.job_canceled(job_id):
+                try:
+                    removed_partials += _cancel_partials(job, cfg)
+                except Exception:
+                    pass
+            raise
         finally:
             downloads.DOWNLOAD_LOCK.release()
         if core.job_canceled(job_id):
+            _finalize_canceled_job(job_id, job, cfg, removed_partials)
             return
         core.update_transfer_job(job_id, local_path=local["path"], progress=100,
             downloaded_bytes=local.get("bytes") or 0,
@@ -358,12 +398,9 @@ def run_fetch(job_id: int) -> None:
         core.log_activity(f"已从网盘下载到 NAS：{job['title']}，{local['files']} 个文件")
     except Exception as exc:
         message = str(exc)
-        if "任务已取消" in message:
-            try:
-                removed = _cancel_partials(job, cfg)
-            except Exception:
-                removed = 0
-            message = "任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+        if core.job_canceled(job_id) or "任务已取消" in message:
+            _finalize_canceled_job(job_id, job, cfg, removed_partials)
+            return
         core.update_transfer_job(job_id, status="error", error=message, message=message)
         core.log_activity(f"从网盘下载失败：{job['title']}，{message}")
 
@@ -387,6 +424,49 @@ def start_fetch(drive: str, remote_path: str, mode: str, title: str, download_ro
     return _submit(candidate, title, "fetch", drive, False, str(root.resolve()), subscription_id, run_fetch)
 
 
+def cancel_job(job_id: int) -> dict:
+    """取消单个排队或运行中的任务，并安全清理该任务所属的未完成分片。"""
+    job_id = int(job_id)
+    job = core.get_transfer_job(job_id)
+    if not job:
+        raise ValueError("任务不存在")
+    if job.get("status") not in ("queued", "transferring", "downloading", "cleaning"):
+        raise ValueError("任务已结束，无需取消")
+    cfg = core.load_config()
+    lock = _job_lock(job_id)
+    if lock.acquire(blocking=False):
+        try:
+            current = core.get_transfer_job(job_id)
+            if not current or current.get("job_uuid") != job.get("job_uuid"):
+                raise ValueError("任务不存在")
+            if current.get("status") not in ("queued", "transferring", "downloading", "cleaning"):
+                return current
+            with closing(core.db_connect()) as db:
+                db.execute("UPDATE transfer_jobs SET cancel_requested=1 WHERE id=? AND job_uuid=?",
+                           (job_id, job["job_uuid"]))
+            removed = _cancel_partials(current, cfg)
+            message = "任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+            with closing(core.db_connect()) as db:
+                db.execute("""UPDATE transfer_jobs SET status='error',worker_id='',cancel_requested=1,
+                    error=?,message=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND job_uuid=?""",
+                           (message, message, job_id, job["job_uuid"]))
+            core.log_activity(f"已取消任务：{job['title']}")
+            return core.get_transfer_job(job_id) or current
+        finally:
+            lock.release()
+    with closing(core.db_connect()) as db:
+        db.execute("""UPDATE transfer_jobs SET cancel_requested=1,message='正在取消任务…',
+            updated_at=CURRENT_TIMESTAMP WHERE id=? AND job_uuid=? AND status IN
+            ('queued','transferring','downloading','cleaning')""", (job_id, job["job_uuid"]))
+    deadline = time.monotonic() + 1.2
+    while time.monotonic() < deadline:
+        latest = core.get_transfer_job(job_id)
+        if not latest or latest.get("status") in ("error", "completed"):
+            return latest or job
+        threading.Event().wait(0.05)
+    return core.get_transfer_job(job_id) or job
+
+
 def retry_job(job_id: int) -> dict:
     job = core.get_transfer_job(job_id)
     if not job or job.get("status") != "error":
@@ -404,7 +484,9 @@ def retry_cleanup(job_id: int) -> dict:
         raise ValueError("只有已完成下载的任务可以重试清理")
     if not job.get("cleanup_requested") or job.get("cleanup_status") == "done":
         raise ValueError("该任务无需清理")
-    if not localfiles.verify_manifest(Path(job["local_path"])):
+    local_path = Path(job["local_path"])
+    manifest_root = local_path.parent if local_path.is_file() else local_path
+    if not localfiles.verify_manifest(manifest_root):
         raise ValueError("本地文件清单核验失败，不能清理网盘")
     def worker():
         lock = _job_lock(job_id)

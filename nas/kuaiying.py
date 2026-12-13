@@ -8,8 +8,9 @@ import sys
 import time
 
 import auth
-from core import (DRIVES, DRIVE_NAMES, add_subscription, aggregate_search, auth_env, init_config,
-                  list_subscriptions, load_config, remove_subscription, run_once, save_to_drive, quality_of)
+from core import (DRIVES, DRIVE_NAMES, add_subscription, aggregate_search, auth_env, detect_pan,
+                  init_config, list_subscriptions, load_config, quality_of, remove_subscription,
+                  run_once, save_to_drive)
 
 
 def cmd_run(args):
@@ -100,9 +101,11 @@ def main():
             print(f"[{DRIVE_NAMES.get(row['pan_type'], row['pan_type'])} {row.get('quality') or '未知'}] {row['raw_title']}\n  {row['share_url']} {row.get('passcode') or ''}")
     elif args.command == "save":
         cfg = load_config()
-        candidate = {"share_url": args.url, "passcode": args.passcode,
+        detected = detect_pan(args.url)
+        drive = args.drive or detected or cfg["target_drive"]
+        candidate = {"pan_type": detected or drive, "share_url": args.url, "passcode": args.passcode,
                      "quality": args.quality or quality_of(args.title) or ""}
-        result = save_to_drive(args.drive or cfg["target_drive"], candidate, args.title, cfg)
+        result = save_to_drive(drive, candidate, args.title, cfg)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.command == "run":
         init_config()

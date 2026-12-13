@@ -142,6 +142,16 @@ def tool_download_resource(resource_id: str, action: str = "download", title: st
                                           "title": title or None}, timeout=20)
 
 
+def tool_cancel_job(job_id: int) -> dict:
+    try:
+        value = int(job_id)
+    except (TypeError, ValueError):
+        raise ValueError("job_id 必须是正整数")
+    if value <= 0:
+        raise ValueError("job_id 必须是正整数")
+    return _request("POST", f"/api/jobs/{value}/cancel", {}, timeout=20)
+
+
 TOOLS = [
     {
         "name": "search",
@@ -199,7 +209,7 @@ TOOLS = [
                         "subscription_save_mode": {"type": "string", "enum": ["cloud", "local"], "description": "cloud=只转存网盘；local=转存后下载到 NAS"},
                         "qualities": {"type": "array", "items": {"type": "string", "enum": ["2160p", "1080p", "720p", "remux"]}},
                         "cleanup_after_download": {"type": "boolean"},
-                        "interval_minutes": {"type": "integer", "minimum": 5},
+                        "interval_minutes": {"type": "integer", "minimum": 20},
                         "verify_sample": {"type": "integer", "minimum": 1},
                     },
                     "additionalProperties": False,
@@ -225,6 +235,18 @@ TOOLS = [
                 "title": {"type": "string", "description": "本次任务显示的剧名，可选"},
             },
             "required": ["resource_id"],
+        },
+        "annotations": {"destructiveHint": True},
+    },
+    {
+        "name": "cancel_job",
+        "description": "取消单个正在排队、转存或下载的任务，并清理该任务所属的未完成分片。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "integer", "minimum": 1, "description": "list_jobs 返回的任务编号 id"},
+            },
+            "required": ["job_id"],
         },
         "annotations": {"destructiveHint": True},
     },
@@ -262,6 +284,8 @@ def call_tool(name: str, arguments: dict) -> dict:
             return _result(tool_download_resource(arguments.get("resource_id", ""),
                                                   arguments.get("action", "download"),
                                                   arguments.get("title", "")))
+        if name == "cancel_job":
+            return _result(tool_cancel_job(arguments.get("job_id")))
         return _error(f"未知工具：{name}")
     except Exception as exc:
         return _error(str(exc))

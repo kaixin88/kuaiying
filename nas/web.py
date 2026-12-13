@@ -38,8 +38,18 @@ PAGE_SIZE = 20
 POOL_MAX_ROWS = 300
 VERIFY_CACHE = {}
 VERIFY_LOCK = threading.Lock()
-VERIFY_PROGRESS = {}   # 片名 -> [已校验, 总数, 是否结束]
+VERIFY_PROGRESS = {}   # 片名 -> [已校验, 总数, 是否结束, 时间戳]
 PROGRESS_LOCK = threading.Lock()
+
+
+def clear_search_state() -> None:
+    """网盘授权变化（退出登录/切换账号）后清空短期搜索缓存与候选池。"""
+    with SEARCH_LOCK:
+        SEARCH_CACHE.clear()
+    with POOL_LOCK:
+        SEARCH_POOLS.clear()
+    with SEARCH_TASK_LOCK:
+        SEARCH_TASKS.clear()
 
 
 def _job_id(route: str) -> int:
@@ -142,7 +152,10 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
     items = items[:limit]
     if progress_key:
         with PROGRESS_LOCK:
-            VERIFY_PROGRESS[progress_key] = [0, len(items), False]
+            stale = [k for k, v in VERIFY_PROGRESS.items() if len(v) >= 4 and now - v[3] > 1800]
+            for old in stale:
+                VERIFY_PROGRESS.pop(old, None)
+            VERIFY_PROGRESS[progress_key] = [0, len(items), False, now]
 
     def done_one() -> None:
         if not progress_key:
@@ -197,7 +210,7 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
         if progress_key:
             with PROGRESS_LOCK:
                 VERIFY_PROGRESS[progress_key] = [(VERIFY_PROGRESS.get(progress_key) or [0, 0])[0],
-                                                 len(items), True]
+                                                 len(items), True, time.time()]
     for item in pending:
         item["unverified"] = True
         kept.append(item)
@@ -326,23 +339,46 @@ def pool_page(title: str, page: int, cfg: dict | None = None, mode="full") -> tu
     return result, {"page": page, "total": total, "page_size": PAGE_SIZE, "has_more": has_more}
 
 def storage_overview() -> dict:
-    """列出当前进程能看到、且可能用于下载的目录；不执行任何授权。"""
+    """列出当前进程允许且可用于下载的目录（与 validate_download_root 白名单严格一致）。"""
     docker = Path("/.dockerenv").exists()
-    roots, seen = [], set()
+    roots, unauthorized_mounts, seen = [], [], set()
+    allowed_bases = core.allowed_download_bases()
 
-    def add(path: str) -> None:
+    def is_allowed(target: Path) -> bool:
+        for base in allowed_bases:
+            try:
+                target.relative_to(base)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    def add(path: str | Path, allow_unlisted: bool = False) -> None:
         try:
-            p = Path(path).expanduser().resolve()
-            if str(p) in seen or not p.is_dir():
+            p = core._safe_resolve(Path(path))
+            key = str(p)
+            if key in seen or not p.is_dir():
                 return
-            seen.add(str(p))
-            roots.append({"path": str(p), "writable": os.access(str(p), os.W_OK)})
+            seen.add(key)
+            writable = os.access(key, os.W_OK)
+            if is_allowed(p):
+                roots.append({"path": key, "writable": writable})
+            elif allow_unlisted:
+                unauthorized_mounts.append(key)
         except OSError:
             return
 
+    try:
+        add(core.download_root_path())
+    except (OSError, ValueError):
+        # 旧版本可能存了非法下载目录；存储列表仍要能用，方便用户进去改回正常目录。
+        pass
+    for base in allowed_bases:
+        add(base)
+    add(core.DATA_DIR)
     if os.name == "nt":
         for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-            add(f"{letter}:\\")
+            add(f"{letter}:\\", allow_unlisted=True)
     else:
         try:
             for line in Path("/proc/mounts").read_text(encoding="utf-8").splitlines():
@@ -360,18 +396,13 @@ def storage_overview() -> dict:
                     continue
                 if mount.count("/") > 3:
                     continue
-                add(mount)
+                add(mount, allow_unlisted=True)
         except OSError:
             pass
-    try:
-        add(str(core.download_root_path()))
-    except (OSError, ValueError):
-        # 旧版本可能存了非法下载目录；存储列表仍要能用，方便用户进去改回正常目录。
-        pass
-    add(str(core.DATA_DIR))
     roots = sorted(roots, key=lambda x: (not x["writable"], x["path"].count("/"), x["path"]))
     return {"docker": docker, "uid": getattr(os, "getuid", lambda: 1000)(),
-            "gid": getattr(os, "getgid", lambda: 1000)(), "roots": roots[:30]}
+            "gid": getattr(os, "getgid", lambda: 1000)(), "roots": roots[:30],
+            "unauthorized_mounts": sorted(unauthorized_mounts)[:20]}
 
 
 def mcp_config(base_url: str, token: str) -> dict:
@@ -403,7 +434,7 @@ MCP 配置：
 - get_settings：先看当前设置
 - list_storage：查看当前可写的磁盘/目录
 - update_settings：修改设置，例如 download_root、save_root、target_drive、subscription_save_mode
-- search / add_subscription / list_subscriptions / list_jobs / download_resource
+- search / add_subscription / list_subscriptions / list_jobs / download_resource / cancel_job
 
 规则：改设置前先 get_settings；改目录前先 list_storage；修改后把变更和当前值告诉用户。不要擅自删除文件或把网页密钥发到公开群。"""
     return {"docker": docker, "install": install, "base_url": base_url, "key": token,
@@ -425,7 +456,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def json(self, data, status=200):
         self._send(status, json.dumps(data, ensure_ascii=False).encode())
@@ -487,7 +519,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/state":
                 self.json(state_payload())
             elif route == "/api/auth/preflight":
-                pan = parse_qs(parsed.query).get("pan", [""])[0]
+                qs = parse_qs(parsed.query)
+                pan = (qs.get("pan") or qs.get("drive") or [""])[0]
                 self.json(auth.preflight(pan))
             elif route == "/api/subscription":
                 sub_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
@@ -530,6 +563,9 @@ class Handler(BaseHTTPRequestHandler):
             self.error(exc, 403)
         except Exception as exc:
             self.error(exc, 500)
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_POST(self):
         if not self.allowed():
@@ -669,7 +705,8 @@ class Handler(BaseHTTPRequestHandler):
                 action = str(data.get("action") or "transfer")
                 # 分享链接属于哪个网盘，就只能存进同一个网盘；不能套用设置里的默认接收盘。
                 drive = str(candidate.get("pan_type") or data.get("drive") or cfg.get("target_drive") or "quark")
-                cleanup = bool(data["cleanup"]) if "cleanup" in data else bool(cfg.get("cleanup_after_download"))
+                cleanup = bool(data["cleanup"]) if "cleanup" in data else (
+                    bool(cfg.get("cleanup_after_download")) and drive != "guangya")
                 job = jobs.start_job(candidate, str(data.get("title") or candidate["title"]), action,
                     drive, cleanup, str(data.get("download_root") or ""))
                 self.json({"ok": True, "job": job, "duplicate": bool(job.get("duplicate"))})
@@ -696,6 +733,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route.startswith("/api/jobs/") and route.endswith("/cleanup"):
                 job_id = _job_id(route)
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})
+            elif route.startswith("/api/jobs/") and route.endswith("/cancel"):
+                self.json({"ok": True, "job": jobs.cancel_job(_job_id(route))})
             elif route.startswith("/api/jobs/") and route.endswith("/retry"):
                 self.json({"ok": True, "job": jobs.retry_job(_job_id(route))})
             elif route.startswith("/api/jobs/") and route.endswith("/delete"):
@@ -768,7 +807,8 @@ class Handler(BaseHTTPRequestHandler):
                     title = core.validate_title(data.get("title"))
                     sub_id = core.add_subscription(title, douban_id=str(data.get("douban_id") or ""),
                                                    cover=str(data.get("cover") or ""), meta=str(data.get("meta") or ""),
-                                                   episode_total=0)
+                                                   episode_total=0,
+                                                   media_type=str(data.get("media_type") or data.get("kind") or ""))
                     core.trigger_run_now()
                     self.json({"ok": True, "id": sub_id, "run_now": "queued"})
             elif route == "/api/subscription/clean":
@@ -779,14 +819,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("请确认后再清理重复集")
                 self.json({"ok": True, "result": library.clean(sub_id)})
             elif route == "/api/auth/logout":
-                pan = str(data.get("pan") or "")
+                pan = str(data.get("pan") or data.get("drive") or "").strip()
                 if not data.get("confirm"):
                     raise ValueError("请确认后再解除本机授权")
                 auth.logout(pan)
+                clear_search_state()
                 core.log_activity(f"设置页解除{core.DRIVE_NAMES.get(pan, pan)}本机授权")
                 self.json({"ok": True})
             elif route == "/api/auth/cookie":
-                pan = str(data.get("pan"))
+                pan = str(data.get("pan") or data.get("drive") or "").strip()
                 cookie = str(data.get("cookie") or "").strip()
                 if pan not in ("quark", "baidu"):
                     raise ValueError("该网盘不使用 Cookie 授权")
@@ -796,13 +837,17 @@ class Handler(BaseHTTPRequestHandler):
                 core.save_drive_cookie(pan, cookie)
                 core.mark_auth_verified(pan, True)
                 account.forget(pan)
+                clear_search_state()
                 self.json({"ok": True, "verified": True})
             elif route == "/api/auth/qr/start":
-                session_id = auth.start_qr(str(data.get("pan") or ""))
+                pan = str(data.get("pan") or data.get("drive") or "").strip()
+                session_id = auth.start_qr(pan)
                 self.json({"ok": True, "session_id": session_id})
             elif route == "/api/auth/qr/check":
                 session = auth.get_session(str(data.get("session_id") or ""))
                 session["ok"] = session.get("state") == "success"
+                if session["ok"]:
+                    clear_search_state()
                 self.json(session)
             else:
                 self.error("接口不存在", 404)
@@ -903,9 +948,7 @@ def adopt_first_drive() -> None:
         cfg = core.load_config()
         if cfg.get("first_drive"):
             return
-        auth = core.load_auth()
-        drives = [d for d in ("quark", "baidu")
-                  if isinstance(auth.get(d), dict) and str(auth[d].get("cookie") or "").strip()]
+        drives = [d for d in core.DRIVES if auth.configured(d)]
         if len(drives) == 1:
             core.remember_first_drive(drives[0])
     except Exception:

@@ -10,7 +10,7 @@ x-kuaiying-base: &kuaiying-base
     KUAIYING_HOME: /data
     KUAIYING_DATA_DIR: /data
     KUAIYING_CONFIG_FILE: /data/config.json
-    KUAIYING_SEARCH_SERVICES: "${PANSOU_URL:-http://pansou:8888}"
+    KUAIYING_INTERNAL_SEARCH_SERVICES: "${PANSOU_URL:-http://pansou:8888}"
     KUAIYING_DOWNLOAD_ROOT: /downloads
     KUAIYING_ALLOWED_DOWNLOAD_BASES: /downloads
 

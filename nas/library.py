@@ -86,11 +86,17 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
         files, dirs = [], []
         _walk(client, fid, path, 1, files, dirs)
         all_dirs.extend(dirs)
+        is_movie = core.is_movie_subscription(sub)
         for item in files:
             ext = Path(item["name"]).suffix.lower()
             if ext not in maintenance.MEDIA_EXTS:
                 if ext in JUNK_EXTS:
                     junk.append(item)
+                continue
+            if is_movie:
+                item.update({"season": 1, "episode": 0, "quality": quality,
+                             "path": item["relative"], "location": "cloud", "drive": "quark"})
+                found.append(item)
                 continue
             episode = maintenance._episode(item["name"])
             if not episode:
@@ -239,11 +245,17 @@ def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[di
         files, dirs = [], []
         _walk_baidu(client, path, path, 1, files, dirs, entries)
         all_dirs.extend(dirs)
+        is_movie = core.is_movie_subscription(sub)
         for item in files:
             ext = Path(item["name"]).suffix.lower()
             if ext not in maintenance.MEDIA_EXTS:
                 if ext in JUNK_EXTS:
                     junk.append(item)
+                continue
+            if is_movie:
+                item.update({"season": 1, "episode": 0, "quality": quality,
+                             "path": item["relative"], "location": "cloud", "drive": "baidu"})
+                found.append(item)
                 continue
             episode = maintenance._episode(item["name"])
             if not episode:
@@ -313,12 +325,13 @@ def _local_targets(sub: dict, cfg: dict) -> tuple[set[Path], set[Path]]:
 
 def _scan_local(sub: dict, cfg: dict) -> list[dict]:
     roots, allowed = _local_targets(sub, cfg)
+    is_movie = core.is_movie_subscription(sub)
     rows = []
     seen = set()
     for root in roots:
         if not any(localfiles.safe_path(root, base) for base in allowed):
             continue
-        root = root.resolve()
+        root = core._safe_resolve(root)
         entries = [(root.parent, [], [root.name])] if root.is_file() else os.walk(root)
         for current, names, filenames in entries:
             names[:] = [n for n in names if not localfiles.is_link(Path(current, n))]
@@ -329,16 +342,21 @@ def _scan_local(sub: dict, cfg: dict) -> list[dict]:
                 seen.add(path)
                 if path.suffix.lower() not in maintenance.MEDIA_EXTS:
                     continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                if is_movie:
+                    rows.append({"name": name, "path": str(path), "season": 1,
+                                 "episode": 0, "size": size, "location": "local",
+                                 "drive": "nas", "quality": "", "fid": ""})
+                    continue
                 episode = maintenance._episode(name)
                 if not episode:
                     continue
                 season, number, explicit = episode
                 if not explicit:
                     season = maintenance._season_hint(str(path.relative_to(root.parent if root.is_file() else root))) or season
-                try:
-                    size = path.stat().st_size
-                except OSError:
-                    continue
                 rows.append({"name": name, "path": str(path), "season": season,
                              "episode": number, "size": size, "location": "local",
                              "drive": "nas", "quality": "", "fid": ""})
@@ -387,7 +405,8 @@ def _ensure_auto_job(sub: dict, cfg: dict, episodes: int) -> None:
     if not episodes:
         return
     db = core.db_connect()
-    marker = f"网盘端已入库 {episodes} 集"
+    is_movie = core.is_movie_subscription(sub)
+    marker = "电影正片已入库" if is_movie else f"网盘端已入库 {episodes} 集"
     exists = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
       LIMIT 1""", (sub["title"],)).fetchone()
     if exists:
@@ -397,12 +416,13 @@ def _ensure_auto_job(sub: dict, cfg: dict, episodes: int) -> None:
         qualities = json.loads(sub.get("qualities_json") or "[]")
     except json.JSONDecodeError:
         pass
-    quality = (qualities or list(cfg.get("qualities") or []))[0]
+    quality = (qualities or list(cfg.get("qualities") or ["1080p"]))[0]
     folder = f"{str(cfg.get('save_root') or '/快影自动追剧').rstrip('/')}/{sub['title']} {quality}".strip()
-    candidate = {"pan_type": sub.get("target_drive") or "quark", "share_url": "",
+    drive = sub.get("target_drive") or cfg.get("target_drive") or "quark"
+    candidate = {"pan_type": drive, "share_url": "",
                  "passcode": "", "quality": quality, "raw_title": sub["title"]}
     job_id = core.create_transfer_job(candidate, sub["title"], "transfer",
-                                      sub.get("target_drive") or "quark", False,
+                                      drive, False,
                                       subscription_id=int(sub["id"]))
     core.update_transfer_job(job_id, status="completed", remote_folder=folder, message=marker)
 
@@ -477,17 +497,25 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     local = _scan_local(sub, cfg)
     _store(sub_id, cloud, local, cloud_ok)
     db = core.db_connect()
-    cloud_count = db.execute("""SELECT COUNT(DISTINCT season||'-'||episode) c FROM subscription_files
-      WHERE subscription_id=? AND location='cloud' AND episode>0""", (sub_id,)).fetchone()["c"]
-    local_count = db.execute("""SELECT COUNT(DISTINCT season||'-'||episode) c FROM subscription_files
-      WHERE subscription_id=? AND location='local' AND episode>0""", (sub_id,)).fetchone()["c"]
+    is_movie = core.is_movie_subscription(sub)
+    if is_movie:
+        cloud_count = db.execute("""SELECT COUNT(*) c FROM subscription_files
+          WHERE subscription_id=? AND location='cloud'""", (sub_id,)).fetchone()["c"]
+        local_count = db.execute("""SELECT COUNT(*) c FROM subscription_files
+          WHERE subscription_id=? AND location='local'""", (sub_id,)).fetchone()["c"]
+    else:
+        cloud_count = db.execute("""SELECT COUNT(DISTINCT season||'-'||episode) c FROM subscription_files
+          WHERE subscription_id=? AND location='cloud' AND episode>0""", (sub_id,)).fetchone()["c"]
+        local_count = db.execute("""SELECT COUNT(DISTINCT season||'-'||episode) c FROM subscription_files
+          WHERE subscription_id=? AND location='local' AND episode>0""", (sub_id,)).fetchone()["c"]
     try:
         _ensure_auto_job(sub, cfg, cloud_count)
-        _reconcile_auto_job(sub, cloud_count)
+        if not is_movie:
+            _reconcile_auto_job(sub, cloud_count)
     except Exception:
         pass
-    # 综艺按「期」计，电视剧按「集」计：整剧文件名里出现「第X期」就用期做单位。
-    unit = "期" if any("期" in str(x.get("name") or "") for x in (cloud + local)) else "集"
+    # 电影按「部」计，综艺按「期」计，电视剧按「集」计。
+    unit = "部" if is_movie else ("期" if any("期" in str(x.get("name") or "") for x in (cloud + local)) else "集")
     return {"cloud": cloud_count, "local": local_count, "duplicates": len(duplicates),
             "removed": removed, "cloud_ok": cloud_ok, "unit": unit,
              "unrecognized": len(unknown),
@@ -682,8 +710,14 @@ def delete_job_files(job_id: int, scope: str = "all") -> dict:
     db = core.db_connect()
     if sub and (result["cloud"] or result["local"]):
         if job.get("action") == "fetch":
-            db.execute("DELETE FROM subscription_files WHERE subscription_id=? AND location='local' AND path=?",
-                       (sub["id"], job.get("local_path") or ""))
+            local_raw = str(job.get("local_path") or "").strip()
+            if local_raw:
+                target_local = Path(local_raw)
+                for row in db.execute("SELECT id,path FROM subscription_files WHERE subscription_id=? AND location='local'",
+                                      (sub["id"],)).fetchall():
+                    row_path = Path(row["path"])
+                    if row_path == target_local or target_local in row_path.parents:
+                        db.execute("DELETE FROM subscription_files WHERE id=?", (row["id"],))
         else:
             for row in db.execute("SELECT id,path FROM subscription_files WHERE subscription_id=? AND location='local'",
                                   (sub["id"],)).fetchall():

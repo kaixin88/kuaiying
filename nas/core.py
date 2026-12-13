@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -294,6 +295,14 @@ def save_config(cfg: dict) -> None:
         atomic_json(CONFIG_FILE, existing, private=True)
 
 
+def _safe_resolve(path: Path) -> Path:
+    expanded = path.expanduser()
+    try:
+        return expanded.resolve()
+    except PermissionError:
+        return Path(os.path.abspath(str(expanded)))
+
+
 def download_root_path(cfg: dict | None = None) -> Path:
     value = str((cfg or load_config()).get("download_root") or "downloads").strip()
     value = validate_download_root(value) or DEFAULT_CONFIG["download_root"]
@@ -301,7 +310,7 @@ def download_root_path(cfg: dict | None = None) -> Path:
     if not path.is_absolute():
         path = HOME_DIR / path
     path.mkdir(parents=True, exist_ok=True)
-    return path.resolve()
+    return _safe_resolve(path)
 
 
 def allowed_download_bases() -> list[Path]:
@@ -326,9 +335,13 @@ def allowed_download_bases() -> list[Path]:
         if item.strip() and Path(item.strip()).is_absolute():
             bases.append(Path(item.strip()))
     out = []
+    seen = set()
     for base in bases:
         try:
-            out.append(base.resolve())
+            resolved = _safe_resolve(base)
+            if str(resolved) not in seen:
+                seen.add(str(resolved))
+                out.append(resolved)
         except OSError:
             continue
     return out
@@ -336,7 +349,7 @@ def allowed_download_bases() -> list[Path]:
 
 def assert_path_allowed(path: Path) -> Path:
     """目录浏览/新建目录只允许在应用可写范围内，越界抛 PermissionError。"""
-    target = path.expanduser().resolve()
+    target = _safe_resolve(path)
     for base in allowed_download_bases():
         if target == base or base in target.parents:
             return target
@@ -361,7 +374,7 @@ def validate_download_root(value: str) -> str:
             raise ValueError("相对路径只能填一个目录名，例如 downloads；要放到别的盘请填绝对路径")
         return raw
     try:
-        target = path.resolve()
+        target = _safe_resolve(path)
     except OSError:
         raise ValueError(f"下载目录无法解析：{raw}")
     for base in allowed_download_bases():
@@ -387,7 +400,7 @@ def safe_job_download_root(value: str | None, cfg: dict | None = None) -> Path:
     else:
         path = download_root_path(cfg)
     path.mkdir(parents=True, exist_ok=True)
-    return path.resolve()
+    return _safe_resolve(path)
 
 
 def safe_filename(value: str, fallback: str = "未命名") -> str:
@@ -422,6 +435,7 @@ def is_local_search_service(service) -> bool:
 
 
 def init_config(force: bool = False) -> None:
+    persisted_defaults = {k: v for k, v in DEFAULT_CONFIG.items() if k != "internal_search_services"}
     if CONFIG_FILE.exists() and not force:
         try:
             cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -431,11 +445,18 @@ def init_config(force: bool = False) -> None:
             cfg = {}
         services = list(cfg.get("search_services") or [])
         cleaned = _dedupe_services([item for item in services if not is_local_search_service(item)])
-        changed = cleaned != services or "search_services_configured" in cfg
-        cfg["search_services"] = cleaned
-        cfg.pop("search_services_configured", None)
+        missing_keys = any(k not in cfg for k in persisted_defaults)
+        changed = missing_keys or cleaned != services or "search_services_configured" in cfg
+        merged = dict(persisted_defaults)
+        kuaisou_env = os.environ.get("KUAIYING_KUAISOU_ENABLED")
+        if kuaisou_env is not None and "kuaisou_enabled" not in cfg:
+            merged["kuaisou_enabled"] = kuaisou_env.strip().lower() in ("1", "true", "yes", "on")
+        merged.update(cfg)
+        merged["search_services"] = cleaned
+        merged.pop("search_services_configured", None)
+        merged.pop("internal_search_services", None)
         if changed:
-            save_config(cfg)
+            save_config(merged)
         return
     save_config(dict(DEFAULT_CONFIG))
 
@@ -529,7 +550,7 @@ _SCHEMA_SQL = """
       enabled INTEGER NOT NULL DEFAULT 1, qualities_json TEXT,
       target_drive TEXT, last_run_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       douban_id TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '',
-      episode_total INTEGER NOT NULL DEFAULT 0
+      episode_total INTEGER NOT NULL DEFAULT 0, media_type TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS subscription_files (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -580,7 +601,7 @@ _SCHEMA_SQL = """
     );
 """
 # 老库升级只做一次性迁移，靠 user_version 记住做过没有；否则每次连库都要写一遍。
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _CORE_TABLES = ("subscriptions", "subscription_files", "resources", "own_shares", "activity", "transfer_jobs")
 
 
@@ -599,7 +620,8 @@ def _upgrade_columns(db: sqlite3.Connection) -> bool:
     for table, specs in (
         ("subscriptions", (("douban_id", "TEXT NOT NULL DEFAULT ''"), ("cover", "TEXT NOT NULL DEFAULT ''"),
                            ("meta", "TEXT NOT NULL DEFAULT ''"),
-                           ("episode_total", "INTEGER NOT NULL DEFAULT 0"))),
+                           ("episode_total", "INTEGER NOT NULL DEFAULT 0"),
+                           ("media_type", "TEXT NOT NULL DEFAULT ''"))),
         ("resources", (("transferred_at", "TEXT"), ("source", "TEXT NOT NULL DEFAULT ''"),
                         ("source_label", "TEXT NOT NULL DEFAULT ''"),
                         ("file_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -665,6 +687,12 @@ def _prepare_schema(db: sqlite3.Connection) -> None:
                 db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS active_task_key ON transfer_jobs(task_key)
                     WHERE task_key IS NOT NULL AND status IN ('queued','transferring','downloading','cleaning')""")
                 db.execute("CREATE TABLE IF NOT EXISTS runtime_flags (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            if version < 5:
+                # 1.0.29 把 "1080P 9.0分" 误读为 P9（第 9 集），用收紧后的规则重算历史片源覆盖范围。
+                for row in db.execute("SELECT id,raw_title,coverage_json FROM resources").fetchall():
+                    fixed = json.dumps(coverage_of(row["raw_title"] or ""), ensure_ascii=False)
+                    if fixed != (row["coverage_json"] or "[]"):
+                        db.execute("UPDATE resources SET coverage_json=? WHERE id=?", (fixed, row["id"]))
             db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             changed = True
         if changed:
@@ -754,25 +782,42 @@ def list_resources(limit: int = 300) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def is_movie_subscription(sub: sqlite3.Row | dict) -> bool:
+    """判断追剧条目是否为单部电影（非分集剧集/综艺）。"""
+    data = dict(sub) if isinstance(sub, sqlite3.Row) else (sub or {})
+    media_type = str(data.get("media_type") or "").strip().lower()
+    if media_type == "movie":
+        return True
+    if media_type in ("tv", "series", "variety"):
+        return False
+    if int(data.get("episode_total") or 0) > 0:
+        return False
+    return False
+
+
 def add_subscription(title: str, qualities: list[str] | None = None, target_drive: str | None = None,
                      douban_id: str = "", cover: str = "", meta: str = "",
-                     episode_total: int = 0) -> int:
+                     episode_total: int = 0, media_type: str = "") -> int:
     title = title.strip()
     if not title:
         raise ValueError("剧名不能为空")
     db = db_connect()
     douban_id = douban_id.strip()
+    media_type = media_type.strip().lower()
+    if media_type not in ("", "movie", "tv"):
+        media_type = ""
     existing = db.execute("SELECT id,douban_id FROM subscriptions WHERE title=?", (title,)).fetchone()
     if existing and douban_id and existing["douban_id"] and existing["douban_id"] != douban_id:
         raise ValueError(f"已追过同名剧《{title}》，请先移除原追剧再添加这部")
-    cur = db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive,douban_id,cover,meta,episode_total) "
-                     "VALUES (?,?,?,?,?,?,?) "
-                     "ON CONFLICT(title) DO UPDATE SET enabled=1,qualities_json=excluded.qualities_json,"
-                     "target_drive=excluded.target_drive,douban_id=excluded.douban_id,cover=excluded.cover,"
-                     "meta=excluded.meta,episode_total=CASE WHEN excluded.episode_total>0 "
-                     "THEN excluded.episode_total ELSE subscriptions.episode_total END",
-                     (title, json.dumps(qualities, ensure_ascii=False) if qualities else None, target_drive,
-                      douban_id, cover.strip(), meta.strip(), int(episode_total or 0)))
+    db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive,douban_id,cover,meta,episode_total,media_type) "
+               "VALUES (?,?,?,?,?,?,?,?) "
+               "ON CONFLICT(title) DO UPDATE SET enabled=1,qualities_json=excluded.qualities_json,"
+               "target_drive=excluded.target_drive,douban_id=excluded.douban_id,cover=excluded.cover,"
+               "meta=excluded.meta,episode_total=CASE WHEN excluded.episode_total>0 "
+               "THEN excluded.episode_total ELSE subscriptions.episode_total END,"
+               "media_type=CASE WHEN excluded.media_type<>'' THEN excluded.media_type ELSE subscriptions.media_type END",
+               (title, json.dumps(qualities, ensure_ascii=False) if qualities else None, target_drive,
+                douban_id, cover.strip(), meta.strip(), int(episode_total or 0), media_type))
     db.commit()
     row = db.execute("SELECT id FROM subscriptions WHERE title=?", (title,)).fetchone()
     record_activity(db, f"已添加追剧：{title}")
@@ -780,18 +825,24 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
 
 
 def fill_episode_totals(limit: int = 5) -> None:
-    """后台补追剧总集数：只在巡检线程里跑，读列表永远不碰网络。"""
+    """后台补追剧总集数与影片类型：只在巡检线程里跑，读列表永远不碰网络。"""
     db = db_connect()
     try:
-        rows = db.execute("SELECT id,douban_id FROM subscriptions "
-                          "WHERE episode_total=0 AND douban_id<>'' LIMIT ?", (int(limit),)).fetchall()
+        rows = db.execute("SELECT id,douban_id,media_type FROM subscriptions "
+                          "WHERE episode_total=0 AND douban_id<>'' AND media_type<>'movie' LIMIT ?",
+                          (int(limit),)).fetchall()
         for row in rows:
+            douban_id = str(row["douban_id"])
             try:
-                total = douban_episode_total(str(row["douban_id"]))
+                total = douban_episode_total(douban_id)
             except Exception:
                 continue
             if total:
-                db.execute("UPDATE subscriptions SET episode_total=? WHERE id=?", (total, int(row["id"])))
+                db.execute("UPDATE subscriptions SET episode_total=?,media_type='tv' WHERE id=?",
+                           (total, int(row["id"])))
+                db.commit()
+            elif not row["media_type"] and _DOUBAN_KIND_CACHE.get(douban_id) == "movie":
+                db.execute("UPDATE subscriptions SET media_type='movie' WHERE id=?", (int(row["id"]),))
                 db.commit()
     finally:
         db.close()
@@ -813,11 +864,18 @@ def list_subscriptions() -> list[dict]:
             match = re.search(r"(?:共|全)\s*(\d{1,3})\s*集", str(item.get("meta") or ""))
             total = int(match.group(1)) if match else 0
             item["episode_total"] = total
+        is_movie = is_movie_subscription(item)
+        item["is_movie"] = is_movie
         cloud_keys, local_keys = set(), set()
+        cloud_files, local_files = 0, 0
         for f in db.execute("""SELECT location,season,episode,id FROM subscription_files
           WHERE subscription_id=?""", (int(row["id"]),)):
             loc = f["location"]
-            # 未识别的视频保留在详情，不把文件数或 AI 猜测当作实际集数。
+            if loc == "cloud":
+                cloud_files += 1
+            elif loc == "local":
+                local_files += 1
+            # 未识别的视频保留在详情，不把文件数或 AI 猜测当作剧集实际集数。
             if not f["episode"]:
                 continue
             key = (int(f["season"] or 1), int(f["episode"]))
@@ -825,10 +883,28 @@ def list_subscriptions() -> list[dict]:
                 cloud_keys.add(key)
             elif loc == "local":
                 local_keys.add(key)
+        if is_movie:
+            cloud_count, local_count = cloud_files, local_files
+            owned = local_count if local_mode else cloud_count
+            full = owned >= 1
+            status = "已入库 · 电影" if full else "等待片源 · 电影"
+            item["episode_end"] = 0
+            item["episode_full"] = full
+            item["episode_owned"] = 1 if full else 0
+            item["episode_total"] = 1 if full else 0
+            item["status_label"] = status
+            item["progress_pct"] = 100 if full else 0
+            item["cloud_count"] = cloud_count
+            item["local_count"] = local_count
+            item["episode_label"] = "电影正片" if full else ""
+            item["last_note"] = _subscription_last_note(db, item.get("title") or "",
+                                                        str(item.get("created_at") or ""))
+            out.append(item)
+            continue
         keys = local_keys if local_mode else cloud_keys
         cloud_count, local_count = len(cloud_keys), len(local_keys)
         owned = len(keys)
-        labels, end = [], 0
+        labels, end, has_full_mark = [], 0, False
         for r in db.execute("SELECT raw_title,coverage_json FROM resources "
                             "WHERE subscription_id=? AND availability='active' ORDER BY id DESC",
                             (int(row["id"]),)):
@@ -837,7 +913,11 @@ def list_subscriptions() -> list[dict]:
             except json.JSONDecodeError:
                 coverage = []
             labels.append(coverage_label(coverage, r["raw_title"] or ""))
-            end = max(end, coverage_end({"coverage": coverage}))
+            valid_ends = [int(x.get("end") or 0) for x in coverage if 0 < int(x.get("end") or 0) < 999]
+            if valid_ends:
+                end = max(end, max(valid_ends))
+            if any(int(x.get("end") or 0) >= 999 for x in coverage):
+                has_full_mark = True
         # 这里的已收集数只认实际扫到的文件；片源标题里的“更新至 6 集”不能当已入库。
         if total:
             full = owned >= total
@@ -860,21 +940,35 @@ def list_subscriptions() -> list[dict]:
         item["cloud_count"] = cloud_count
         item["local_count"] = local_count
         item["episode_label"] = (f"全 {end} 集" if end and end < 999 else "全集") if full else (
-            f"更新至 {end} 集" if end else "")
-        item["last_note"] = _subscription_last_note(db, item.get("title") or "")
+            f"更新至 {end} 集" if end else ("全集" if has_full_mark else ""))
+        item["last_note"] = _subscription_last_note(db, item.get("title") or "",
+                                                    str(item.get("created_at") or ""))
         out.append(item)
     return out
 
 
-def _subscription_last_note(db: sqlite3.Connection, title: str) -> str:
-    """最近一次这条追剧的运行记录，用在卡片「上次检查」后面说明干了什么。"""
+def _subscription_last_note(db: sqlite3.Connection, title: str, created_at: str = "") -> str:
+    """最近一次这条追剧的运行记录，用在卡片「上次检查」后面说明干了什么。
+
+    严格限定在本次添加追剧之后的活动记录，避免移除后重新追剧时读到旧实例残留日志。
+    """
     title = str(title or "").strip()
     if not title:
         return ""
     like = title.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     try:
-        hits = db.execute("SELECT message FROM activity WHERE message LIKE ? ESCAPE '\\' "
-                          "ORDER BY id DESC LIMIT 20", (like,)).fetchall()
+        added_row = db.execute("SELECT MAX(id) max_id FROM activity WHERE message=?",
+                               (f"已添加追剧：{title}",)).fetchone()
+        min_id = int(added_row["max_id"] or 0) if added_row else 0
+        if min_id:
+            hits = db.execute("SELECT message FROM activity WHERE id>? AND message LIKE ? ESCAPE '\\' "
+                              "ORDER BY id DESC LIMIT 20", (min_id, like)).fetchall()
+        elif created_at:
+            hits = db.execute("SELECT message FROM activity WHERE created_at>=? AND message LIKE ? ESCAPE '\\' "
+                              "ORDER BY id DESC LIMIT 20", (created_at, like)).fetchall()
+        else:
+            hits = db.execute("SELECT message FROM activity WHERE message LIKE ? ESCAPE '\\' "
+                              "ORDER BY id DESC LIMIT 20", (like,)).fetchall()
     except sqlite3.Error:
         return ""
     for hit in hits:
@@ -917,10 +1011,10 @@ def content_version(candidate: dict) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def update_transfer_job(job_id: int, **fields) -> None:
+def update_transfer_job(job_id: int, allow_canceled: bool = False, **fields) -> None:
     allowed = {"status", "own_url", "own_passcode", "remote_folder", "local_path", "cleanup_status",
                "progress", "downloaded_bytes", "total_bytes", "message", "error", "download_root",
-               "source_label", "sync_pending"}
+               "source_label", "sync_pending", "cancel_requested"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if not values:
         return
@@ -930,7 +1024,9 @@ def update_transfer_job(job_id: int, **fields) -> None:
     context = getattr(_job_context, "identity", None)
     where, args = "id=?", [job_id]
     if context and context[0] == job_id:
-        where += " AND job_uuid=? AND worker_id=? AND cancel_requested=0"
+        where += " AND job_uuid=? AND worker_id=?"
+        if not allow_canceled:
+            where += " AND cancel_requested=0"
         args.extend(context[1:])
     with closing(db_connect()) as db:
         db.execute(f"UPDATE transfer_jobs SET {columns} WHERE {where}", (*values.values(), *args))
@@ -1016,11 +1112,44 @@ def job_canceled(job_id: int) -> bool:
             (row["job_uuid"], row["worker_id"]) != context[1:]))
 
 
+def _clean_job_partials_by_rows(rows: list, cfg: dict | None = None) -> int:
+    """在删除任务记录前，按归属标记安全清理正在下载的 .part 分片。"""
+    if not rows:
+        return 0
+    try:
+        import downloads
+        import localfiles
+    except Exception:
+        return 0
+    cfg = cfg or load_config()
+    removed = 0
+    for row in rows:
+        try:
+            local_raw = str(row["local_path"] or "").strip()
+            job_uuid = str(row["job_uuid"] or "").strip()
+            if not local_raw or not job_uuid:
+                continue
+            path = Path(local_raw)
+            target_dir = path.parent if path.is_file() else path
+            root = safe_job_download_root(row["download_root"], cfg)
+            owner = localfiles.read_json(target_dir / localfiles.OWNER)
+            if target_dir.is_dir() and localfiles.safe_path(target_dir, root) and owner.get("job_uuid") == job_uuid:
+                removed += downloads.clear_partials(target_dir)
+        except Exception:
+            continue
+    return removed
+
+
 def cancel_subscription_jobs(sub_id: int) -> int:
     """只停止并移除还在排队/运行的任务；已完成和失败的记录保留给用户查看。"""
     db = db_connect()
-    rows = db.execute("""SELECT id FROM transfer_jobs WHERE subscription_id=? AND status IN
-      ('queued','transferring','downloading','cleaning')""", (int(sub_id),)).fetchall()
+    rows = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs WHERE subscription_id=?
+      AND status IN ('queued','transferring','downloading','cleaning')""", (int(sub_id),)).fetchall()
+    if rows:
+        db.execute("""UPDATE transfer_jobs SET cancel_requested=1 WHERE subscription_id=? AND status IN
+          ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
+        db.commit()
+        _clean_job_partials_by_rows(rows)
     db.execute("""DELETE FROM transfer_jobs WHERE subscription_id=? AND status IN
       ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
     db.commit()
@@ -1117,7 +1246,7 @@ def coverage_of(text: str) -> list[dict]:
     if upto:
         return [{"season": season, "start": 1, "end": int(upto.group(1))}]
     ranges = []
-    for m in re.finditer(r"(?:s(\d{1,2})\s*)?(?<![A-Za-z])(?:e|p)\s*(\d{1,3})\s*[-~至]\s*(?:s\d{1,2}\s*)?(?:e|p)\s*(\d{1,3})", text, re.I):
+    for m in re.finditer(r"(?<![A-Za-z0-9])(?:s(\d{1,2})[\s._-]*)?(?:ep?|p)\s*(\d{1,3})\s*[-~至]\s*(?:s\d{1,2}[\s._-]*)?(?:ep?|p)?\s*(\d{1,3})(?!\d)", text, re.I):
         a, b = int(m.group(2)), int(m.group(3))
         if 0 < a < b <= 500:
             ranges.append({"season": int(m.group(1) or season), "start": a, "end": b})
@@ -1127,8 +1256,8 @@ def coverage_of(text: str) -> list[dict]:
             ranges.append({"season": season, "start": a, "end": b})
     if ranges:
         return ranges
-    # p/e 前面必须是行首、空格、点号或数字，不能是字母：片名 "Top074" 里的 p074 不是第 74 集。
-    m = re.search(r"(?:s(\d{1,2})\s*)?(?<![A-Za-z])(?:e|p)\s*(\d{1,3})(?!\d)", text, re.I)
+    # e/ep/p 前面不能是字母或数字（避免把 "Top074" 或 "1080P 9.0分" 误判为集号）。
+    m = re.search(r"(?<![A-Za-z0-9])(?:s(\d{1,2})[\s._-]*(?:ep?|p)\s*|ep?\s*|p)(\d{1,3})(?!\d)(?!\.\d+\s*分)", text, re.I)
     if m and 0 < int(m.group(2)) <= 500:
         return [{"season": int(m.group(1) or season), "start": int(m.group(2)), "end": int(m.group(2))}]
     m = re.search(r"第\s*(\d{1,3})\s*[集话]", text)
@@ -1303,9 +1432,12 @@ def douban_search(title: str, limit: int = 20, ttl: int = 600) -> list[dict]:
         genre = next((p for p in parts if p not in (year, region)), "")
         rating = target.get("rating") or {}
         score = rating.get("value")
+        inferred_kind = kind if kind in ("movie", "tv") else (
+            "tv" if re.search(r"集|季|真人秀|脱口秀", subtitle) else "movie")
         out.append({
             "id": str(target.get("id")),
             "title": str(target.get("title") or "").strip(),
+            "kind": inferred_kind,
             "subtitle": subtitle,
             "year": year,
             "region": region,
@@ -1321,6 +1453,8 @@ def douban_search(title: str, limit: int = 20, ttl: int = 600) -> list[dict]:
 
 
 _DOUBAN_TOTAL_CACHE: dict[str, tuple[float, int]] = {}
+_DOUBAN_KIND_CACHE: dict[str, str] = {}
+_DOUBAN_TOTAL_LOCK = threading.Lock()
 
 
 def douban_episode_total(douban_id: str) -> int:
@@ -1329,9 +1463,15 @@ def douban_episode_total(douban_id: str) -> int:
     if not douban_id:
         return 0
     now = time.time()
-    hit = _DOUBAN_TOTAL_CACHE.get(douban_id)
-    if hit and now - hit[0] < 6 * 3600:
-        return hit[1]
+    with _DOUBAN_TOTAL_LOCK:
+        hit = _DOUBAN_TOTAL_CACHE.get(douban_id)
+        if hit and now - hit[0] < 6 * 3600:
+            return hit[1]
+        if len(_DOUBAN_TOTAL_CACHE) > 1000:
+            stale = [k for k, v in _DOUBAN_TOTAL_CACHE.items() if now - v[0] > 24 * 3600]
+            for old in stale:
+                _DOUBAN_TOTAL_CACHE.pop(old, None)
+                _DOUBAN_KIND_CACHE.pop(old, None)
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                       "AppleWebKit/605.1.15 Mobile/15E148",
@@ -1339,16 +1479,23 @@ def douban_episode_total(douban_id: str) -> int:
         "Accept": "application/json",
     }
     total = 0
+    detected_kind = ""
     for kind in ("tv", "movie"):
         try:
             data = http_json(f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}?for_mobile=1",
                              headers=headers, timeout=12)
             total = int(data.get("episodes_count") or 0)
+            if total:
+                detected_kind = "tv"
+                break
+            if data.get("id") and (str(data.get("type") or "") == "movie" or str(data.get("subtype") or "") == "movie"):
+                detected_kind = "movie"
         except Exception:
             continue
-        if total:
-            break
-    _DOUBAN_TOTAL_CACHE[douban_id] = (now, total)
+    with _DOUBAN_TOTAL_LOCK:
+        _DOUBAN_TOTAL_CACHE[douban_id] = (now, total)
+        if detected_kind:
+            _DOUBAN_KIND_CACHE[douban_id] = detected_kind
     return total
 
 
@@ -1644,6 +1791,27 @@ def verify_link(pan: str, url: str, passcode: str = "") -> bool:
         return False
 
 
+_VERIFY_LINK_CACHE: dict[str, tuple[float, bool]] = {}
+_VERIFY_LINK_LOCK = threading.Lock()
+
+
+def cached_verify_link(pan: str, url: str, passcode: str = "", ttl: int = 900) -> bool:
+    sig = signature(pan, url)
+    now = time.time()
+    with _VERIFY_LINK_LOCK:
+        hit = _VERIFY_LINK_CACHE.get(sig)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    ok = verify_link(pan, url, passcode)
+    with _VERIFY_LINK_LOCK:
+        _VERIFY_LINK_CACHE[sig] = (now, ok)
+        if len(_VERIFY_LINK_CACHE) > 5000:
+            stale = [k for k, v in _VERIFY_LINK_CACHE.items() if now - v[0] > 3600]
+            for old in stale:
+                _VERIFY_LINK_CACHE.pop(old, None)
+    return ok
+
+
 def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     scripts = {"quark": "qshare.py", "guangya": "gy_share.py", "baidu": "baidu_share.py"}
     if drive not in scripts or detect_pan(candidate.get("share_url") or "") != drive:
@@ -1654,7 +1822,8 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     passcode = candidate.get("passcode") or ""
     if passcode:
         cmd += ["--passcode" if drive != "guangya" else "--code", passcode]
-    proc = subprocess.run(cmd, cwd=BASE_DIR, env=auth_env(), capture_output=True, text=True, timeout=600)
+    proc = subprocess.run(cmd, cwd=BASE_DIR, env=auth_env(), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=600)
     lines = [x for x in proc.stdout.splitlines() if x.strip()]
     try:
         result = json.loads(lines[-1]) if lines else {"ok": False, "error": proc.stderr[-1000:]}
@@ -1668,13 +1837,33 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
 
 
 def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict], verify: bool) -> list[dict]:
+    valid_items = [item for item in candidates if item.get("pan_type") in DRIVES]
+    if not valid_items:
+        return []
+    if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+        return []
+
+    def _check_one(item: dict) -> bool:
+        if not verify or (item.get("source") == SOURCE_KUAISOU and item.get("trusted")):
+            return True
+        try:
+            return cached_verify_link(item["pan_type"], item["share_url"], item.get("passcode") or "")
+        except Exception:
+            return False
+
+    if verify and len(valid_items) > 1:
+        with ThreadPoolExecutor(max_workers=min(6, len(valid_items))) as pool:
+            statuses = list(pool.map(_check_one, valid_items))
+    else:
+        statuses = [_check_one(item) for item in valid_items]
+
+    if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+        return []
+
     kept = []
-    for item in candidates:
-        if item["pan_type"] not in DRIVES:
-            continue
-        active = True
-        if not (item.get("source") == SOURCE_KUAISOU and item.get("trusted")):
-            active = verify_link(item["pan_type"], item["share_url"], item.get("passcode") or "") if verify else True
+    for item, active in zip(valid_items, statuses):
+        if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+            break
         previous = db.execute("SELECT id,coverage_json,file_count,content_version FROM resources WHERE subscription_id=? AND signature=?",
                               (sub_id, item["signature"])).fetchone()
         version = content_version(item)
@@ -1683,18 +1872,22 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
                 "coverage": json.loads(previous["coverage_json"] or "[]"), "file_count": previous["file_count"]})
             if old_version != version:
                 db.execute("UPDATE resources SET transferred_at=NULL WHERE id=?", (previous["id"],))
-        db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,raw_title,
-          quality,coverage_json,availability,source,source_label,file_count,content_version,last_checked_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
-          ON CONFLICT(subscription_id,signature) DO UPDATE SET share_url=excluded.share_url,passcode=excluded.passcode,
-          raw_title=excluded.raw_title,quality=excluded.quality,coverage_json=excluded.coverage_json,
-          availability=excluded.availability,source=excluded.source,source_label=excluded.source_label,
-          file_count=excluded.file_count,content_version=excluded.content_version,last_checked_at=CURRENT_TIMESTAMP""",
-          (sub_id, item["signature"], item["pan_type"], item["share_url"], item.get("passcode") or "",
-           item.get("raw_title") or "", item.get("quality"), json.dumps(item.get("coverage") or []),
-           "active" if active else "dead", item.get("source") or "", item.get("source_label") or "",
-            int(item.get("file_count") or 0), version))
-        db.commit()
+        try:
+            db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,raw_title,
+              quality,coverage_json,availability,source,source_label,file_count,content_version,last_checked_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+              ON CONFLICT(subscription_id,signature) DO UPDATE SET share_url=excluded.share_url,passcode=excluded.passcode,
+              raw_title=excluded.raw_title,quality=excluded.quality,coverage_json=excluded.coverage_json,
+              availability=excluded.availability,source=excluded.source,source_label=excluded.source_label,
+              file_count=excluded.file_count,content_version=excluded.content_version,last_checked_at=CURRENT_TIMESTAMP""",
+              (sub_id, item["signature"], item["pan_type"], item["share_url"], item.get("passcode") or "",
+               item.get("raw_title") or "", item.get("quality"), json.dumps(item.get("coverage") or []),
+               "active" if active else "dead", item.get("source") or "", item.get("source_label") or "",
+                int(item.get("file_count") or 0), version))
+            db.commit()
+        except sqlite3.IntegrityError:
+            # 追剧在写入瞬间被移除（外键级联已删），直接安全中止。
+            break
         if active:
             kept.append(item)
     return kept
@@ -1741,12 +1934,32 @@ def _owned_episode_count(db: sqlite3.Connection, sub_id: int, location: str | No
     return int(row["n"] or 0) if row else 0
 
 
-def _missing_episodes(db: sqlite3.Connection, sub_id: int, total: int, location: str | None = None) -> list[int]:
+def _owned_file_count(db: sqlite3.Connection, sub_id: int, location: str | None = None) -> int:
+    row = db.execute("""SELECT COUNT(*) n FROM subscription_files
+      WHERE subscription_id=? AND (? IS NULL OR location=?)""", (sub_id, location, location)).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
+def _missing_episodes(db: sqlite3.Connection, sub_id: int, total: int,
+                      location: str | None = None, season: int | None = None) -> list[int]:
     if total <= 0:
         return []
-    have = {int(r["episode"]) for r in db.execute(
+    rows = db.execute(
         """SELECT season,episode FROM subscription_files WHERE subscription_id=? AND episode>0
-        AND (? IS NULL OR location=?)""", (sub_id, location, location)).fetchall() if int(r["season"] or 1) == 1}
+        AND (? IS NULL OR location=?)""", (sub_id, location, location)).fetchall()
+    seasons = {int(r["season"] or 1) for r in rows}
+    if season is not None:
+        target_season = int(season)
+    elif len(seasons) == 1:
+        target_season = next(iter(seasons))
+    elif len(seasons) > 1:
+        distinct = {(int(r["season"] or 1), int(r["episode"])) for r in rows}
+        if len(distinct) >= total:
+            return []
+        target_season = max(seasons)
+    else:
+        target_season = 1
+    have = {int(r["episode"]) for r in rows if int(r["season"] or 1) == target_season}
     return [n for n in range(1, total + 1) if n not in have]
 
 
@@ -1781,12 +1994,14 @@ def _round_summary(db: sqlite3.Connection, sub_id: int, episode_total: int,
     return owned, total, f"已入库 {owned}/{total} {unit}，缺第 {shown} {unit}（{source}）"
 
 
-def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
+def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = False) -> dict:
     db = db_connect()
     title = row["title"]
     sub_id = int(row["id"])
+    is_movie = is_movie_subscription(row)
     sub_cfg = dict(cfg)
-    sub_cfg["source_drives"] = authorized_source_drives()
+    authorized = authorized_source_drives()
+    sub_cfg["source_drives"] = authorized
     if row["qualities_json"] if isinstance(row, sqlite3.Row) else row.get("qualities_json"):
         raw = row["qualities_json"] if isinstance(row, sqlite3.Row) else row.get("qualities_json")
         sub_cfg["qualities"] = json.loads(raw)
@@ -1795,11 +2010,18 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
     # 接收盘就是这部剧的落盘点：搜索只查同一个盘，避免把百度分享交给夸克适配器。
     # 不能因为「目标盘不在全局来源里」就直接清空，否则老配置升级后会永远搜不到候选。
     target_drive = sub_cfg["target_drive"]
-    sub_cfg["source_drives"] = [target_drive] if target_drive in DRIVES else []
     episode_total = int((row["episode_total"] if isinstance(row, sqlite3.Row) else row.get("episode_total")) or 0)
+    if require_auth and target_drive not in authorized:
+        drive_label = DRIVE_NAMES.get(target_drive, target_drive)
+        record_activity(db, f"{title}：接收网盘（{drive_label}）尚未授权，跳过本轮巡检")
+        db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
+        db.commit()
+        return {"title": title, "found": 0, "active": 0, "saved": 0, "failed": 0,
+                "rounds": 0, "owned": 0, "total": episode_total, "skipped_reason": "unauthorized"}
+    sub_cfg["source_drives"] = [target_drive] if target_drive in DRIVES else []
     last_run = str((row["last_run_at"] if isinstance(row, sqlite3.Row) else row.get("last_run_at")) or "").strip()
-    # 第一次追这部剧时多复检几轮，尽量一次补齐；之后按巡检周期正常补。
-    max_rounds = MAX_FIRST_ROUNDS if not last_run else 1
+    # 第一次追这部剧时多复检几轮，尽量一次补齐；单部电影一轮即够。
+    max_rounds = 1 if is_movie else (MAX_FIRST_ROUNDS if not last_run else 1)
     saved, failed, rounds = 0, 0, 0
     checked_total = 0
     candidates: list[dict] = []
@@ -1822,6 +2044,12 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
         except Exception as exc:
             log(f"云端文件对账失败：{exc}")
     location = "local" if local_mode else "cloud"
+    if is_movie and _owned_file_count(db, sub_id, location) >= 1:
+        record_activity(db, f"{title}：电影正片已入库，无需重复处理")
+        db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
+        db.commit()
+        return {"title": title, "found": 0, "active": 0, "saved": 0, "failed": 0,
+                "rounds": 0, "owned": 1, "total": 1}
     # 已覆盖只从库里读一次，后面只增不减：下载是异步的，本轮提交的范围库里还没有，
     # 每轮重读会把上一轮的记录抹掉，5 轮复检就变成同一部剧提交 5 条下载（1.0.18 的坑）。
     owned = _owned_episodes(db, sub_id, location)
@@ -1928,7 +2156,10 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                     log(f"入库扫描失败：{exc}")
                 update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
                                     source_label=item.get("source_label") or "",
-                                    message=f"网盘端已入库 {cloud_count} {unit}" if cloud_count else "网盘端已入库")
+                                    message=("电影正片已入库" if is_movie else
+                                             (f"网盘端已入库 {cloud_count} {unit}" if cloud_count else "网盘端已入库")))
+                if is_movie:
+                    break
                 # 用真实入库结果判断下一条候选，片源缺集时还能继续补；
                 # 只能并入不能覆盖，否则本轮刚提交的范围又丢了。
                 _merge_owned(owned, _owned_episodes(db, sub_id, location))
@@ -1943,6 +2174,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict) -> dict:
                                          f"检查网盘空间或授权后再试")
                     break
         rounds = attempt + 1
+        if is_movie:
+            owned_count = 1 if (saved or _owned_file_count(db, sub_id, location) >= 1) else 0
+            total_count = 1 if owned_count else 0
+            summary = "电影正片已入库" if owned_count else "电影正片尚未入库"
+            break
         owned_count, total_count, summary = _round_summary(db, sub_id, episode_total, active, location)
         if not active:
             break
@@ -2080,7 +2316,7 @@ def _run_once_unlocked() -> list[dict]:
     results = []
     for row in rows:
         try:
-            results.append(run_subscription(row, cfg))
+            results.append(run_subscription(row, cfg, require_auth=True))
         except Exception as exc:
             record_activity(db, f"{row['title']}：本轮失败：{exc}")
             results.append({"title": row["title"], "error": str(exc)})

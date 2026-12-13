@@ -80,22 +80,46 @@ class CookieManager:
     
     CONFIG_DIR = Path.home() / ".hermes" / "skills" / "cloud-drive" / "quark"
     CONFIG_FILE = CONFIG_DIR / "config.json"
+
+    @classmethod
+    def _kuaiying_auth_file(cls) -> Optional[Path]:
+        auth_file = os.environ.get("KUAIYING_AUTH_FILE", "").strip()
+        if auth_file:
+            return Path(auth_file).expanduser()
+        data_dir = os.environ.get("KUAIYING_DATA_DIR", "").strip()
+        if data_dir:
+            return Path(data_dir).expanduser() / "auth" / "cookies.json"
+        home_dir = os.environ.get("KUAIYING_HOME", "").strip()
+        if home_dir:
+            return Path(home_dir).expanduser() / "data" / "auth" / "cookies.json"
+        return None
     
     @classmethod
     def get_cookie(cls) -> Optional[str]:
-        """获取 Cookie，优先级：环境变量 > 配置文件"""
+        """获取 Cookie，优先级：环境变量 > 快影授权文件（隔离模式） > 独立配置文件"""
         # 1. 环境变量
         cookie = os.environ.get("QUARK_COOKIE")
         if cookie:
             return cookie
+
+        # 2. 快影运行环境严格隔离，不读取宿主机 ~/.hermes 凭据
+        ky_auth = cls._kuaiying_auth_file()
+        if ky_auth is not None:
+            if ky_auth.exists():
+                try:
+                    data = json.loads(ky_auth.read_text(encoding="utf-8"))
+                    return (data.get("quark") or {}).get("cookie")
+                except Exception:
+                    pass
+            return None
         
-        # 2. 配置文件
+        # 3. 独立 CLI 配置文件
         if cls.CONFIG_FILE.exists():
             try:
-                with open(cls.CONFIG_FILE, 'r') as f:
+                with open(cls.CONFIG_FILE, 'r', encoding="utf-8") as f:
                     config = json.load(f)
                     return config.get("cookie")
-            except:
+            except Exception:
                 pass
         
         return None
@@ -103,33 +127,71 @@ class CookieManager:
     @classmethod
     def save_cookie(cls, cookie: str) -> None:
         """保存 Cookie 到配置文件"""
+        ky_auth = cls._kuaiying_auth_file()
+        if ky_auth is not None:
+            ky_auth.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            if ky_auth.exists():
+                try:
+                    data = json.loads(ky_auth.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            data["quark"] = {"cookie": cookie, "updated_at": int(time.time())}
+            ky_auth.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            try:
+                os.chmod(ky_auth, 0o600)
+            except OSError:
+                pass
+            return
         cls.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         
         config = {}
         if cls.CONFIG_FILE.exists():
             try:
-                with open(cls.CONFIG_FILE, 'r') as f:
+                with open(cls.CONFIG_FILE, 'r', encoding="utf-8") as f:
                     config = json.load(f)
-            except:
+            except Exception:
                 pass
         
         config["cookie"] = cookie
         config["updated_at"] = int(time.time())
         
-        with open(cls.CONFIG_FILE, 'w') as f:
+        with open(cls.CONFIG_FILE, 'w', encoding="utf-8") as f:
             json.dump(config, f, indent=2)
+        try:
+            os.chmod(cls.CONFIG_FILE, 0o600)
+        except OSError:
+            pass
     
     @classmethod
     def clear_cookie(cls) -> None:
         """清除 Cookie"""
+        ky_auth = cls._kuaiying_auth_file()
+        if ky_auth is not None:
+            if ky_auth.exists():
+                try:
+                    data = json.loads(ky_auth.read_text(encoding="utf-8"))
+                    data.pop("quark", None)
+                    ky_auth.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    try:
+                        os.chmod(ky_auth, 0o600)
+                    except OSError:
+                        pass
+                except Exception:
+                    pass
+            return
         if cls.CONFIG_FILE.exists():
             try:
-                with open(cls.CONFIG_FILE, 'r') as f:
+                with open(cls.CONFIG_FILE, 'r', encoding="utf-8") as f:
                     config = json.load(f)
                 config.pop("cookie", None)
-                with open(cls.CONFIG_FILE, 'w') as f:
+                with open(cls.CONFIG_FILE, 'w', encoding="utf-8") as f:
                     json.dump(config, f, indent=2)
-            except:
+                try:
+                    os.chmod(cls.CONFIG_FILE, 0o600)
+                except OSError:
+                    pass
+            except Exception:
                 pass
 
 # ============================================================
@@ -523,6 +585,7 @@ class QuarkClient:
             return False
         file_lock = threading.Lock()
         progress_lock = threading.Lock()
+        abort = threading.Event()
         written = [0]
         last_report = [0.0]
 
@@ -538,6 +601,8 @@ class QuarkClient:
             start, end = part
             pos = start
             for attempt in range(1, 5):
+                if abort.is_set():
+                    raise RuntimeError("任务已取消")
                 headers = dict(self.DOWNLOAD_HEADERS, Range=f"bytes={pos}-{end}")
                 try:
                     # read timeout 45s：断流（服务端不再吐字节）会在这里抛异常，
@@ -545,8 +610,11 @@ class QuarkClient:
                     with requests.get(url, headers=headers, cookies=self.client.cookies,
                                       stream=True, allow_redirects=True, timeout=(30, 45)) as response:
                         if response.status_code != 206:
+                            abort.set()
                             raise _RangeUnsupported()
                         for block in response.iter_content(1 << 20):
+                            if abort.is_set():
+                                raise RuntimeError("任务已取消")
                             if not block:
                                 continue
                             take = min(len(block), end - pos + 1)
@@ -561,9 +629,14 @@ class QuarkClient:
                         raise RuntimeError(f"分段下载提前结束：{pos}/{end}")
                     return
                 except _RangeUnsupported:
+                    abort.set()
                     raise
-                except Exception:
+                except Exception as exc:
+                    if abort.is_set() or "任务已取消" in str(exc):
+                        abort.set()
+                        raise
                     if attempt >= 4:
+                        abort.set()
                         raise
                     time.sleep(1.5 * attempt)
 
@@ -606,7 +679,9 @@ class QuarkClient:
                             if progress:
                                 progress(written)
                     return save_path
-            except Exception as exc:  # 断流/超时：保住已写字节，下一轮续传
+            except Exception as exc:  # 断流/超时：保住已写字节，下一轮续传；主动取消则立即中止
+                if "任务已取消" in str(exc):
+                    raise
                 last_error = exc
                 if attempt >= 4:
                     break

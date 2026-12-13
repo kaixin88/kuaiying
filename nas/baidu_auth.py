@@ -113,6 +113,13 @@ def start_qr(session: dict) -> None:
         if "BDUSS=" not in cookie:
             cookie = "BDUSS=" + bduss + ("; " + cookie if cookie else "")
         save_drive_cookie("baidu", cookie)
+        try:
+            import account
+            from core import mark_auth_verified
+            mark_auth_verified("baidu", True)
+            account.forget("baidu")
+        except Exception:
+            pass
         session.update(state="success", message="百度网盘授权成功", qr=None, payload=None)
     except Exception as exc:
         session.update(state="error", message=str(exc))

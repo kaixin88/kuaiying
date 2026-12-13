@@ -24,9 +24,21 @@ SESSION_LOCK = threading.Lock()
 PRESENCE_CACHE: dict[str, tuple[float, bool]] = {}
 
 
+SESSION_TTL = 1800
+
+
+def _evict_sessions(now: float | None = None) -> None:
+    now = now or time.time()
+    stale = [sid for sid, data in SESSIONS.items() if now - float(data.get("created_at") or now) > SESSION_TTL]
+    for sid in stale:
+        SESSIONS.pop(sid, None)
+
+
 def _set_session(session_id: str, **values) -> None:
     with SESSION_LOCK:
-        SESSIONS.setdefault(session_id, {}).update(values)
+        _evict_sessions()
+        entry = SESSIONS.setdefault(session_id, {"created_at": time.time()})
+        entry.update(values)
 
 
 def configured(drive: str) -> bool:
@@ -51,6 +63,7 @@ def preflight(drive: str) -> dict:
 
 def get_session(session_id: str) -> dict:
     with SESSION_LOCK:
+        _evict_sessions()
         return dict(SESSIONS.get(session_id) or {"state": "error", "message": "授权会话不存在或已过期"})
 
 
@@ -125,8 +138,11 @@ def start_qr(drive: str) -> str:
     if drive not in ("quark", "guangya", "baidu"):
         raise ValueError("未知网盘")
     session_id = uuid.uuid4().hex
+    now = time.time()
     with SESSION_LOCK:
-        SESSIONS[session_id] = {"state": "running", "message": "正在申请二维码", "drive": drive}
+        _evict_sessions(now)
+        SESSIONS[session_id] = {"state": "running", "message": "正在申请二维码",
+                                "drive": drive, "created_at": now}
     target = {"quark": start_quark_qr, "baidu": start_baidu_qr,
               "guangya": start_guangya_qr}[drive]
     thread = threading.Thread(target=target, args=(session_id,), daemon=True)
@@ -162,7 +178,8 @@ def probe(drive: str) -> dict:
                 "message": "尚未授权光鸭"}
     try:
         proc = subprocess.run([sys.executable, str(BASE_DIR / scripts[drive]), "--probe"],
-                              cwd=BASE_DIR, env=auth_env(), capture_output=True, text=True, timeout=90)
+                              cwd=BASE_DIR, env=auth_env(), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=90)
         line = [x for x in proc.stdout.splitlines() if x.strip()]
         result = json.loads(line[-1]) if line else {"ok": False, "error": proc.stderr[-500:]}
         return result
@@ -179,6 +196,11 @@ def logout(drive: str) -> None:
         raise ValueError("未知网盘")
     PRESENCE_CACHE.pop(drive, None)
     account.forget(drive)
+    try:
+        import web
+        web.clear_search_state()
+    except Exception:
+        pass
     print(f"已清除本机的{DRIVE_NAMES[drive]}授权")
 
 

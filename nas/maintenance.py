@@ -38,15 +38,34 @@ _RESOLUTION_NUMBERS = {360, 480, 540, 576, 720, 1080, 1440, 2160, 4320}
 
 
 def _is_noise_number(value: str, match: re.Match) -> bool:
-    """分辨率、年份、编码这类数字不能当成集数：2160p / 1080 / 2026 / H265。"""
-    number = int(match.group(0))
-    tail = value[match.end():match.end() + 4].lower()
-    if tail.startswith(("p", "i", "bit", "k", "fps", "hz", "ch")):
+    """分辨率、年份、编码、评分、声道这类数字不能当成集数：2160p / 1080 / 2026 / H265 / 9.0分 / 5.1。"""
+    raw = match.group(0)
+    number = int(raw)
+    after = value[match.end():]
+    tail = after[:6].lower()
+    if tail.startswith(("p", "i", "bit", "k", "fps", "hz", "ch", "分", "豆瓣", "声道")):
+        return True
+    if re.match(r"^(?:\.\d+)?\s*(?:分|豆瓣|gb|mb|tb|kb)\b", after, re.I):
+        return True
+    if re.match(r"^\.\d+\s*(?:分|豆瓣)", after):
         return True
     if number in _RESOLUTION_NUMBERS:
         return True
-    if len(match.group(0)) == 4 and 1900 <= number <= 2099:
+    if len(raw) == 4 and 1900 <= number <= 2099:
         return True
+    # H.264 / H.265 / x.264 / x.265 等带点号的编码名
+    if number in (264, 265) and match.start() >= 2 and value[match.start() - 1] == "." and value[match.start() - 2].lower() in ("h", "x"):
+        return True
+    # 5.1 / 7.1 / 2.0 声道数字（排除 .01 这类两位集号）
+    if len(raw) == 1 and number in (2, 5, 7) and re.match(r"^\.[01](?!\d)", after):
+        return True
+    if match.start() >= 2 and value[match.start() - 1] == "." and value[match.start() - 2].isdigit():
+        # 小数点后的数字：如 9.2分、5.1声道、4.5GB
+        if tail.startswith(("分", "豆瓣", "声道", "ch")) or re.match(r"^\s*(?:gb|mb|tb|kb)\b", after, re.I):
+            return True
+        if len(raw) == 1 and raw in ("0", "1") and value[match.start() - 2] in "257" and (
+                match.start() == 2 or not value[match.start() - 3].isdigit()):
+            return True
     if match.start() > 0:
         prev = value[match.start() - 1]
         if prev.isascii() and prev.isalpha():

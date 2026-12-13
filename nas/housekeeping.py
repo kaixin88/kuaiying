@@ -170,7 +170,11 @@ def reset_records(phrase: str = "", confirm: bool = False) -> dict:
             "jobs": _count(db, "SELECT COUNT(*) FROM transfer_jobs"),
             "activity": _count(db, "SELECT COUNT(*) FROM activity"),
         }
+        active_rows = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs
+            WHERE status IN ('queued','transferring','downloading','cleaning')""").fetchall()
         db.execute("UPDATE transfer_jobs SET cancel_requested=1")
         for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity", "runtime_flags"):
             db.execute(f"DELETE FROM {table}")
+    if active_rows:
+        core._clean_job_partials_by_rows(active_rows)
     return counts

@@ -45,7 +45,8 @@ def _node_version(candidate: str) -> tuple[int, str]:
     try:
         version = subprocess.check_output(
             [candidate, "-p", "process.versions.node"],
-            text=True, timeout=5, stderr=subprocess.DEVNULL
+            text=True, encoding="utf-8", errors="replace",
+            timeout=5, stderr=subprocess.DEVNULL
         ).strip()
         return int(version.split(".")[0]), version
     except Exception:
@@ -118,7 +119,8 @@ def _run_raw(command: str, device_login: bool = False, timeout: int = 60) -> sub
     PROFILE.mkdir(parents=True, exist_ok=True)
     return subprocess.run([node, str(CLI), command, "--agent-name", "KuaiYing",
                            "--agent-profile-dir", str(PROFILE)], capture_output=True,
-                          text=True, timeout=timeout, env=_env(device_login))
+                          text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, env=_env(device_login))
 
 
 def _json_out(proc: subprocess.CompletedProcess) -> dict:
@@ -144,7 +146,8 @@ def base(command: str, prepared: dict | None = None) -> list[str]:
 
 
 def run_command(command: str, device_login: bool = False, timeout: int = 60) -> dict:
-    proc = subprocess.run(base(command), capture_output=True, text=True, timeout=timeout,
+    proc = subprocess.run(base(command), capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout,
                           env=_env(device_login))
     return _json_out(proc)
 
@@ -163,7 +166,7 @@ def run_ops(ops, scene="organize", wait=60):
     payload = {"version": 1, "request_id": str(uuid.uuid4()), "scene": scene,
                "user_task_id": str(uuid.uuid4()), "operations": ops}
     proc = subprocess.run(base("run", prepared), input=json.dumps(payload), capture_output=True,
-                          text=True, timeout=240, env=_env())
+                          text=True, encoding="utf-8", errors="replace", timeout=240, env=_env())
     result = _json_out(proc)
     data = result.get("data") or {}
     batch_id = result.get("batch_id") or data.get("batch_id")
@@ -172,7 +175,8 @@ def run_ops(ops, scene="organize", wait=60):
     status = result
     for _ in range(max(1, int(wait))):
         status = _json_out(subprocess.run(base("status", prepared) + ["--batch-id", batch_id],
-                                         capture_output=True, text=True, timeout=120, env=_env()))
+                                         capture_output=True, text=True,
+                                         encoding="utf-8", errors="replace", timeout=120, env=_env()))
         if status.get("batch_state") in TERMINAL:
             return status, (status.get("data") or {}).get("items") or []
         time.sleep(1.5)
@@ -226,7 +230,8 @@ def ensure_path(path: str) -> str:
 
 
 def list_ids(folder):
-    return [f.get("id") for f in list_folder(folder) if f.get("type") == "file"]
+    return [f.get("id") for f in list_folder(folder)
+            if f.get("type") in ("file", "directory") and f.get("id")]
 
 
 def main():
@@ -259,7 +264,8 @@ def main():
         print(json.dumps({"ok": False, "error": "need --url"}, ensure_ascii=False))
         return
     try:
-        target_path = args.folder.rstrip("/") + "/" + (args.title or "未命名")
+        from core import safe_filename
+        target_path = args.folder.rstrip("/") + "/" + safe_filename(args.title or "未命名")
         folder = ensure_path(target_path)
         op = {"id": "save", "type": "save_share", "share_url": args.url, "target_parent_id": folder}
         if args.code:

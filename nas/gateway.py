@@ -87,20 +87,23 @@ class GatewayHandler(BaseHTTPRequestHandler):
             conn.request(self.command, self._target_path(), body=body, headers=headers)
             response = conn.getresponse()
             payload = response.read()
-            self._send(response.status, payload, response.getheader("Content-Type") or "application/octet-stream")
+            upstream_len = response.getheader("Content-Length")
+            self._send(response.status, payload, response.getheader("Content-Type") or "application/octet-stream",
+                       content_length=int(upstream_len) if (upstream_len and upstream_len.isdigit()) else None)
         except OSError:
             self._send(502, b"Kuaiying service is not ready.", "text/plain; charset=utf-8")
         finally:
             conn.close()
 
-    def _send(self, status: int, body: bytes, content_type: str):
+    def _send(self, status: int, body: bytes, content_type: str, content_length: int | None = None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(content_length if content_length is not None else len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def do_GET(self):
         if self.path == PREFIX:
@@ -110,6 +113,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self._proxy()
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_POST(self):
         self._proxy()
