@@ -482,6 +482,8 @@ def retry_cleanup(job_id: int) -> dict:
     job = core.get_transfer_job(job_id)
     if not job or job.get("status") != "completed" or not job.get("local_path"):
         raise ValueError("只有已完成下载的任务可以重试清理")
+    if job.get("action") == "fetch":
+        raise ValueError("fetch 任务下载的是网盘已有文件，不会自动清理云端；如需删除请到网盘操作")
     if not job.get("cleanup_requested") or job.get("cleanup_status") == "done":
         raise ValueError("该任务无需清理")
     local_path = Path(job["local_path"])

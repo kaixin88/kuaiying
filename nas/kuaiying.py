@@ -8,6 +8,7 @@ import sys
 import time
 
 import auth
+import core
 from core import (DRIVES, DRIVE_NAMES, add_subscription, aggregate_search, auth_env, detect_pan,
                   init_config, list_subscriptions, load_config, quality_of, remove_subscription,
                   run_once, save_to_drive)
@@ -15,17 +16,28 @@ from core import (DRIVES, DRIVE_NAMES, add_subscription, aggregate_search, auth_
 
 def cmd_run(args):
     import jobs
-    jobs.recover_interrupted(grace_seconds=10)
-    jobs.start_recovery_service()
+    daemon_lock = None
     if args.daemon:
-        while True:
-            run_once()
-            minutes = load_config()["interval_minutes"]
-            print(f"本轮结束，{minutes} 分钟后继续", flush=True)
-            time.sleep(minutes * 60)
-    else:
-        results = run_once()
-        print(json.dumps(results, ensure_ascii=False, indent=2))
+        from filelock import FileLock
+        daemon_lock = FileLock(lambda: core.DATA_DIR / "run-daemon.lock")
+        if not daemon_lock.acquire(blocking=False):
+            print("已有追剧守护进程在运行，本次退出", flush=True)
+            return
+    try:
+        jobs.recover_interrupted(grace_seconds=10)
+        jobs.start_recovery_service()
+        if args.daemon:
+            while True:
+                run_once()
+                minutes = load_config()["interval_minutes"]
+                print(f"本轮结束，{minutes} 分钟后继续", flush=True)
+                time.sleep(minutes * 60)
+        else:
+            results = run_once()
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+    finally:
+        if daemon_lock:
+            daemon_lock.release()
 
 
 def main():

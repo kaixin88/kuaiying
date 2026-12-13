@@ -78,6 +78,48 @@ def _count(db, sql: str) -> int:
     return int(db.execute(sql).fetchone()[0])
 
 
+def clean_owned_partials(cfg: dict | None = None) -> dict:
+    """清掉本应用自己的 staging/下载目录里的 .part，不碰完整媒体和用户目录。
+
+    重置记录会先删任务行，之后仍可能留下执行器中断产生的孤儿分片；
+    这里按 .kuaiying-owner.json 的 app/kind 标记回收，不认识的文件一律保留。
+    """
+    cfg = cfg or core.load_config()
+    try:
+        root = core.download_root_path(cfg)
+    except (OSError, ValueError):
+        return {"removed": 0, "bytes": 0}
+    removed = 0
+    freed = 0
+    if not root.is_dir():
+        return {"removed": removed, "bytes": freed}
+    try:
+        owners = list(root.rglob(localfiles.OWNER))
+    except OSError:
+        return {"removed": removed, "bytes": freed}
+    for owner_file in owners:
+        folder = owner_file.parent
+        try:
+            if not localfiles.safe_path(folder, root):
+                continue
+            owner = localfiles.read_json(owner_file)
+            if owner.get("app") != "kuaiying" or owner.get("kind") not in ("download", "staging"):
+                continue
+            for path in folder.rglob("*.part"):
+                try:
+                    if not localfiles.safe_path(path, folder) or not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                    path.unlink()
+                    removed += 1
+                    freed += size
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return {"removed": removed, "bytes": freed}
+
+
 def scan(cfg: dict | None = None) -> dict:
     """检查残留：孤儿记录、已结束任务、临时目录、库文件大小。"""
     cfg = cfg or core.load_config()
@@ -162,19 +204,24 @@ def reset_records(phrase: str = "", confirm: bool = False) -> dict:
     if not confirm or str(phrase or "").strip() != "清空":
         raise ValueError("这是不可撤销的重置：请在输入框里打「清空」再点确认")
     # 提交与重置共用跨进程锁；不重置任何序列，旧执行器的 UUID 写栅栏立即失效。
-    with core.JOB_SUBMIT_LOCK, closing(core.db_connect()) as db, core.transaction(db):
-        counts = {
-            "subscriptions": _count(db, "SELECT COUNT(*) FROM subscriptions"),
-            "files": _count(db, "SELECT COUNT(*) FROM subscription_files"),
-            "resources": _count(db, "SELECT COUNT(*) FROM resources"),
-            "jobs": _count(db, "SELECT COUNT(*) FROM transfer_jobs"),
-            "activity": _count(db, "SELECT COUNT(*) FROM activity"),
-        }
-        active_rows = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs
-            WHERE status IN ('queued','transferring','downloading','cleaning')""").fetchall()
-        db.execute("UPDATE transfer_jobs SET cancel_requested=1")
-        for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity", "runtime_flags"):
-            db.execute(f"DELETE FROM {table}")
-    if active_rows:
-        core._clean_job_partials_by_rows(active_rows)
+    # 锁要一直持有到分片清理完，避免重置刚放锁就有新任务写回 .part 被误删。
+    with core.JOB_SUBMIT_LOCK:
+        with closing(core.db_connect()) as db, core.transaction(db):
+            counts = {
+                "subscriptions": _count(db, "SELECT COUNT(*) FROM subscriptions"),
+                "files": _count(db, "SELECT COUNT(*) FROM subscription_files"),
+                "resources": _count(db, "SELECT COUNT(*) FROM resources"),
+                "jobs": _count(db, "SELECT COUNT(*) FROM transfer_jobs"),
+                "activity": _count(db, "SELECT COUNT(*) FROM activity"),
+            }
+            active_rows = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs
+                WHERE status IN ('queued','transferring','downloading','cleaning')""").fetchall()
+            db.execute("UPDATE transfer_jobs SET cancel_requested=1")
+            for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity", "runtime_flags"):
+                db.execute(f"DELETE FROM {table}")
+        if active_rows:
+            core.settle_job_rows(active_rows)
+        partials = clean_owned_partials(core.load_config())
+    counts["partials_removed"] = int(partials["removed"])
+    counts["partials_bytes"] = int(partials["bytes"])
     return counts

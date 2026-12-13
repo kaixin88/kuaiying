@@ -693,6 +693,8 @@ def _prepare_schema(db: sqlite3.Connection) -> None:
                     fixed = json.dumps(coverage_of(row["raw_title"] or ""), ensure_ascii=False)
                     if fixed != (row["coverage_json"] or "[]"):
                         db.execute("UPDATE resources SET coverage_json=? WHERE id=?", (fixed, row["id"]))
+                # v4 库里手工/旧版本留下的空 job_uuid 也要补；否则 worker 归属校验会失效。
+                db.execute("UPDATE transfer_jobs SET job_uuid=lower(hex(randomblob(16))) WHERE job_uuid=''")
             db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             changed = True
         if changed:
@@ -1140,6 +1142,25 @@ def _clean_job_partials_by_rows(rows: list, cfg: dict | None = None) -> int:
     return removed
 
 
+def settle_job_rows(rows: list, cfg: dict | None = None, timeout: float = 2.0) -> int:
+    """等执行器退出后清分片；删除/重置任务前调用，避免“刚清完又被 worker 写回”。"""
+    if not rows:
+        return 0
+    import jobs
+    cleaned = 0
+    for row in rows:
+        lock = None
+        acquired = False
+        try:
+            lock = jobs._job_lock(int(row["id"]))
+            acquired = lock.acquire(blocking=True, timeout=max(0.0, float(timeout)))
+            cleaned += _clean_job_partials_by_rows([row], cfg)
+        finally:
+            if acquired and lock:
+                lock.release()
+    return cleaned
+
+
 def cancel_subscription_jobs(sub_id: int) -> int:
     """只停止并移除还在排队/运行的任务；已完成和失败的记录保留给用户查看。"""
     db = db_connect()
@@ -1149,7 +1170,7 @@ def cancel_subscription_jobs(sub_id: int) -> int:
         db.execute("""UPDATE transfer_jobs SET cancel_requested=1 WHERE subscription_id=? AND status IN
           ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
         db.commit()
-        _clean_job_partials_by_rows(rows)
+        settle_job_rows(rows)
     db.execute("""DELETE FROM transfer_jobs WHERE subscription_id=? AND status IN
       ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
     db.commit()
@@ -1749,7 +1770,12 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
         raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪，且内置快搜未启用")
     warning = search_health_warning(services) if not found and time.monotonic() < cfg["_deadline"] else ""
     if not found and errors:
-        log("部分聚合服务不可用：" + "；".join(errors))
+        # 预算耗尽时 search_health_warning 可能来不及探测，不能让前端看到
+        # searching=false + 0 条 + 空 resource_error 的“假成功”。
+        detail = "；".join(dict.fromkeys(
+            str(x) for x in errors if x is not None and str(x).strip()))
+        warning = warning or ("部分搜索源暂时不可用：" + detail[:500])
+        log("部分聚合服务不可用：" + detail)
     merged = list(found.values())
     for row in merged:
         row.setdefault("coverage_label", coverage_label(row.get("coverage"), row.get("raw_title") or ""))
@@ -1758,6 +1784,8 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
     meta = {"dedupe_before": before, "dedupe_removed": before - len(merged),
             "kuaisou": {"used": kuaisou_count, "error": kuaisou_error},
             "warning": warning,
+            "errors": list(dict.fromkeys(
+                str(x) for x in errors if x is not None and str(x).strip())),
             "ai": {"used": False, "before": len(merged), "after": len(merged),
                    "dropped": 0, "error": ""}}
     merged, ai_meta = ai.clean_candidates(plain or title, merged, cfg)

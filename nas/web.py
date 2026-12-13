@@ -275,10 +275,13 @@ def full_search_task(title: str, cfg: dict) -> dict:
         for old in [k for k, v in SEARCH_TASKS.items() if now - v["started"] > SEARCH_TASK_TTL]:
             SEARCH_TASKS.pop(old, None)
         task = SEARCH_TASKS.get(key)
-        if task and not (task["done"] and task.get("error")):
+        # 失败/超时的空池不能复用，否则源恢复后同片名会秒回旧空结果。
+        if task and not task["done"]:
+            return task
+        if task and task["done"] and not task.get("error") and not task.get("failed"):
             return task
         task = {"started": now, "done": False, "event": threading.Event(),
-                "error": "", "meta": {}}
+                "error": "", "failed": False, "empty": False, "meta": {}}
         SEARCH_TASKS[key] = task
 
     def work():
@@ -286,8 +289,11 @@ def full_search_task(title: str, cfg: dict) -> dict:
             items, meta = core.aggregate_search(title, cfg, True, include_fast=True)
             pool_store(title, items, verify=True, cfg=cfg)
             task["meta"] = meta or {}
+            task["empty"] = not items
+            task["failed"] = bool(task["meta"].get("warning") or task["meta"].get("errors"))
         except Exception as exc:
             task["error"] = str(exc)
+            task["failed"] = True
         finally:
             task["done"] = True
             task["event"].set()
@@ -665,7 +671,10 @@ class Handler(BaseHTTPRequestHandler):
                 result, page_meta = pool_page(title, 1, search_cfg)
                 resource_error = ""
                 if not result and task:
-                    resource_error = str((task.get("meta") or {}).get("warning") or "")
+                    meta = task.get("meta") or {}
+                    resource_error = str(meta.get("warning") or "")
+                    if not resource_error and meta.get("errors"):
+                        resource_error = "部分搜索源暂时不可用：" + "；".join(meta["errors"])[:500]
                 self.json({"ok": True, "title": title, "searching": False, "results": result,
                            "drives": drives, "resource_error": resource_error, **page_meta})
             elif route == "/api/search/resources/more":
