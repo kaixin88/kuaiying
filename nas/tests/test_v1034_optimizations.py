@@ -437,6 +437,65 @@ class DuplicatePreventionTests(V1034Base):
         self.assertEqual(submitted, ["quark:full"])
         self.assertEqual(result["saved"], 1)
 
+    def test_full_coverage_stops_before_next_duplicate_candidate(self):
+        """已知 22 集时，第一条 1-22 全集的候选提交后立即停止，不再排第二条全集。"""
+        sub_id = core.add_subscription("蒸蒸日上", ["1080p"], "quark", episode_total=22, media_type="tv")
+        cfg = dict(core.load_config(), subscription_save_mode="local",
+                   download_root=str(self.root / "downloads"))
+        rows = [
+            {"signature": "quark:full1", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/full1",
+             "raw_title": "蒸蒸日上 全22集", "quality": "1080p",
+             "coverage": [{"season": 1, "start": 1, "end": 22}]},
+            {"signature": "quark:full2", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/full2",
+             "raw_title": "蒸蒸日上 全集", "quality": "1080p",
+             "coverage": [{"season": 1, "start": 1, "end": 999}]},
+        ]
+        with closing(core.db_connect()) as db:
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        submitted = []
+
+        def fake_start(item, *args, **kwargs):
+            submitted.append(item["signature"])
+            return {"id": 900 + len(submitted)}
+
+        with mock.patch.object(core, "aggregate_search", return_value=(rows, {})), \
+             mock.patch.object(jobs, "start_job", side_effect=fake_start), \
+             mock.patch.object(core, "reconcile_local", create=True):
+            result = core.run_subscription(row, cfg)
+        self.assertEqual(len(submitted), 1)
+        self.assertIn(submitted[0], {"quark:full1", "quark:full2"})
+        self.assertEqual(result["saved"], 1)
+        with closing(core.db_connect()) as db:
+            latest = db.execute("SELECT message FROM activity ORDER BY id DESC LIMIT 1").fetchone()["message"]
+        self.assertIn("已提交覆盖全部 22 集", latest)
+
+    def test_next_search_uses_transferred_cloud_coverage(self):
+        """第一条全集已转存并排队后，第二次搜索看到云端覆盖 1-22，不能重复再排。"""
+        sub_id = core.add_subscription("蒸蒸日上", ["1080p"], "quark", episode_total=22, media_type="tv")
+        cfg = dict(core.load_config(), subscription_save_mode="local",
+                   download_root=str(self.root / "downloads"))
+        first = {"signature": "quark:cloudfull", "pan_type": "quark",
+                 "share_url": "https://pan.quark.cn/s/cloudfull", "raw_title": "[蒸蒸日上]全集 完结",
+                 "quality": "1080p", "coverage": [{"season": 1, "start": 1, "end": 999}]}
+        with closing(core.db_connect()) as db:
+            db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,raw_title,quality,
+                          coverage_json,availability,content_version,transferred_at)
+                          VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                       (sub_id, first["signature"], "quark", first["share_url"], first["raw_title"], "1080p",
+                        json.dumps(first["coverage"]), "active", core.content_version(first)))
+            db.commit()
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        queued = core.create_transfer_job(first, "蒸蒸日上", "download", "quark", False,
+                                          str(core.download_root_path(cfg)), subscription_id=sub_id)
+        core.update_transfer_job(queued, status="queued")
+
+        with mock.patch.object(core, "aggregate_search") as search, \
+             mock.patch.object(jobs, "start_job") as start_mock:
+            result = core.run_subscription(row, cfg)
+        search.assert_not_called()
+        start_mock.assert_not_called()
+        self.assertEqual(result["saved"], 0)
+
 
 class WebSearchStateDistinctionTests(V1034Base):
     def setUp(self):

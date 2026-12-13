@@ -1517,20 +1517,49 @@ def _pending_downloads(db: sqlite3.Connection, sub_id: int) -> int:
     return int(row["n"] or 0) if row else 0
 
 
-def _pending_episode_coverages(db: sqlite3.Connection, sub_id: int) -> dict[int, set[int]]:
-    """在排/在下的任务已经占了哪些集；巡检时不能把同一范围重复排一遍。"""
+def _pending_episode_coverages(db: sqlite3.Connection, sub_id: int,
+                                episode_total: int = 0) -> dict[int, set[int]]:
+    """在排/在下的任务已经占了哪些集；巡检时不能把同一范围重复排一遍。
+
+    优先读 resources.coverage_json；raw_title 里“全集”往往没有集数，
+    只看标题会把第一条全集漏掉，下一轮又转一次。
+    """
     result: dict[int, set[int]] = {}
-    rows = db.execute("""SELECT raw_title FROM transfer_jobs WHERE subscription_id=?
-      AND action='download' AND status IN ('queued','transferring','downloading','cleaning')""",
+    jobs = db.execute("""SELECT raw_title,source_url FROM transfer_jobs WHERE subscription_id=?
+      AND action IN ('download','transfer')
+      AND status IN ('queued','transferring','downloading','cleaning')""",
                       (sub_id,)).fetchall()
-    for row in rows:
-        for part in coverage_of(row["raw_title"] or ""):
+    resource_rows = db.execute("""SELECT share_url,coverage_json FROM resources
+      WHERE subscription_id=?""", (sub_id,)).fetchall()
+    by_url = {}
+    for r in resource_rows:
+        try:
+            cov = json.loads(r["coverage_json"] or "[]")
+        except Exception:
+            continue
+        if cov:
+            by_url.setdefault(normalize_share_url(r["share_url"]), []).extend(cov)
+    for row in jobs:
+        coverage = by_url.get(normalize_share_url(row["source_url"] or ""))
+        if not coverage:
+            coverage = coverage_of(row["raw_title"] or "")
+        for part in coverage:
             start = int(part.get("start") or 0)
             end = int(part.get("end") or 0)
             season = int(part.get("season") or 1)
+            if end >= 999 and episode_total > 0:
+                end = episode_total
             if start > 0 and end >= start:
                 result.setdefault(season, set()).update(range(start, end + 1))
     return result
+
+
+def _coverage_complete(owned: dict[int, set[int]], episode_total: int) -> bool:
+    """已知总集数时，是否已经把 1..total 全部占住。"""
+    if episode_total <= 0:
+        return False
+    # 当前追剧按第 1 季处理；多季剧仍按实际文件覆盖，不在这里误判。
+    return all(n in owned.get(1, set()) for n in range(1, episode_total + 1))
 
 
 def _already_covered(item: dict, owned: dict[int, set[int]], episode_total: int = 0) -> bool:
@@ -2414,10 +2443,18 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     # 已覆盖只从库里读一次，后面只增不减：下载是异步的，本轮提交的范围库里还没有，
     # 每轮重读会把上一轮的记录抹掉，5 轮复检就变成同一部剧提交 5 条下载（1.0.18 的坑）。
     owned = _owned_episodes(db, sub_id, location)
-    _merge_owned(owned, _pending_episode_coverages(db, sub_id))
+    _merge_owned(owned, _pending_episode_coverages(db, sub_id, episode_total))
+    if _coverage_complete(owned, episode_total):
+        record_activity(db, f"{title}：已有任务覆盖全部 {episode_total} 集，本轮不再重复转存")
+        db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
+        db.commit()
+        return {"title": title, "found": 0, "active": 0, "saved": 0, "failed": 0,
+                "rounds": 0, "owned": _owned_episode_count(db, sub_id, location),
+                "total": episode_total}
     search_meta: dict = {}
     skipped_higher_quality = 0
     unlabeled_count = 0  # 跨复检轮次累计：全集/无集数候选整轮只提交一条
+    covered_all = False
     for attempt in range(max_rounds):
         if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
             break  # 用户中途删了这部剧，不再继续复检
@@ -2516,6 +2553,10 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     saved += 1
                     _merge_coverage(owned, item, episode_total)
                     record_activity(db, f"{title} {quality}：{note}已提交转存并下载到 NAS（任务 #{job['id']}）")
+                    if _coverage_complete(owned, episode_total):
+                        covered_all = True
+                        record_activity(db, f"{title}：首条片源已覆盖全部 {episode_total} 集，停止继续提交")
+                        break
                     # 不同集数范围的分段片源允许立即并发完成云端秒存，本地拉取由下载队列按顺序串行执行，互不阻塞。
                     if is_movie:
                         break
@@ -2561,6 +2602,10 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 # 用真实入库结果判断下一条候选，片源缺集时还能继续补；
                 # 只能并入不能覆盖，否则本轮刚提交的范围又丢了。
                 _merge_owned(owned, _owned_episodes(db, sub_id, location))
+                if _coverage_complete(owned, episode_total):
+                    covered_all = True
+                    record_activity(db, f"{title}：首条片源已覆盖全部 {episode_total} 集，停止继续提交")
+                    break
                 continue
             except Exception as exc:
                 db.rollback()  # 转存中途失败时把未提交的写入放掉，避免后面的日志被锁住
@@ -2572,6 +2617,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                                          f"检查网盘空间或授权后再试")
                     break
         rounds = attempt + 1
+        if covered_all:
+            owned_count, total_count, _ = _round_summary(db, sub_id, episode_total, active, location)
+            total_count = episode_total or total_count
+            summary = f"已提交覆盖全部 {total_count} 集，等待转存/下载完成"
+            break
         if is_movie:
             owned_count = 1 if (saved or _owned_file_count(db, sub_id, location) >= 1) else 0
             total_count = 1 if owned_count else 0
