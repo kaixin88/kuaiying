@@ -101,11 +101,17 @@ def _all_quark(client: QuarkClient, folder_id: str) -> list[dict]:
         page += 1
 
 
+def _quark_is_dir(item: dict) -> bool:
+    """夸克接口不同版本用 file_type=0 / dir=True / dir=1 表示目录，统一兼容。"""
+    return (item.get("file_type") in (0, "0")
+            or item.get("dir") is True or item.get("dir") == 1)
+
+
 def _quark_folder(client: QuarkClient, path: str) -> str:
     folder = "0"
     for part in [x for x in path.split("/") if x]:
         match = next((x for x in _all_quark(client, folder)
-                      if x.get("file_type") == 0 and x.get("file_name") == part), None)
+                      if _quark_is_dir(x) and x.get("file_name") == part), None)
         if not match:
             raise RuntimeError("夸克转存目录不存在：" + path)
         folder = match["fid"]
@@ -118,7 +124,7 @@ def _quark_collect(client: QuarkClient, folder_id: str, prefix: str = "") -> lis
     result = []
     for item, name in localfiles.allocate_names(_all_quark(client, folder_id), "file_name", "fid"):
         relative = f"{prefix}/{name}" if prefix else name
-        if item.get("file_type") == 0:
+        if _quark_is_dir(item):
             result.extend(_quark_collect(client, item["fid"], relative))
         else:
             result.append({"id": item["fid"], "relative": relative, "size": int(item.get("size") or 0),
@@ -320,8 +326,8 @@ def _quark_locate(client: QuarkClient, remote_path: str) -> tuple[str, str]:
     folder = "0"
     for index, part in enumerate(parts):
         entries = _all_quark(client, folder)
-        dirs = [x for x in entries if x.get("file_type") == 0 and x.get("file_name") == part]
-        files = [x for x in entries if x.get("file_type") != 0 and x.get("file_name") == part]
+        dirs = [x for x in entries if _quark_is_dir(x) and x.get("file_name") == part]
+        files = [x for x in entries if not _quark_is_dir(x) and x.get("file_name") == part]
         last = index == len(parts) - 1
         if dirs:
             if last:
@@ -430,6 +436,28 @@ def download_any(drive: str, remote_path: str, mode: str, root: Path, title: str
     if drive == "guangya":
         return _download_guangya(remote_path, root.resolve(), title, progress)
     raise RuntimeError("未知下载网盘")
+
+
+def inspect_remote(drive: str, remote_folder: str) -> dict:
+    """转存完成后读真实目录：总大小、文件数、认得出的集数。"""
+    try:
+        if drive == "quark":
+            client = QuarkClient()
+            folder = _quark_folder(client, remote_folder)
+            files = _quark_collect(client, folder)
+        elif drive == "baidu":
+            files = _baidu_collect(Baidu(_baidu_cookie()), remote_folder)
+        else:
+            return {}
+        episodes = set()
+        for item in files:
+            parsed = core.maintenance._episode(Path(item["relative"]).name)
+            if parsed:
+                episodes.add((int(parsed[0]), int(parsed[1])))
+        return {"files": len(files), "bytes": sum(int(x.get("size") or 0) for x in files),
+                "episodes": len(episodes)}
+    except Exception:
+        return {}
 
 
 def download_remote(drive: str, remote_folder: str, root: Path, title: str, progress=None) -> dict:

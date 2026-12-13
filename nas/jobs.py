@@ -184,7 +184,8 @@ def _wait_download_slot(job_id: int) -> bool:
 
     返回 False 表示排队期间任务被取消，调用方应直接退出。
     """
-    core.update_transfer_job(job_id, status="queued", message="排队中：全局同时只下一个文件，前一个下完就轮到它")
+    core.update_transfer_job(job_id, status="queued",
+        message="已转存，下载排队中：全局同时只下一个文件，前一个下完就轮到它")
     while not core.job_canceled(job_id):
         with closing(core.db_connect()) as db:
             older = db.execute("""SELECT 1 FROM transfer_jobs WHERE id<? AND action IN ('download','fetch')
@@ -224,6 +225,35 @@ def _cleanup(job_id: int, drive: str, folder: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _job_is_movie(job: dict) -> bool:
+    sub_id = job.get("subscription_id")
+    if sub_id:
+        with closing(core.db_connect()) as db:
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (int(sub_id),)).fetchone()
+        if row:
+            return core.is_movie_subscription(row)
+    return not core.coverage_of(job.get("raw_title") or "")
+
+
+def _remote_size_verdict(job: dict, info: dict) -> dict:
+    """转存后用真实文件大小判断是否超大盘；读不到大小就不拦。"""
+    size = int(info.get("bytes") or 0)
+    if size <= 0:
+        return {}
+    movie = _job_is_movie(job)
+    episodes = int(info.get("episodes") or 0)
+    if not episodes:
+        episodes = core.coverage_count({"coverage": core.coverage_of(job.get("raw_title") or "")})
+    coverage = [] if movie else ([{"season": 1, "start": 1, "end": episodes}] if episodes else [])
+    tier = core.candidate_size_tier({
+        "size_bytes": size, "coverage": coverage,
+        "file_count": int(info.get("files") or 0),
+    }, movie)
+    per_episode = size / episodes if episodes else size
+    return {"oversized": tier == 1, "bytes": size, "files": int(info.get("files") or 0),
+            "episodes": episodes, "per_episode": per_episode, "movie": movie}
+
+
 @_executor
 def run_job(job_id: int) -> None:
     job = core.get_transfer_job(job_id)
@@ -251,6 +281,25 @@ def run_job(job_id: int) -> None:
             return
         core.update_transfer_job(job_id, own_url="", own_passcode="",
             remote_folder=transfer.get("folder") or "", progress=8, message="网盘转存完成")
+        if job["action"] == "download":
+            # 先转存再按真实目录大小判定，不能靠标题猜；超大盘就删掉这次转存，继续找下一条。
+            verdict = _remote_size_verdict(
+                job, downloads.inspect_remote(job["target_drive"], transfer["folder"]))
+            if verdict.get("oversized"):
+                cleanup_error = ""
+                try:
+                    downloads.cleanup_remote(job["target_drive"], transfer["folder"])
+                except Exception as exc:
+                    cleanup_error = f"；删除转存失败：{exc}"
+                core.mark_resource_oversize(job.get("subscription_id"), job.get("source_url") or "")
+                unit = "GB" if verdict.get("movie") else "GB/集"
+                size_text = f"{verdict['bytes'] / 1024 ** 3:.2f}{unit}"
+                message = (f"片源过大（{size_text}，{verdict.get('episodes') or verdict.get('files')} "
+                           f"{'部' if verdict.get('movie') else '集'}），已删除转存，继续找下一条{cleanup_error}")
+                core.update_transfer_job(job_id, status="error", progress=8, error=message, message=message)
+                core.log_activity(f"{job['title']}：{message}")
+                core.trigger_run_now()
+                return
         if job["action"] == "transfer":
             _sync_library(job, cfg)
             core.update_transfer_job(job_id, status="completed", progress=100, message="已转存到网盘")
@@ -260,8 +309,9 @@ def run_job(job_id: int) -> None:
             _finalize_canceled_job(job_id, job, cfg)
             return
         root = core.safe_job_download_root(job.get("download_root"), cfg)
-        core.update_transfer_job(job_id, download_root=str(root), progress=5,
-            message="转存完成，等待下载")
+        core.update_transfer_job(job_id, download_root=str(root), status="queued", progress=8,
+            message="已转存，下载排队中")
+        core.log_activity(f"{job['title']}：已转存，下载排队中（任务 #{job_id}）")
         if not _wait_download_slot(job_id):
             _finalize_canceled_job(job_id, job, cfg)
             return

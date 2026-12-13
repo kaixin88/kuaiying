@@ -69,6 +69,69 @@ class UpgradeCase(unittest.TestCase):
                                           f"E{episode}.mp4", episode))
 
 
+class SizeGateTests(UpgradeCase):
+    def test_remote_size_verdict_uses_transferred_bytes(self):
+        job = {"raw_title": "Review Show 1080p 更新至9集", "subscription_id": self.sub_id}
+        big = jobs._remote_size_verdict(job, {"bytes": 20 * 1024 ** 3, "episodes": 9, "files": 9})
+        ok = jobs._remote_size_verdict(job, {"bytes": 9 * 1024 ** 3, "episodes": 9, "files": 9})
+        movie_big = jobs._remote_size_verdict(
+            {"raw_title": "电影 2160p"},
+            {"bytes": 5 * 1024 ** 3, "episodes": 0, "files": 1})
+        movie_ok = jobs._remote_size_verdict(
+            {"raw_title": "电影 1080p"},
+            {"bytes": 3 * 1024 ** 3, "episodes": 0, "files": 1})
+        self.assertTrue(big["oversized"])
+        self.assertFalse(ok["oversized"])
+        self.assertTrue(movie_big["oversized"])
+        self.assertFalse(movie_ok["oversized"])
+
+    def test_quark_folder_accepts_dir_true(self):
+        with mock.patch.object(downloads, "_all_quark",
+                               return_value=[{"file_name": "剧", "fid": "f1", "dir": True}]):
+            self.assertEqual(downloads._quark_folder(mock.Mock(), "/剧"), "f1")
+
+    def test_inspect_remote_counts_real_episodes(self):
+        files = [{"relative": "第1季/E01.mkv", "size": 2},
+                 {"relative": "第1季/E02.mkv", "size": 2},
+                 {"relative": "第1季/花絮.mkv", "size": 2}]
+        with mock.patch.object(downloads, "QuarkClient"), \
+             mock.patch.object(downloads, "_quark_folder", return_value="fid"), \
+             mock.patch.object(downloads, "_quark_collect", return_value=files):
+            info = downloads.inspect_remote("quark", "/快影自动追剧/NAS下载/剧")
+        self.assertEqual(info, {"files": 3, "bytes": 6, "episodes": 2})
+
+    def test_oversize_mark_survives_next_search(self):
+        candidate = self.candidate(end=9)
+        with closing(core.db_connect()) as db:
+            self.assertEqual(len(core.store_resources(db, self.sub_id, [candidate], False)), 1)
+            core.mark_resource_oversize(self.sub_id, candidate["share_url"])
+            self.assertEqual(core.store_resources(db, self.sub_id, [candidate], False), [])
+            row = db.execute("SELECT availability FROM resources WHERE subscription_id=? AND signature=?",
+                             (self.sub_id, candidate["signature"])).fetchone()
+        self.assertEqual(row["availability"], "oversize")
+
+    def test_oversized_transfer_is_deleted_and_requeued(self):
+        candidate = self.candidate(end=9)
+        job_id = core.create_transfer_job(candidate, "Review Show", "download", "quark",
+                                          False, str(self.root / "downloads"),
+                                          subscription_id=self.sub_id)
+        with mock.patch.object(core, "save_to_drive",
+                               return_value={"folder": "/快影自动追剧/NAS下载/Review Show"}), \
+             mock.patch.object(downloads, "inspect_remote",
+                               return_value={"bytes": 20 * 1024 ** 3, "episodes": 9, "files": 9}), \
+             mock.patch.object(downloads, "cleanup_remote") as cleanup, \
+             mock.patch.object(downloads, "download_remote") as download, \
+             mock.patch.object(core, "trigger_run_now") as rerun:
+            jobs.run_job(job_id)
+        cleanup.assert_called_once()
+        download.assert_not_called()
+        rerun.assert_called_once()
+        job = core.get_transfer_job(job_id)
+        self.assertEqual(job["status"], "error")
+        self.assertIn("片源过大", job["message"])
+        self.assertIn("已删除转存", job["message"])
+
+
 class OwnershipTests(UpgradeCase):
     def test_delete_and_scan_do_not_include_another_season_or_personal_prefix(self):
         base = core.download_root_path(self.cfg)

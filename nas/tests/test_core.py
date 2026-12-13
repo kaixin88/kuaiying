@@ -510,6 +510,58 @@ class CoreTests(unittest.TestCase):
                          [{"season": 1, "start": 1, "end": 12}])
         self.assertEqual(core.coverage_of("更4K 高码率"), [])
 
+    def test_4k_quality_before_chinese_text(self):
+        """「4K更至13」没有空格，4K 后直接是中文，也必须识别成 2160p。"""
+        self.assertEqual(core.quality_of("云初令 4K更至13"), "2160p")
+        self.assertEqual(core.quality_of("云初令 4K更11"), "2160p")
+        self.assertEqual(core.quality_of("云初令 4K 更至13"), "2160p")
+        self.assertEqual(core.quality_of("云初令 1080p 更至13"), "1080p")
+        self.assertIsNone(core.quality_of("云初令 p4k 更至13"))
+
+    def test_size_preference_for_tv_and_movie(self):
+        """电视剧单集 >1.5GB、电影整部 >4GB 降权；全是超大盘时仍可回退。"""
+        def tv(quality, per_ep_gb, episodes):
+            return {"quality": quality, "coverage": [{"season": 1, "start": 1, "end": episodes}],
+                    "size_bytes": int(per_ep_gb * 1024 ** 3 * episodes), "file_count": episodes,
+                    "source": "pansou:yingso", "raw_title": f"测试剧 {quality} 更至{episodes}集"}
+
+        # 正常体积的 1080p 优先于超大盘 4K。
+        self.assertLess(core.candidate_sort_key(tv("1080p", 1.0, 13)),
+                        core.candidate_sort_key(tv("2160p", 1.9, 9)))
+        # 都在 1.5GB/集以内时，清晰度优先。
+        self.assertLess(core.candidate_sort_key(tv("2160p", 1.4, 13)),
+                        core.candidate_sort_key(tv("1080p", 1.0, 13)))
+        # 只有超大盘时，4K 仍然排在 1080p 前面。
+        self.assertLess(core.candidate_sort_key(tv("2160p", 1.9, 9)),
+                        core.candidate_sort_key(tv("1080p", 1.6, 9)))
+
+        def movie(quality, size_gb):
+            return {"quality": quality, "coverage": [], "size_bytes": int(size_gb * 1024 ** 3),
+                    "file_count": 1, "source": "pansou:yingso", "raw_title": f"测试电影 {quality}"}
+
+        self.assertLess(core.candidate_sort_key(movie("1080p", 3), True),
+                        core.candidate_sort_key(movie("2160p", 5), True))
+        self.assertLess(core.candidate_sort_key(movie("2160p", 3.5), True),
+                        core.candidate_sort_key(movie("1080p", 3), True))
+        self.assertEqual(core.candidate_size_tier({"size_bytes": 0}), 0)
+        self.assertEqual(core.per_episode_size_bytes("云初令 4K [1GB集]"), 1024 ** 3)
+        self.assertEqual(core.per_episode_size_bytes("云初令 单集1.5G"), int(1.5 * 1024 ** 3))
+
+    def test_probe_quark_share_reads_nested_sizes(self):
+        """夸克分享根目录是文件夹时，要递归拿到真实总大小和文件数。"""
+        core._SIZE_PROBE_CACHE.clear()
+        responses = [
+            {"data": {"stoken": "s"}},
+            {"data": {"list": [{"dir": True, "fid": "f1", "file_name": "第 1 季"},
+                                {"dir": False, "size": 100, "file_name": "a.mkv"}]}},
+            {"data": {"list": [{"dir": False, "size": 200, "file_name": "b.mkv"},
+                                {"dir": False, "size": 300, "file_name": "c.mkv"}]}},
+        ]
+        with mock.patch.object(core, "load_auth", return_value={"quark": {"cookie": "x"}}), \
+             mock.patch.object(core, "http_json", side_effect=responses):
+            meta = core.probe_quark_share("https://pan.quark.cn/s/abc")
+        self.assertEqual(meta, {"size_bytes": 600, "file_count": 3})
+
     def test_invalid_configs_are_normalized(self):
         core.save_config({"source_drives": ["quark", "bad"], "target_drive": "bad", "qualities": ["bad"]})
         cfg = core.load_config()

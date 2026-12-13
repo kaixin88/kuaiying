@@ -46,11 +46,49 @@ def source_priority(item: dict) -> int:
     return 0 if str(item.get("source") or "") == SOURCE_KUAISOU else 1
 
 
-def candidate_sort_key(item: dict) -> tuple:
+def coverage_count(item: dict) -> int:
+    """片源标题标出的总集数；5-9 算 5 集，不是 9 集。"""
+    total = 0
+    for row in item.get("coverage") or []:
+        start = int(row.get("start") or 0)
+        end = int(row.get("end") or 0)
+        if start > 0 and end >= start:
+            total += end - start + 1
+    return total
+
+
+def _looks_like_tv(item: dict) -> bool:
+    """没有订阅上下文时，用集数/文件名/标题判断是不是剧集。"""
+    if item.get("coverage") or int(item.get("file_count") or 0) > 1:
+        return True
+    title = str(item.get("raw_title") or "")
+    return bool(re.search(
+        r"(?:S\d{1,2}E\d{1,3}|更(?:新)?(?:至)?\s*\d{1,3}\s*集|第\s*\d{1,3}\s*集|全\s*\d{1,3}\s*集)",
+        title, re.I))
+
+
+def candidate_size_tier(item: dict, is_movie: bool | None = None) -> int:
+    """0=正常体积，1=偏大。
+    电视剧按单集 1.5GB 以内算正常；电影按整部 4GB 以内算正常。
+    体积未知时不降权，避免把没标大小的好片源直接排到后面。
+    """
+    size = int(item.get("size_bytes") or 0)
+    if size <= 0:
+        return 0
+    movie = bool(is_movie) if is_movie is not None else not _looks_like_tv(item)
+    if movie:
+        return 0 if size <= 4 * 1024 ** 3 else 1
+    episodes = coverage_count(item) or max(1, int(item.get("file_count") or 0))
+    return 0 if size <= int(1.5 * 1024 ** 3) * episodes else 1
+
+
+def candidate_sort_key(item: dict, is_movie: bool | None = None) -> tuple:
     quality = QUALITY_RANK.get(item.get("quality") or "", 9)
-    # 集数覆盖越完整越靠前；同样没有集数信息时，视频文件多、体积大的优先（通常是整期合集）。
-    return (quality, source_priority(item), -coverage_end(item),
-            -int(item.get("file_count") or 0), -(item.get("size_bytes") or 0))
+    # 先保证体积正常，再看清晰度/来源/覆盖：4K 单集 2GB 会让位给 1080p 单集 1GB；
+    # 只有全是超大盘时才回退到超大盘。
+    return (candidate_size_tier(item, is_movie), quality, source_priority(item),
+            -coverage_end(item), -int(item.get("file_count") or 0),
+            -(item.get("size_bytes") or 0))
 
 
 def quality_distance(item: dict, qualities: list[str]) -> int:
@@ -1218,17 +1256,53 @@ def release_subscription_resource(subscription_id: int, share_url: str) -> None:
         log(f"撤销资源处理标记失败：{exc}")
 
 
+def mark_resource_oversize(subscription_id: int, share_url: str) -> None:
+    """转存后实测超大盘：标记降权，后续巡检不再反复转存同一条。"""
+    if not subscription_id or not share_url:
+        return
+    try:
+        with closing(db_connect()) as db:
+            rows = db.execute("SELECT id,share_url FROM resources WHERE subscription_id=?",
+                              (int(subscription_id),)).fetchall()
+            ids = [r["id"] for r in rows
+                   if normalize_share_url(r["share_url"]) == normalize_share_url(share_url)]
+            if ids:
+                db.execute(f"UPDATE resources SET availability='oversize' WHERE id IN ({','.join('?' * len(ids))})",
+                           ids)
+                db.commit()
+    except Exception as exc:
+        log(f"标记超大盘资源失败：{exc}")
+
+
 def quality_of(text: str) -> str | None:
     value = (text or "").lower()
     if "remux" in value:
         return "remux"
-    if "2160p" in value or re.search(r"\b4k\b", value):
+    # 标题常见「4K更至13」「4K更11」：4K 后面直接跟中文，不能依赖 \b 词边界。
+    if "2160p" in value or re.search(r"(?<![0-9a-z])4k(?![0-9a-z])", value):
         return "2160p"
     if "1080p" in value:
         return "1080p"
     if "720p" in value:
         return "720p"
     return None
+
+
+_SIZE_HINT_AFTER = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|G|MB|M)\s*[/／]?\s*集", re.I)
+_SIZE_HINT_BEFORE = re.compile(r"(?:单集|每集)\s*(\d+(?:\.\d+)?)\s*(TB|GB|G|MB|M)", re.I)
+
+
+def per_episode_size_bytes(text: str) -> int:
+    """从「[1GB集]」「单集1.5G」「1GB/集」这类标题里读单集体积。"""
+    value = str(text or "")
+    match = _SIZE_HINT_AFTER.search(value) or _SIZE_HINT_BEFORE.search(value)
+    if not match:
+        return 0
+    size = float(match.group(1))
+    unit = match.group(2).upper()
+    factor = {"TB": 1024 ** 4, "GB": 1024 ** 3, "G": 1024 ** 3,
+              "MB": 1024 ** 2, "M": 1024 ** 2}[unit]
+    return int(size * factor)
 
 
 def clean_note(text: str) -> str:
@@ -1345,6 +1419,22 @@ def _pending_downloads(db: sqlite3.Connection, sub_id: int) -> int:
     return int(row["n"] or 0) if row else 0
 
 
+def _pending_episode_coverages(db: sqlite3.Connection, sub_id: int) -> dict[int, set[int]]:
+    """在排/在下的任务已经占了哪些集；巡检时不能把同一范围重复排一遍。"""
+    result: dict[int, set[int]] = {}
+    rows = db.execute("""SELECT raw_title FROM transfer_jobs WHERE subscription_id=?
+      AND action='download' AND status IN ('queued','transferring','downloading','cleaning')""",
+                      (sub_id,)).fetchall()
+    for row in rows:
+        for part in coverage_of(row["raw_title"] or ""):
+            start = int(part.get("start") or 0)
+            end = int(part.get("end") or 0)
+            season = int(part.get("season") or 1)
+            if start > 0 and end >= start:
+                result.setdefault(season, set()).update(range(start, end + 1))
+    return result
+
+
 def _already_covered(item: dict, owned: dict[int, set[int]]) -> bool:
     """候选片源提到的每一集是否都已有实际文件；缺任何一集就允许再转存。"""
     coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
@@ -1415,12 +1505,20 @@ def candidates_from_response(data: dict, title: str, loose: bool = False) -> lis
         if wanted and not loose and wanted not in normalized:
             continue
         size = item.get("size") or item.get("size_bytes") or 0
+        coverage = coverage_of(note)
+        size_bytes = int(size) if str(size).isdigit() else 0
+        if not size_bytes:
+            # Pansou 多数结果不带体积，但标题常写「[1GB集]」；按集数折算成总大小。
+            per_episode = per_episode_size_bytes(note)
+            if per_episode:
+                episodes = coverage_count({"coverage": coverage}) or int(item.get("file_count") or 0) or 1
+                size_bytes = per_episode * episodes
         source, source_label = pansou_source(item.get("source") or "")
         out.append({
             "signature": signature(pan, str(link)), "pan_type": pan, "share_url": str(link),
             "passcode": str(item.get("password") or item.get("passcode") or ""),
-            "raw_title": note, "quality": quality_of(note), "coverage": coverage_of(note),
-            "size_bytes": int(size) if str(size).isdigit() else 0,
+            "raw_title": note, "quality": quality_of(note), "coverage": coverage,
+            "size_bytes": size_bytes,
             "source": source, "source_label": source_label, "source_priority": 1,
             "file_count": int(item.get("file_count") or 0),
             "checked_at": str(item.get("datetime") or ""),
@@ -1439,6 +1537,81 @@ def http_json(url: str, method: str = "GET", body: dict | None = None,
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", "replace")
     return json.loads(raw) if raw.strip() else {}
+
+
+_SIZE_PROBE_CACHE: dict[str, tuple[float, dict]] = {}
+_SIZE_PROBE_LOCK = threading.Lock()
+_VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv", ".m4v")
+
+
+def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800) -> dict:
+    """递归读夸克分享目录，返回真实总大小和文件数；读不到返回空字典。"""
+    key = str(url or "")
+    now = time.time()
+    with _SIZE_PROBE_LOCK:
+        hit = _SIZE_PROBE_CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return dict(hit[1])
+    match = re.search(r"/s/([A-Za-z0-9]+)", key)
+    cookie = str((load_auth().get("quark") or {}).get("cookie") or "")
+    if not match or not cookie:
+        return {}
+    share_id = match.group(1)
+    headers = {"Cookie": cookie, "Referer": "https://pan.quark.cn/"}
+    try:
+        token = http_json("https://drive.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc",
+                          "POST", {"pwd_id": share_id, "passcode": passcode or ""}, headers, 12)
+        stoken = str((token.get("data") or {}).get("stoken") or "")
+        if not stoken:
+            return {}
+        total = files = 0
+        visited: set[str] = set()
+
+        def walk(fid: str, depth: int) -> None:
+            nonlocal total, files
+            if depth > 5 or fid in visited:
+                return
+            visited.add(fid)
+            for page in range(1, 6):
+                params = urllib.parse.urlencode({
+                    "pr": "ucpro", "fr": "pc", "pwd_id": share_id, "stoken": stoken,
+                    "pdir_fid": fid, "force": "0", "_page": str(page), "_size": "200",
+                    "_fetch_share": "1", "_fetch_total": "1",
+                })
+                data = http_json("https://drive.quark.cn/1/clouddrive/share/sharepage/detail?" + params,
+                                 headers=headers, timeout=12)
+                rows = (data.get("data") or {}).get("list") or []
+                for row in rows:
+                    if row.get("dir"):
+                        walk(str(row.get("fid") or ""), depth + 1)
+                    else:
+                        files += 1
+                        total += int(row.get("size") or 0)
+                if len(rows) < 200:
+                    break
+        walk("0", 0)
+        result = {"size_bytes": total, "file_count": files}
+        with _SIZE_PROBE_LOCK:
+            _SIZE_PROBE_CACHE[key] = (now, dict(result))
+        return result
+    except Exception:
+        return {}
+
+
+def enrich_candidate_sizes(items: list[dict], limit: int = 8) -> list[dict]:
+    """给最可能入选的夸克片源补真实体积；Pansou 本身不带 size。"""
+    targets = [x for x in items if x.get("pan_type") == "quark"
+               and int(x.get("size_bytes") or 0) <= 0]
+    targets = sorted(targets, key=candidate_sort_key)[:max(0, limit)]
+    if not targets:
+        return items
+    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        metas = list(pool.map(lambda x: probe_quark_share(
+            x.get("share_url") or "", x.get("passcode") or ""), targets))
+    for item, meta in zip(targets, metas):
+        if meta:
+            item.update(meta)
+    return items
 
 
 def douban_search(title: str, limit: int = 20, ttl: int = 600) -> list[dict]:
@@ -1709,7 +1882,8 @@ def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]
             best[key] = row
             continue
         def score(item):
-            return (-source_priority(item),
+            return (-candidate_size_tier(item),
+                    -source_priority(item),
                     int(item.get("size_bytes") or 0) > 0,
                     int(item.get("size_bytes") or 0),
                     1 if item.get("pan_type") == preferred_drive else 0,
@@ -1920,14 +2094,18 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
     for item, active in zip(valid_items, statuses):
         if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
             break
-        previous = db.execute("SELECT id,coverage_json,file_count,content_version FROM resources WHERE subscription_id=? AND signature=?",
+        previous = db.execute("SELECT id,coverage_json,file_count,content_version,availability FROM resources WHERE subscription_id=? AND signature=?",
                               (sub_id, item["signature"])).fetchone()
         version = content_version(item)
+        availability = "active" if active else "dead"
         if previous:
             old_version = previous["content_version"] or content_version({
                 "coverage": json.loads(previous["coverage_json"] or "[]"), "file_count": previous["file_count"]})
             if old_version != version:
                 db.execute("UPDATE resources SET transferred_at=NULL WHERE id=?", (previous["id"],))
+            elif previous["availability"] == "oversize":
+                # 转存后实测超大盘的资源，内容没变就继续保持降权，别每小时重复转存一遍。
+                availability = "oversize"
         try:
             db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,raw_title,
               quality,coverage_json,availability,source,source_label,file_count,content_version,last_checked_at)
@@ -1938,13 +2116,13 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
               file_count=excluded.file_count,content_version=excluded.content_version,last_checked_at=CURRENT_TIMESTAMP""",
               (sub_id, item["signature"], item["pan_type"], item["share_url"], item.get("passcode") or "",
                item.get("raw_title") or "", item.get("quality"), json.dumps(item.get("coverage") or []),
-               "active" if active else "dead", item.get("source") or "", item.get("source_label") or "",
+               availability, item.get("source") or "", item.get("source_label") or "",
                 int(item.get("file_count") or 0), version))
             db.commit()
         except sqlite3.IntegrityError:
             # 追剧在写入瞬间被移除（外键级联已删），直接安全中止。
             break
-        if active:
+        if active and availability == "active":
             kept.append(item)
     return kept
 
@@ -2109,29 +2287,31 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     # 已覆盖只从库里读一次，后面只增不减：下载是异步的，本轮提交的范围库里还没有，
     # 每轮重读会把上一轮的记录抹掉，5 轮复检就变成同一部剧提交 5 条下载（1.0.18 的坑）。
     owned = _owned_episodes(db, sub_id, location)
+    _merge_owned(owned, _pending_episode_coverages(db, sub_id))
     for attempt in range(max_rounds):
         if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
             break  # 用户中途删了这部剧，不再继续复检
-        if local_mode and _pending_downloads(db, sub_id):
-            record_activity(db, f"{title}：已有下载任务在进行，等它下完再补后面的")
-            break
         candidates = aggregate_search(title, sub_cfg,
             douban_id=str((row["douban_id"] if isinstance(row, sqlite3.Row) else row.get("douban_id")) or ""))
         candidates = [item for item in candidates if item.get("pan_type") == sub_cfg["target_drive"]]
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
+        active = enrich_candidate_sizes(active)
         _merge_owned(owned, _owned_episodes(db, sub_id, location))
         uncovered = [r for r in active if not _already_covered(r, owned)]
         skipped = len(active) - len(uncovered)
         last_uncovered = len(uncovered)
+        if not uncovered:
+            break  # 本轮片源都已被待下载任务/已入库覆盖，不用再重复搜索同一范围
         pool = [r for quality in sub_cfg["qualities"] for r in uncovered if r.get("quality") == quality]
         fallback = False
         if not pool and uncovered:
             # 一条都没命中设置清晰度时，退回最接近的那条，别整轮空转。
             pool = sorted(uncovered,
-                          key=lambda r: (quality_distance(r, sub_cfg["qualities"]),) + candidate_sort_key(r))
+                          key=lambda r: (quality_distance(r, sub_cfg["qualities"]),)
+                          + candidate_sort_key(r, is_movie))
             fallback = True
         else:
-            pool.sort(key=candidate_sort_key)
+            pool.sort(key=lambda r: candidate_sort_key(r, is_movie))
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
         checked = 0
         unlabeled_count = 0
@@ -2240,10 +2420,17 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
             break
         if total_count and owned_count >= total_count:
             break
+    pending_count = _pending_downloads(db, sub_id) if local_mode else 0
+    max_cov = max([coverage_end(x) for x in active] or [0])
+    found_text = f"找到 {len(active)} 条可用片源" + (f"，覆盖到第 {max_cov} 集" if max_cov else "")
     if saved or failed:
-        record_activity(db, f"{title}：本次复检 {rounds} 次、尝试 {checked_total} 条候选，{summary}")
+        tail = f"；当前有 {pending_count} 个下载任务" if pending_count else ""
+        record_activity(db, f"{title}：本次复检 {rounds} 次、尝试 {checked_total} 条候选，{summary}{tail}")
     elif not active:
         record_activity(db, f"{title}：本轮没有找到可用片源")
+    elif pending_count:
+        tail = "缺集已纳入待下载" if last_uncovered else "当前片源已在下载队列或已入库"
+        record_activity(db, f"{title}：{found_text}；已有 {pending_count} 个下载任务，{tail}")
     elif skipped and not last_uncovered:
         record_activity(db, f"{title}：已是最新，现有片源都已转存过")
     else:

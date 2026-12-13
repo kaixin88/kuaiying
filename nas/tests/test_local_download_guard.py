@@ -60,19 +60,35 @@ class LocalDownloadGuardTests(unittest.TestCase):
         self.assertEqual(result["saved"], 1)
         self.assertEqual(len(started), 1)
 
-    def test_pending_download_blocks_next_round(self):
+    def test_pending_download_still_searches_and_reports_found_episodes(self):
         pending = core.create_transfer_job(_candidate("quark:old", 5), "测试剧", "download",
                                            "quark", False, "/tmp", subscription_id=self.sub_id)
         core.update_transfer_job(pending, status="downloading", progress=40)
         started: list[int] = []
-        with mock.patch.object(core, "aggregate_search", return_value=[_candidate("quark:new", 5)]) as search, \
+        with mock.patch.object(core, "aggregate_search",
+                               return_value=[_candidate("quark:new", 5)]) as search, \
              mock.patch("jobs.start_job", side_effect=self._fake_start(started)) as start:
             result = core.run_subscription(self.row, self.cfg)
         self.assertEqual(result["saved"], 0)
         start.assert_not_called()
-        search.assert_not_called()  # 连搜索都不必再跑
+        search.assert_called_once()  # 有下载任务也要巡检，确认有没有新集
         messages = [a["message"] for a in core.recent_activity(10)]
-        self.assertTrue(any("等它下完" in m for m in messages), messages)
+        self.assertTrue(any("找到 1 条可用片源" in m and "第 5 集" in m
+                            and "已有 1 个下载任务" in m for m in messages), messages)
+
+    def test_pending_download_queues_new_episode_range(self):
+        pending = core.create_transfer_job(_candidate("quark:old", 5), "测试剧", "download",
+                                           "quark", False, "/tmp", subscription_id=self.sub_id)
+        core.update_transfer_job(pending, status="downloading", progress=40)
+        started: list[int] = []
+        with mock.patch.object(core, "aggregate_search",
+                               return_value=[_candidate("quark:new", 9)]), \
+             mock.patch("jobs.start_job", side_effect=self._fake_start(started)):
+            result = core.run_subscription(self.row, self.cfg)
+        self.assertEqual(result["saved"], 1)
+        self.assertEqual(len(started), 1)
+        messages = [a["message"] for a in core.recent_activity(10)]
+        self.assertTrue(any("当前有 2 个下载任务" in m and "第 9 集" in m for m in messages), messages)
 
     def test_coverage_survives_rounds_in_transfer_mode(self):
         """转存模式回归：同一轮里先提交 1–5 集，再遇到 1–5 集不该重复提交。"""
