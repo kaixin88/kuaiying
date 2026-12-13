@@ -167,6 +167,16 @@ def pansou_source(raw: str) -> tuple[str, str]:
         return "pansou", "Pansou"
     channel = value.split(":")[-1] if value.startswith("plugin:") else value
     return f"pansou:{channel}", f"Pansou · {channel}"
+
+
+def public_source_label(source: str | None, label: str | None) -> str:
+    """保留来源标签；内置快搜仍显示为「快搜」，排序优先级不变。"""
+    raw = str(label or "").strip()
+    if raw:
+        return raw
+    if str(source or "") == SOURCE_KUAISOU:
+        return "快搜"
+    return ""
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
     "target_drive": "quark",
@@ -652,7 +662,8 @@ _SCHEMA_SQL = """
       enabled INTEGER NOT NULL DEFAULT 1, qualities_json TEXT,
       target_drive TEXT, last_run_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       douban_id TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '',
-      episode_total INTEGER NOT NULL DEFAULT 0, media_type TEXT NOT NULL DEFAULT ''
+      episode_total INTEGER NOT NULL DEFAULT 0, media_type TEXT NOT NULL DEFAULT '',
+      total_checked_at TEXT NOT NULL DEFAULT '', completed_at TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS subscription_files (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -703,7 +714,7 @@ _SCHEMA_SQL = """
     );
 """
 # 老库升级只做一次性迁移，靠 user_version 记住做过没有；否则每次连库都要写一遍。
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 _CORE_TABLES = ("subscriptions", "subscription_files", "resources", "own_shares", "activity", "transfer_jobs")
 
 
@@ -723,7 +734,9 @@ def _upgrade_columns(db: sqlite3.Connection) -> bool:
         ("subscriptions", (("douban_id", "TEXT NOT NULL DEFAULT ''"), ("cover", "TEXT NOT NULL DEFAULT ''"),
                            ("meta", "TEXT NOT NULL DEFAULT ''"),
                            ("episode_total", "INTEGER NOT NULL DEFAULT 0"),
-                           ("media_type", "TEXT NOT NULL DEFAULT ''"))),
+                           ("media_type", "TEXT NOT NULL DEFAULT ''"),
+                           ("total_checked_at", "TEXT NOT NULL DEFAULT ''"),
+                           ("completed_at", "TEXT NOT NULL DEFAULT ''"))),
         ("resources", (("transferred_at", "TEXT"), ("source", "TEXT NOT NULL DEFAULT ''"),
                         ("source_label", "TEXT NOT NULL DEFAULT ''"),
                         ("file_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -797,6 +810,14 @@ def _prepare_schema(db: sqlite3.Connection) -> None:
                         db.execute("UPDATE resources SET coverage_json=? WHERE id=?", (fixed, row["id"]))
                 # v4 库里手工/旧版本留下的空 job_uuid 也要补；否则 worker 归属校验会失效。
                 db.execute("UPDATE transfer_jobs SET job_uuid=lower(hex(randomblob(16))) WHERE job_uuid=''")
+            if version < 6:
+                # 1.0.39 之前把「全36集 更新至12集」误判为 1..36、把「01-16集」误判为单集 16；
+                # 重算历史覆盖范围，并清理历史记录里对外展示的「快搜」标记。
+                for row in db.execute("SELECT id,raw_title,coverage_json FROM resources").fetchall():
+                    fixed = json.dumps(coverage_of(row["raw_title"] or ""), ensure_ascii=False)
+                    if fixed != (row["coverage_json"] or "[]"):
+                        db.execute("UPDATE resources SET coverage_json=?,transferred_at=NULL WHERE id=?",
+                                   (fixed, row["id"]))
             db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             changed = True
         if changed:
@@ -883,7 +904,12 @@ def list_resources(limit: int = 300) -> list[dict]:
     db = db_connect()
     rows = db.execute("""SELECT r.*,s.title FROM resources r JOIN subscriptions s ON s.id=r.subscription_id
       ORDER BY r.id DESC LIMIT ?""", (limit,)).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["source_label"] = public_source_label(item.get("source"), item.get("source_label"))
+        out.append(item)
+    return out
 
 
 def is_movie_subscription(sub: sqlite3.Row | dict) -> bool:
@@ -915,7 +941,7 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
         raise ValueError(f"已追过同名剧《{title}》，请先移除原追剧再添加这部")
     db.execute("INSERT INTO subscriptions(title,qualities_json,target_drive,douban_id,cover,meta,episode_total,media_type) "
                "VALUES (?,?,?,?,?,?,?,?) "
-               "ON CONFLICT(title) DO UPDATE SET enabled=1,qualities_json=excluded.qualities_json,"
+               "ON CONFLICT(title) DO UPDATE SET enabled=1,completed_at='',qualities_json=excluded.qualities_json,"
                "target_drive=excluded.target_drive,douban_id=excluded.douban_id,cover=excluded.cover,"
                "meta=excluded.meta,episode_total=CASE WHEN excluded.episode_total>0 "
                "THEN excluded.episode_total ELSE subscriptions.episode_total END,"
@@ -929,24 +955,38 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
 
 
 def fill_episode_totals(limit: int = 5) -> None:
-    """后台补追剧总集数与影片类型：只在巡检线程里跑，读列表永远不碰网络。"""
+    """后台补追剧总集数与影片类型：只在巡检线程里跑，读列表永远不碰网络。
+
+    按 total_checked_at 轮询：新添加（从未查过）的优先查，查不到总集数的综艺/长番自动排到队尾，
+    避免前 5 部无集数条目长期饥饿阻塞后面新加的电视剧。
+    """
     db = db_connect()
     try:
         rows = db.execute("SELECT id,douban_id,media_type FROM subscriptions "
-                          "WHERE episode_total=0 AND douban_id<>'' AND media_type<>'movie' LIMIT ?",
+                          "WHERE episode_total=0 AND douban_id<>'' AND media_type<>'movie' "
+                          "ORDER BY total_checked_at='' DESC, total_checked_at ASC, id DESC LIMIT ?",
                           (int(limit),)).fetchall()
         for row in rows:
             douban_id = str(row["douban_id"])
             try:
                 total = douban_episode_total(douban_id)
             except Exception:
+                db.execute("UPDATE subscriptions SET total_checked_at=CURRENT_TIMESTAMP WHERE id=?",
+                           (int(row["id"]),))
+                db.commit()
                 continue
             if total:
-                db.execute("UPDATE subscriptions SET episode_total=?,media_type='tv' WHERE id=?",
+                db.execute("UPDATE subscriptions SET episode_total=?,media_type='tv',"
+                           "total_checked_at=CURRENT_TIMESTAMP WHERE id=?",
                            (total, int(row["id"])))
                 db.commit()
             elif not row["media_type"] and _DOUBAN_KIND_CACHE.get(douban_id) == "movie":
-                db.execute("UPDATE subscriptions SET media_type='movie' WHERE id=?", (int(row["id"]),))
+                db.execute("UPDATE subscriptions SET media_type='movie',"
+                           "total_checked_at=CURRENT_TIMESTAMP WHERE id=?", (int(row["id"]),))
+                db.commit()
+            else:
+                db.execute("UPDATE subscriptions SET total_checked_at=CURRENT_TIMESTAMP WHERE id=?",
+                           (int(row["id"]),))
                 db.commit()
     finally:
         db.close()
@@ -1096,7 +1136,8 @@ def create_transfer_job(candidate: dict, title: str, action: str, target_drive: 
           source_label,target_drive,action,cleanup_requested,cleanup_status,download_root,message,subscription_id,
           job_uuid,task_key,config_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (title, candidate.get("raw_title") or "", candidate.get("quality") or "", candidate["pan_type"],
-           candidate["share_url"], candidate.get("passcode") or "", candidate.get("source_label") or "",
+           candidate["share_url"], candidate.get("passcode") or "",
+           public_source_label(candidate.get("source"), candidate.get("source_label")),
            target_drive, action, int(cleanup), "pending" if cleanup else "not_requested", download_root, "等待开始",
            int(subscription_id) if subscription_id else None, uuid.uuid4().hex, task_key,
             snapshot))
@@ -1137,6 +1178,7 @@ def update_transfer_job(job_id: int, allow_canceled: bool = False, **fields) -> 
 
 
 def _enrich_job(item: dict) -> dict:
+    item["source_label"] = public_source_label(item.get("source"), item.get("source_label"))
     item["episode_label"] = coverage_label(coverage_of(item.get("raw_title") or item.get("title") or ""),
                                            item.get("raw_title") or "")
     action = str(item.get("action") or "")
@@ -1271,7 +1313,7 @@ def _clean_job_partials_by_rows(rows: list, cfg: dict | None = None) -> int:
                 target = path.parent if path.is_file() else path
                 owner = localfiles.read_json(target / localfiles.OWNER)
                 if (target.is_dir() and localfiles.safe_path(target, root)
-                        and owner.get("job_uuid") == job_uuid):
+                        and localfiles.owns_job(owner, job_uuid)):
                     targets.append(target)
             # 排队中/刚取消的任务可能还没有 local_path；此时按 owner 标记在
             # 下载根下找回该 job_uuid 的目录，不能把半截文件留在用户硬盘上。
@@ -1287,7 +1329,7 @@ def _clean_job_partials_by_rows(rows: list, cfg: dict | None = None) -> int:
                     owner = localfiles.read_json(owner_file)
                     if (owner.get("app") == "kuaiying"
                             and owner.get("kind") in ("download", "staging")
-                            and owner.get("job_uuid") == job_uuid
+                            and localfiles.owns_job(owner, job_uuid)
                             and localfiles.safe_path(target, root)):
                         targets.append(target)
             for target in dict.fromkeys(targets):
@@ -1446,20 +1488,36 @@ def title_variants(title: str) -> list[str]:
     return variants
 
 
+_ONGOING_WORDS = re.compile(r"持续更新|连载中?|未完结|热播中|追更")
+_SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx"}
+
+
+def subscription_season(title: str) -> int | None:
+    """从追剧标题里提取显式季号（如『庆余年 第二季』『怪奇物语 S05』）。"""
+    return maintenance._season_hint(str(title or ""))
+
+
+def _effective_season(owned: dict[int, set[int]], sub_season: int | None = None) -> int:
+    if sub_season and sub_season > 0:
+        return int(sub_season)
+    non_empty = [int(s) for s, eps in (owned or {}).items() if eps]
+    if len(non_empty) == 1:
+        return non_empty[0]
+    return 1
+
+
 def coverage_of(text: str) -> list[dict]:
     text = re.sub(r"https?://\S+", " ", text or "")
     season = maintenance._season_hint(text)
     if not season:
         season_match = re.search(r"(?:第\s*(\d+)\s*季|(?<![A-Za-z0-9])s(\d{1,2})\b)", text, re.I)
         season = int(season_match.group(1) or season_match.group(2)) if season_match else 1
-    full = re.search(r"全\s*(\d{1,3})\s*集|全集", text)
-    if full:
-        end = int(full.group(1)) if full.group(1) else 999
-        return [{"season": season, "start": 1, "end": end}]
-    upto = re.search(r"更新(?:至|到)\s*(?:第\s*)?(\d{1,3})\s*(?:集|话)", text)
+    # 必须先看「更新至/更至 N 集|话|期」：连载剧标题常写「【全36集】【更新至12集】」，
+    # 若先看「全36集」会误判为已完结全集，导致后续更新至 14 集时 content_version 不变而断更。
+    upto = re.search(r"更新(?:至|到)\s*(?:第\s*)?(\d{1,3})\s*(?:集|话|期)", text)
     if upto:
         return [{"season": season, "start": 1, "end": int(upto.group(1))}]
-    upto = re.search(r"更(?:新)?(?:至|到)?\s*(?:第\s*)?(\d{1,3})\s*(?:集|话)", text)
+    upto = re.search(r"更(?:新)?(?:至|到)?\s*(?:第\s*)?(\d{1,3})\s*(?:集|话|期)", text)
     if upto:
         return [{"season": season, "start": 1, "end": int(upto.group(1))}]
     upto = re.search(r"更(?:新)?(?:至|到)?\s*(\d{1,3})(?=\s*(?:[】\]\)]|$))", text)
@@ -1470,23 +1528,146 @@ def coverage_of(text: str) -> list[dict]:
         a, b = int(m.group(2)), int(m.group(3))
         if 0 < a < b <= 500:
             ranges.append({"season": int(m.group(1) or season), "start": a, "end": b})
-    for m in re.finditer(r"第\s*(\d{1,3})\s*[-~至]\s*(\d{1,3})\s*[集话]", text):
+    for m in re.finditer(r"第\s*(\d{1,3})\s*[-~至]\s*(\d{1,3})\s*[集话期]", text):
         a, b = int(m.group(1)), int(m.group(2))
         if 0 < a < b <= 500:
             ranges.append({"season": season, "start": a, "end": b})
+    for m in re.finditer(r"(?<![A-Za-z0-9.\-])0*(\d{1,3})\s*[-~至]\s*0*(\d{1,3})\s*[集话期]", text):
+        a, b = int(m.group(1)), int(m.group(2))
+        if 0 < a < b <= 500 and not any(r["start"] == a and r["end"] == b for r in ranges):
+            ranges.append({"season": season, "start": a, "end": b})
     if ranges:
         return ranges
+    ongoing = bool(_ONGOING_WORDS.search(text))
+    full = re.search(r"全\s*(\d{1,3})\s*[集话期]|全集", text)
+    if full:
+        if ongoing:
+            # 「全40集 持续更新中」或「全集 连载中」属于未完结动态目录，不能当成已更满全集。
+            return []
+        end = int(full.group(1)) if full.group(1) else 999
+        return [{"season": season, "start": 1, "end": end}]
+    # 剥掉「共40集」这类总集数描述后再匹配单集，避免误当成第 40 集单集。
+    single_text = re.sub(r"(?:共|全)\s*\d{1,3}\s*[集话期]", " ", text)
     # e/ep/p 前面不能是字母或数字（避免把 "Top074" 或 "1080P 9.0分" 误判为集号）。
-    m = re.search(r"(?<![A-Za-z0-9])(?:s(\d{1,2})[\s._-]*(?:ep?|p)\s*|ep?\s*|p)(\d{1,3})(?!\d)(?!\.\d+\s*分)", text, re.I)
+    m = re.search(r"(?<![A-Za-z0-9])(?:s(\d{1,2})[\s._-]*(?:ep?|p)\s*|ep?\s*|p)(\d{1,3})(?!\d)(?!\.\d+\s*分)", single_text, re.I)
     if m and 0 < int(m.group(2)) <= 500:
         return [{"season": int(m.group(1) or season), "start": int(m.group(2)), "end": int(m.group(2))}]
-    m = re.search(r"第\s*(\d{1,3})\s*[集话]", text)
+    m = re.search(r"第\s*(\d{1,3})\s*[集话期]", single_text)
     if m and 0 < int(m.group(1)) <= 500:
         return [{"season": season, "start": int(m.group(1)), "end": int(m.group(1))}]
-    m = re.search(r"(?<![\d])(\d{1,3})\s*集", text)
+    m = re.search(r"(?<![\d])(\d{1,3})\s*[集话期]", single_text)
     if m and 0 < int(m.group(1)) <= 500:
         return [{"season": season, "start": int(m.group(1)), "end": int(m.group(1))}]
     return []
+
+
+def collapsed_episode_ranges(triples: list[tuple[int, int, str]]) -> list[dict]:
+    """把真实文件识别出的 (season, episode, part) 合并成紧凑的 coverage 区间。"""
+    by_season: dict[int, list[int]] = {}
+    for s, e, _ in triples:
+        if int(e or 0) > 0:
+            by_season.setdefault(int(s or 1), []).append(int(e))
+    out: list[dict] = []
+    for season in sorted(by_season):
+        nums = sorted(set(by_season[season]))
+        if not nums:
+            continue
+        start = prev = nums[0]
+        for n in nums[1:]:
+            if n == prev + 1:
+                prev = n
+            else:
+                out.append({"season": season, "start": start, "end": prev})
+                start = prev = n
+        out.append({"season": season, "start": start, "end": prev})
+    return out
+
+
+def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -> tuple[list[dict], dict]:
+    """对远端分享或转存目录的文件清单做差量过滤：
+    1) 剔除 .url/.lnk 等推广文件；
+    2) 剔除用户未勾选的高码率/4K 子目录；
+    3) 剔除目标位置已拥有的 (season, episode, part) 视频及对应集字幕、增量轮次的重复海报杂项。
+    """
+    if not entries:
+        return [], {"all_owned": False, "skipped_media": 0, "real_coverage": [], "media_count": 0}
+    spec = filter_spec or {}
+    non_junk = [
+        x for x in entries
+        if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() not in {".url", ".lnk"}
+    ]
+    working = non_junk if non_junk else list(entries)
+    qualities = list(spec.get("qualities") or [])
+    if qualities:
+        allowed_q = [
+            x for x in working
+            if not is_higher_unselected_quality(quality_of(str(x.get("relative") or "")), qualities)
+        ]
+        if any(Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
+               for x in allowed_q):
+            working = allowed_q
+    sub_season = spec.get("sub_season")
+    sub_season = int(sub_season) if sub_season else None
+    is_movie = bool(spec.get("is_movie"))
+    real_triples: list[tuple[int, int, str]] = []
+    total_media = 0
+    for item in working:
+        rel = str(item.get("relative") or "")
+        name = str(item.get("name") or Path(rel).name)
+        ext = Path(name).suffix.lower()
+        if ext in maintenance.MEDIA_EXTS:
+            total_media += 1
+            if not is_movie:
+                ep = maintenance._episode(name)
+                if ep:
+                    s = ep[0] if ep[2] else (maintenance._season_hint(rel) or sub_season or ep[0])
+                    real_triples.append((int(s), int(ep[1]), maintenance._part(name)))
+    real_coverage = [] if is_movie else collapsed_episode_ranges(real_triples)
+    raw_owned = spec.get("owned") or []
+    if not raw_owned or is_movie:
+        return working, {"all_owned": False, "skipped_media": 0,
+                         "real_coverage": real_coverage, "media_count": total_media}
+    owned_set: set[tuple[int, int, str]] = set()
+    for row in raw_owned:
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            owned_set.add((int(row[0] or 1), int(row[1]), str(row[2] if len(row) > 2 else "")))
+    if not owned_set:
+        return working, {"all_owned": False, "skipped_media": 0,
+                         "real_coverage": real_coverage, "media_count": total_media}
+    eff_owned_seasons = {s for s, _, _ in owned_set}
+    default_season = sub_season or (next(iter(eff_owned_seasons)) if len(eff_owned_seasons) == 1 else None)
+    owned_base = {(s, e) for s, e, p in owned_set if not p}
+    needed: list[dict] = []
+    skipped_media = 0
+    for item in working:
+        rel = str(item.get("relative") or "")
+        name = str(item.get("name") or Path(rel).name)
+        ext = Path(name).suffix.lower()
+        ep = maintenance._episode(name)
+        part = maintenance._part(name)
+        if ep:
+            hint_s = maintenance._season_hint(rel)
+            s = ep[0] if ep[2] else (hint_s or default_season or ep[0])
+            if (int(s), int(ep[1]), part) in owned_set or (
+                    ext not in maintenance.MEDIA_EXTS and not part and (int(s), int(ep[1])) in owned_base):
+                if ext in maintenance.MEDIA_EXTS:
+                    skipped_media += 1
+                continue
+        elif ext not in maintenance.MEDIA_EXTS and ext not in _SUBTITLE_EXTS:
+            # 已有旧集落盘的增量轮次：跳过无集号的海报/说明文本/引流图，避免每更一集重复转存下载。
+            continue
+        needed.append(item)
+    needed_media = [
+        x for x in needed
+        if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
+    ]
+    if not needed_media and skipped_media > 0:
+        return [], {"all_owned": True, "skipped_media": skipped_media,
+                    "real_coverage": real_coverage, "media_count": total_media}
+    return (needed if needed_media else working), {
+        "all_owned": False, "skipped_media": skipped_media,
+        "real_coverage": real_coverage, "media_count": len(needed_media),
+    }
 
 
 def coverage_end(item: dict) -> int:
@@ -1500,6 +1681,19 @@ def _owned_episodes(db: sqlite3.Connection, sub_id: int, location: str | None = 
       WHERE subscription_id=? AND episode>0 AND (? IS NULL OR location=?)""", (sub_id, location, location)).fetchall():
         result.setdefault(int(row["season"] or 1), set()).add(int(row["episode"]))
     return result
+
+
+def _owned_triples(db: sqlite3.Connection, sub_id: int, location: str | None = None) -> list[list]:
+    """已实际入库的 [season, episode, part] 列表，用于转存前差量过滤（兼容综艺上/下分段）。"""
+    seen: set[tuple[int, int, str]] = set()
+    out: list[list] = []
+    for row in db.execute("""SELECT season,episode,name FROM subscription_files
+      WHERE subscription_id=? AND episode>0 AND (? IS NULL OR location=?)""", (sub_id, location, location)).fetchall():
+        triple = (int(row["season"] or 1), int(row["episode"]), maintenance._part(str(row["name"] or "")))
+        if triple not in seen:
+            seen.add(triple)
+            out.append([triple[0], triple[1], triple[2]])
+    return out
 
 
 def _merge_owned(owned: dict[int, set[int]], extra: dict[int, set[int]]) -> dict[int, set[int]]:
@@ -1518,7 +1712,8 @@ def _pending_downloads(db: sqlite3.Connection, sub_id: int) -> int:
 
 
 def _pending_episode_coverages(db: sqlite3.Connection, sub_id: int,
-                                episode_total: int = 0) -> dict[int, set[int]]:
+                                episode_total: int = 0, sub_season: int | None = None,
+                                default_season: int | None = None) -> dict[int, set[int]]:
     """在排/在下的任务已经占了哪些集；巡检时不能把同一范围重复排一遍。
 
     优先读 resources.coverage_json；raw_title 里“全集”往往没有集数，
@@ -1540,13 +1735,17 @@ def _pending_episode_coverages(db: sqlite3.Connection, sub_id: int,
         if cov:
             by_url.setdefault(normalize_share_url(r["share_url"]), []).extend(cov)
     for row in jobs:
+        raw_title = row["raw_title"] or ""
+        explicit_s = maintenance._season_hint(raw_title)
         coverage = by_url.get(normalize_share_url(row["source_url"] or ""))
         if not coverage:
-            coverage = coverage_of(row["raw_title"] or "")
+            coverage = coverage_of(raw_title)
         for part in coverage:
             start = int(part.get("start") or 0)
             end = int(part.get("end") or 0)
             season = int(part.get("season") or 1)
+            if not explicit_s and season == 1 and (sub_season or default_season):
+                season = int(sub_season or default_season)
             if end >= 999 and episode_total > 0:
                 end = episode_total
             if start > 0 and end >= start:
@@ -1554,23 +1753,30 @@ def _pending_episode_coverages(db: sqlite3.Connection, sub_id: int,
     return result
 
 
-def _coverage_complete(owned: dict[int, set[int]], episode_total: int) -> bool:
-    """已知总集数时，是否已经把 1..total 全部占住。"""
+def _coverage_complete(owned: dict[int, set[int]], episode_total: int,
+                       sub_season: int | None = None) -> bool:
+    """已知总集数时，目标季是否已经把 1..total 全部占住（兼容第 2 季等多季追剧）。"""
     if episode_total <= 0:
         return False
-    # 当前追剧按第 1 季处理；多季剧仍按实际文件覆盖，不在这里误判。
-    return all(n in owned.get(1, set()) for n in range(1, episode_total + 1))
+    target_season = _effective_season(owned, sub_season)
+    return all(n in owned.get(target_season, set()) for n in range(1, episode_total + 1))
 
 
-def _already_covered(item: dict, owned: dict[int, set[int]], episode_total: int = 0) -> bool:
+def _already_covered(item: dict, owned: dict[int, set[int]], episode_total: int = 0,
+                     sub_season: int | None = None) -> bool:
     """候选片源提到的每一集是否都已有实际文件；缺任何一集就允许再转存。"""
-    coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
+    raw_title = str(item.get("raw_title") or "")
+    coverage = item.get("coverage") or coverage_of(raw_title)
     if not coverage:
         # 没有集数信息（综艺常用日期命名）：不能凭"已经收过文件"就认定覆盖，
         # 否则第一条转完就把后面更完整的合集全跳过了。
         return False
+    explicit_s = maintenance._season_hint(raw_title)
+    target_default = _effective_season(owned, sub_season)
     for part in coverage:
         season = int(part.get("season") or 1)
+        if not explicit_s and season == 1 and target_default != 1:
+            season = target_default
         start = int(part.get("start") or 1)
         end = int(part.get("end") or 0)
         if end >= 999:
@@ -1593,11 +1799,13 @@ def coverage_label(coverage: list[dict] | None, title: str = "") -> str:
         if seasons:
             parsed = maintenance.parse_chinese_int(seasons.group(1))
             return f"全 {parsed or seasons.group(1)} 季"
-    full = bool(re.search(r"全集|全\s*\d{1,3}\s*集", title)) or any(x >= 999 for x in ends)
+    unit = "期" if ("期" in title and "集" not in title) else "集"
+    has_upto = bool(re.search(r"更(?:新)?(?:至|到)?\s*(?:第\s*)?\d+", title) or _ONGOING_WORDS.search(title))
+    full = (bool(re.search(r"全集|全\s*\d{1,3}\s*[集话期]", title)) and not has_upto) or any(x >= 999 for x in ends)
     end = max([x for x in ends if x < 999] or [0])
     if full:
-        return f"全 {end} 集" if end else "全集"
-    return f"更新至 {end} 集" if end else ""
+        return f"全 {end} {unit}" if end else "全集"
+    return f"更新至 {end} {unit}" if end else ""
 
 
 def _iter_provider_items(data: dict):
@@ -1674,14 +1882,18 @@ _SIZE_PROBE_LOCK = threading.Lock()
 _VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv", ".m4v")
 
 
-def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800) -> dict:
-    """递归读夸克分享目录，返回真实总大小和文件数；读不到返回空字典。"""
+def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
+                      include_episodes: bool = False, sub_season: int | None = None) -> dict:
+    """递归读夸克分享目录，返回真实总大小和文件数（可选附带真实集数覆盖）；读不到返回空字典。"""
     key = str(url or "")
     now = time.time()
     with _SIZE_PROBE_LOCK:
         hit = _SIZE_PROBE_CACHE.get(key)
         if hit and now - hit[0] < ttl:
-            return dict(hit[1])
+            cached = dict(hit[1])
+            if not include_episodes:
+                return {"size_bytes": cached["size_bytes"], "file_count": cached["file_count"]}
+            return cached
     match = re.search(r"/s/([A-Za-z0-9]+)", key)
     cookie = str((load_auth().get("quark") or {}).get("cookie") or "")
     if not match or not cookie:
@@ -1695,9 +1907,10 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800) -> dict:
         if not stoken:
             return {}
         total = files = 0
+        entries: list[dict] = []
         visited: set[str] = set()
 
-        def walk(fid: str, depth: int) -> None:
+        def walk(fid: str, depth: int, prefix: str = "") -> None:
             nonlocal total, files
             if depth > 5 or fid in visited:
                 return
@@ -1712,35 +1925,107 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800) -> dict:
                                  headers=headers, timeout=12)
                 rows = (data.get("data") or {}).get("list") or []
                 for row in rows:
-                    if row.get("dir"):
-                        walk(str(row.get("fid") or ""), depth + 1)
+                    name = str(row.get("file_name") or "")
+                    rel = f"{prefix}/{name}" if prefix else name
+                    if row.get("dir") or row.get("file_type") in (0, "0"):
+                        walk(str(row.get("fid") or ""), depth + 1, rel)
                     else:
                         files += 1
-                        total += int(row.get("size") or 0)
+                        sz = int(row.get("size") or 0)
+                        total += sz
+                        entries.append({"relative": rel, "name": name, "size": sz})
                 if len(rows) < 200:
                     break
         walk("0", 0)
-        result = {"size_bytes": total, "file_count": files}
+        _, filter_meta = filter_share_entries(entries, {"sub_season": sub_season})
+        full_result = {
+            "size_bytes": total,
+            "file_count": files,
+            "real_coverage": filter_meta.get("real_coverage") or [],
+            "media_count": int(filter_meta.get("media_count") or 0),
+        }
         with _SIZE_PROBE_LOCK:
-            _SIZE_PROBE_CACHE[key] = (now, dict(result))
-        return result
+            _SIZE_PROBE_CACHE[key] = (now, dict(full_result))
+        if not include_episodes:
+            return {"size_bytes": total, "file_count": files}
+        return full_result
     except Exception:
         return {}
 
 
-def enrich_candidate_sizes(items: list[dict], limit: int = 8) -> list[dict]:
-    """给最可能入选的夸克片源补真实体积；Pansou 本身不带 size。"""
-    targets = [x for x in items if x.get("pan_type") == "quark"
-               and int(x.get("size_bytes") or 0) <= 0]
+def probe_baidu_share(url: str, passcode: str = "", ttl: int = 1800,
+                      include_episodes: bool = False, sub_season: int | None = None) -> dict:
+    """递归读百度分享目录，用于连载固定链接原地更新探测与虚标集数拦截。"""
+    key = "baidu:" + str(url or "")
+    now = time.time()
+    with _SIZE_PROBE_LOCK:
+        hit = _SIZE_PROBE_CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            cached = dict(hit[1])
+            if not include_episodes:
+                return {"size_bytes": cached["size_bytes"], "file_count": cached["file_count"]}
+            return cached
+    cookie = str((load_auth().get("baidu") or {}).get("cookie") or "")
+    if not cookie:
+        return {}
+    try:
+        import baidu_share
+        surl, pwd = baidu_share.parse_share(str(url or ""), passcode or "")
+        client = baidu_share.Baidu(cookie)
+        shareid, share_uk, _ = baidu_share.resolve(client, surl, pwd)
+        entries = baidu_share.collect_share_files(client, shareid, share_uk, max_depth=3)
+        total = sum(int(x.get("size") or 0) for x in entries)
+        files = len(entries)
+        _, filter_meta = filter_share_entries(entries, {"sub_season": sub_season})
+        full_result = {
+            "size_bytes": total,
+            "file_count": files,
+            "real_coverage": filter_meta.get("real_coverage") or [],
+            "media_count": int(filter_meta.get("media_count") or 0),
+        }
+        with _SIZE_PROBE_LOCK:
+            _SIZE_PROBE_CACHE[key] = (now, dict(full_result))
+        if not include_episodes:
+            return {"size_bytes": total, "file_count": files}
+        return full_result
+    except Exception:
+        return {}
+
+
+def enrich_candidate_sizes(items: list[dict], limit: int = 8,
+                           include_episodes: bool = False, ttl: int = 1800,
+                           sub_season: int | None = None) -> list[dict]:
+    """给最可能入选的夸克/百度片源补真实体积与真实目录集数。
+
+    当 include_episodes=True（自动追剧巡检）时，即使候选已标过体积也会按短 TTL 探查前几条，
+    从而及时发现固定分享链接「原地加新集但标题没变」的增量更新，并识破虚标集数的假链接。
+    """
+    if include_episodes:
+        targets = [x for x in items if x.get("pan_type") in ("quark", "baidu")]
+    else:
+        targets = [x for x in items if x.get("pan_type") == "quark"
+                   and int(x.get("size_bytes") or 0) <= 0]
     targets = sorted(targets, key=candidate_sort_key)[:max(0, limit)]
     if not targets:
         return items
+
+    def _probe(x: dict) -> dict:
+        if x.get("pan_type") == "baidu":
+            return probe_baidu_share(x.get("share_url") or "", x.get("passcode") or "",
+                                     ttl=ttl, include_episodes=include_episodes, sub_season=sub_season)
+        return probe_quark_share(x.get("share_url") or "", x.get("passcode") or "",
+                                 ttl=ttl, include_episodes=include_episodes, sub_season=sub_season)
+
     with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
-        metas = list(pool.map(lambda x: probe_quark_share(
-            x.get("share_url") or "", x.get("passcode") or ""), targets))
+        metas = list(pool.map(_probe, targets))
     for item, meta in zip(targets, metas):
-        if meta:
-            item.update(meta)
+        if not meta:
+            continue
+        item["size_bytes"] = int(meta.get("size_bytes") or item.get("size_bytes") or 0)
+        item["file_count"] = int(meta.get("file_count") or item.get("file_count") or 0)
+        if include_episodes and meta.get("real_coverage"):
+            # 用分享目录内真实视频文件解析出的集数覆盖标题猜测，根治虚标集数与固定目录原地更新。
+            item["coverage"] = meta["real_coverage"]
     return items
 
 
@@ -1959,8 +2244,8 @@ def all_results(title: str, cfg: dict, budget: float = 24.0) -> tuple[list[dict]
                 for row in kuaisou.search_all(query, cfg):
                     found.setdefault(row["signature"], row)
         except Exception as exc:
-            log(f"放出全部结果时快搜源不可用：{exc}")
-            errors.append(f"快搜源：{exc}")
+            log(f"放出全部结果时内置搜片源不可用：{exc}")
+            errors.append(f"搜片源：{exc}")
     per_request = max(3, min(MAX_SEARCH_TIMEOUT, int(cfg.get("request_timeout", 25))))
     services = _search_services(cfg)
     for service in services:
@@ -2077,8 +2362,8 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                 kuaisou_count += 1
         except Exception as exc:
             kuaisou_error = str(exc)
-            errors.append(f"快搜源: {exc}")
-            log(f"快搜源不可用，回退 Pansou：{exc}")
+            errors.append(f"搜片源: {exc}")
+            log(f"内置搜片源不可用，回退 Pansou：{exc}")
     # 「片名 + 空格 + 类型」是常见写法：先用原串查，结果太少再用空格前的片名补搜。
     variants = title_variants(title)
     plain = variants[1] if len(variants) > 1 else title
@@ -2121,7 +2406,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
         if len(found) >= MIN_RESULTS_PER_SEARCH:
             break
     if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
-        raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪，且内置快搜未启用")
+        raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪")
     warning = search_health_warning(services) if not found and not filtered_higher_sigs and time.monotonic() < cfg["_deadline"] else ""
     if not found and not filtered_higher_sigs and errors:
         # 预算耗尽时 search_health_warning 可能来不及探测，不能让前端看到
@@ -2205,6 +2490,9 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     passcode = candidate.get("passcode") or ""
     if passcode:
         cmd += ["--passcode" if drive != "guangya" else "--code", passcode]
+    filter_spec = cfg.get("_filter_spec")
+    if filter_spec and drive in ("quark", "baidu"):
+        cmd += ["--filter-json", json.dumps(filter_spec, ensure_ascii=False)]
     proc = subprocess.run(cmd, cwd=BASE_DIR, env=auth_env(), capture_output=True,
                           text=True, encoding="utf-8", errors="replace", timeout=600)
     lines = [x for x in proc.stdout.splitlines() if x.strip()]
@@ -2214,9 +2502,14 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
         result = {"ok": False, "error": (proc.stdout + proc.stderr)[-1500:]}
     if not result.get("ok"):
         raise RuntimeError(humanize_drive_error(str(result.get("error") or result.get("stage") or result))[:300])
-    return {"drive": drive, "share_url": "",
-            "passcode": "",
-            "folder": result.get("folder") or cfg.get("save_root") or ""}
+    out = {"drive": drive, "share_url": "",
+           "passcode": "",
+           "folder": result.get("folder") or cfg.get("save_root") or ""}
+    if result.get("skipped_all_owned"):
+        out["skipped_all_owned"] = True
+        out["folder"] = result.get("folder") or ""
+        out["real_coverage"] = result.get("real_coverage") or []
+    return out
 
 
 def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict], verify: bool) -> list[dict]:
@@ -2259,6 +2552,7 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
             elif previous["availability"] == "oversize":
                 # 转存后实测超大盘的资源，内容没变就继续保持降权，别每小时重复转存一遍。
                 availability = "oversize"
+        clean_label = public_source_label(item.get("source"), item.get("source_label"))
         try:
             db.execute("""INSERT INTO resources(subscription_id,signature,pan_type,share_url,passcode,raw_title,
               quality,coverage_json,availability,source,source_label,file_count,content_version,last_checked_at)
@@ -2269,7 +2563,7 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
               file_count=excluded.file_count,content_version=excluded.content_version,last_checked_at=CURRENT_TIMESTAMP""",
               (sub_id, item["signature"], item["pan_type"], item["share_url"], item.get("passcode") or "",
                item.get("raw_title") or "", item.get("quality"), json.dumps(item.get("coverage") or []),
-               availability, item.get("source") or "", item.get("source_label") or "",
+               availability, item.get("source") or "", clean_label,
                 int(item.get("file_count") or 0), version))
             db.commit()
         except sqlite3.IntegrityError:
@@ -2305,10 +2599,50 @@ MAX_UNLABELED_PER_ROUND = 1
 MAX_CONSECUTIVE_FAILURES = 2
 
 
-def _merge_coverage(owned: dict[int, set[int]], item: dict, episode_total: int = 0) -> None:
+_VARIETY_DATE_RE = re.compile(r"(?:20\d{2})[\s._/\-]?(?:0[1-9]|1[0-2])[\s._/\-]?(?:0[1-9]|[12]\d|3[01])")
+
+
+def _variety_dates(text: str) -> set[str]:
+    return {re.sub(r"\D+", "", m.group(0)) for m in _VARIETY_DATE_RE.finditer(str(text or ""))}
+
+
+def _explicit_full_total(db: sqlite3.Connection, sub_id: int) -> int:
+    """豆瓣无总集数时，若活跃片源明确标有『全 N 集』（非更新至 N 集、非 999），提取一致的完结集数。"""
+    full_totals: set[int] = set()
+    max_any_end = 0
+    for row in db.execute("SELECT raw_title,coverage_json FROM resources WHERE subscription_id=? AND availability='active'",
+                          (sub_id,)).fetchall():
+        raw = str(row["raw_title"] or "")
+        try:
+            cov = json.loads(row["coverage_json"] or "[]")
+        except Exception:
+            cov = []
+        for part in cov:
+            end = int(part.get("end") or 0)
+            if 0 < end < 999:
+                max_any_end = max(max_any_end, end)
+        if re.search(r"更(?:新)?(?:至|到)?\s*(?:第\s*)?\d+", raw) or _ONGOING_WORDS.search(raw):
+            continue
+        m = re.search(r"全\s*(\d{1,3})\s*[集话期]", raw)
+        if m and 0 < int(m.group(1)) < 500:
+            full_totals.add(int(m.group(1)))
+    if len(full_totals) == 1:
+        n = next(iter(full_totals))
+        if n >= max_any_end:
+            return n
+    return 0
+
+
+def _merge_coverage(owned: dict[int, set[int]], item: dict, episode_total: int = 0,
+                    sub_season: int | None = None) -> None:
     """把一条片源声明的集数记进「已覆盖」，避免同一轮里重复提交相同范围。"""
-    for part in item.get("coverage") or coverage_of(item.get("raw_title") or ""):
+    raw_title = str(item.get("raw_title") or "")
+    explicit_s = maintenance._season_hint(raw_title)
+    target_default = _effective_season(owned, sub_season)
+    for part in item.get("coverage") or coverage_of(raw_title):
         season = int(part.get("season") or 1)
+        if not explicit_s and season == 1 and target_default != 1:
+            season = target_default
         start = int(part.get("start") or 1)
         end = int(part.get("end") or 0)
         if end >= 999 and episode_total > 0:
@@ -2401,6 +2735,9 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     # 不能因为「目标盘不在全局来源里」就直接清空，否则老配置升级后会永远搜不到候选。
     target_drive = sub_cfg["target_drive"]
     episode_total = int((row["episode_total"] if isinstance(row, sqlite3.Row) else row.get("episode_total")) or 0)
+    sub_season = subscription_season(title)
+    completed_at = str((row["completed_at"] if (isinstance(row, sqlite3.Row) and "completed_at" in row.keys())
+                        else (row.get("completed_at") if isinstance(row, dict) else "")) or "").strip()
     if require_auth and target_drive not in authorized:
         drive_label = DRIVE_NAMES.get(target_drive, target_drive)
         record_activity(db, f"{title}：接收网盘（{drive_label}）尚未授权，跳过本轮巡检")
@@ -2430,27 +2767,53 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     else:
         try:
             import library
+            # 完结静默只影响日志，不影响对账：云端文件被删后必须能重新发现缺集并恢复追更。
             library.sync(sub_id, sub_cfg, prune=False)
         except Exception as exc:
             log(f"云端文件对账失败：{exc}")
     location = "local" if local_mode else "cloud"
     if is_movie and _owned_file_count(db, sub_id, location) >= 1:
-        record_activity(db, f"{title}：电影正片已入库，无需重复处理")
-        db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
+        if not completed_at:
+            record_activity(db, f"{title}：电影正片已入库，无需重复处理")
+        db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP,"
+                   "completed_at=CASE WHEN completed_at='' THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE id=?",
+                   (sub_id,))
         db.commit()
         return {"title": title, "found": 0, "active": 0, "saved": 0, "failed": 0,
                 "rounds": 0, "owned": 1, "total": 1}
     # 已覆盖只从库里读一次，后面只增不减：下载是异步的，本轮提交的范围库里还没有，
     # 每轮重读会把上一轮的记录抹掉，5 轮复检就变成同一部剧提交 5 条下载（1.0.18 的坑）。
-    owned = _owned_episodes(db, sub_id, location)
-    _merge_owned(owned, _pending_episode_coverages(db, sub_id, episode_total))
-    if _coverage_complete(owned, episode_total):
-        record_activity(db, f"{title}：已有任务覆盖全部 {episode_total} 集，本轮不再重复转存")
+    actual_owned = _owned_episodes(db, sub_id, location)
+    default_season = _effective_season(actual_owned, sub_season)
+    eff_total = episode_total or _explicit_full_total(db, sub_id)
+    if _coverage_complete(actual_owned, eff_total, sub_season) and _pending_downloads(db, sub_id) == 0:
+        if not completed_at:
+            record_activity(db, f"{title}：已收齐全部 {eff_total} 集，追剧已完成")
+        db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP,"
+                   "completed_at=CASE WHEN completed_at='' THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE id=?",
+                   (sub_id,))
+        db.commit()
+        return {"title": title, "found": 0, "active": 0, "saved": 0, "failed": 0,
+                "rounds": 0, "owned": _owned_episode_count(db, sub_id, location),
+                "total": eff_total}
+    if completed_at:
+        db.execute("UPDATE subscriptions SET completed_at='' WHERE id=?", (sub_id,))
+        db.commit()
+    if local_mode:
+        # 若上一轮已有任务完成了网盘转存（remote_folder 非空），仅因网络/重启中断在本地下载阶段，
+        # 直接复用已转存网盘目录断点续接下载，绝不重复向网盘二次转存同一链接。
+        resumed = jobs.resume_interrupted_subscription_downloads(sub_id)
+        if resumed:
+            record_activity(db, f"{title}：已直接复用网盘已转存目录继续下载（跳过重复转存，共 {resumed} 个任务）")
+    owned = _merge_owned({}, actual_owned)
+    _merge_owned(owned, _pending_episode_coverages(db, sub_id, eff_total, sub_season, default_season))
+    if _coverage_complete(owned, eff_total, sub_season):
+        record_activity(db, f"{title}：已有任务覆盖全部 {eff_total} 集，本轮不再重复转存")
         db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
         db.commit()
         return {"title": title, "found": 0, "active": 0, "saved": 0, "failed": 0,
                 "rounds": 0, "owned": _owned_episode_count(db, sub_id, location),
-                "total": episode_total}
+                "total": eff_total}
     search_meta: dict = {}
     skipped_higher_quality = 0
     unlabeled_count = 0  # 跨复检轮次累计：全集/无集数候选整轮只提交一条
@@ -2467,10 +2830,15 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         else:
             candidates, search_meta = list(raw_search or []), {}
         candidates = [item for item in candidates if item.get("pan_type") == sub_cfg["target_drive"]]
+        # 先探查候选分享目录的真实文件数与真实集数，再写入 resources：
+        # 1) 固定分享目录「原地加新集但没改标题」时，file_count / real_coverage 变化会自动清空 transferred_at 触发追更；
+        # 2) 引流链接「标题虚标更至12集、实际只有10集」时，直接修正为真实 1..10 并在下一步判已覆盖跳过。
+        candidates = enrich_candidate_sizes(candidates, limit=10, include_episodes=True, ttl=300,
+                                            sub_season=sub_season)
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
-        active = enrich_candidate_sizes(active)
+        eff_total = episode_total or _explicit_full_total(db, sub_id)
         _merge_owned(owned, _owned_episodes(db, sub_id, location))
-        all_uncovered = [r for r in active if not _already_covered(r, owned, episode_total)]
+        all_uncovered = [r for r in active if not _already_covered(r, owned, eff_total, sub_season)]
         skipped = len(active) - len(all_uncovered)
         # 严禁向用户未勾选的更高清晰度（如只选 1080p 时的 4K / Remux）回退。
         uncovered = [r for r in all_uncovered
@@ -2493,6 +2861,23 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
         checked = 0
         consecutive_failures = 0
+        prev_open_rows = db.execute(
+            """SELECT raw_title,coverage_json,file_count,share_url FROM resources
+               WHERE subscription_id=? AND transferred_at IS NOT NULL""",
+            (sub_id,),
+        ).fetchall()
+        prev_open_count = 0
+        prev_max_files = 0
+        prev_dates: set[str] = set()
+        for pr in prev_open_rows:
+            prev_dates.update(_variety_dates(pr["raw_title"] or ""))
+            prev_max_files = max(prev_max_files, int(pr["file_count"] or 0))
+            try:
+                pcov = json.loads(pr["coverage_json"] or "[]")
+            except Exception:
+                pcov = []
+            if not pcov or any(int(p.get("end") or 0) >= 999 for p in pcov):
+                prev_open_count += 1
         for item in pool:
             # 每轮都要往后翻几条候选，不能只看排序第一的那条。
             if checked >= MAX_CANDIDATES_PER_ROUND:
@@ -2523,13 +2908,22 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     }
                     if normalize_share_url(resource["share_url"]) in done_urls:
                         continue
-            if _already_covered(item, owned, episode_total):
+            if _already_covered(item, owned, eff_total, sub_season):
                 continue  # 这轮已经拿到同范围，或实际入库已覆盖
             coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
             open_ended = not coverage or any(int(part.get("end") or 0) >= 999 for part in coverage)
             if open_ended:
                 if unlabeled_count >= MAX_UNLABELED_PER_ROUND:
                     continue  # 没有集数/标成“全集”的候选每轮只提交一条，避免重复转存刷屏
+                # 未知总集数且本剧已入库过集数、且历史已转存过无集数/“全集”包时：
+                # 除非出现新日期（日播/周播综艺）或实探文件数比历史更多，否则不再每小时盲存另一条同名全集。
+                if eff_total <= 0 and not is_movie and prev_open_count > 0 and _owned_episode_count(db, sub_id, location) > 0:
+                    item_dates = _variety_dates(item.get("raw_title") or "")
+                    has_new_date = bool(item_dates - prev_dates)
+                    has_more_files = int(item.get("file_count") or 0) > max(prev_max_files, _owned_episode_count(db, sub_id, location))
+                    if not has_new_date and not has_more_files:
+                        skipped += 1
+                        continue
                 unlabeled_count += 1
             checked += 1
             checked_total += 1
@@ -2551,11 +2945,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                     db.commit()
                     saved += 1
-                    _merge_coverage(owned, item, episode_total)
+                    _merge_coverage(owned, item, eff_total, sub_season)
                     record_activity(db, f"{title} {quality}：{note}已提交转存并下载到 NAS（任务 #{job['id']}）")
-                    if _coverage_complete(owned, episode_total):
+                    if _coverage_complete(owned, eff_total, sub_season):
                         covered_all = True
-                        record_activity(db, f"{title}：首条片源已覆盖全部 {episode_total} 集，停止继续提交")
+                        record_activity(db, f"{title}：首条片源已覆盖全部 {eff_total} 集，停止继续提交")
                         break
                     # 不同集数范围的分段片源允许立即并发完成云端秒存，本地拉取由下载队列按顺序串行执行，互不阻塞。
                     if is_movie:
@@ -2567,9 +2961,30 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     record_activity(db, f"{title} {quality}：提交本地下载失败：{exc}")
                     continue
             try:
-                transfer = save_to_drive(sub_cfg["target_drive"], item, title, sub_cfg)
+                transfer_cfg = dict(sub_cfg)
+                if not is_movie:
+                    transfer_cfg["_filter_spec"] = {
+                        "owned": _owned_triples(db, sub_id, "cloud"),
+                        "qualities": sub_cfg["qualities"],
+                        "sub_season": sub_season,
+                        "is_movie": False,
+                    }
+                transfer = save_to_drive(sub_cfg["target_drive"], item, title, transfer_cfg)
                 if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
                     break
+                if transfer.get("skipped_all_owned"):
+                    real_cov = transfer.get("real_coverage") or []
+                    if real_cov:
+                        ver = content_version({"coverage": real_cov, "file_count": item.get("file_count") or 0})
+                        db.execute("UPDATE resources SET coverage_json=?,content_version=?,transferred_at=CURRENT_TIMESTAMP WHERE id=?",
+                                   (json.dumps(real_cov, ensure_ascii=False), ver, resource["id"]))
+                    else:
+                        db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
+                    db.commit()
+                    skipped += 1
+                    consecutive_failures = 0
+                    record_activity(db, f"{title} {quality}：分享目录内实测无新增剧集，已跳过重复转存")
+                    continue
                 db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
@@ -2578,7 +2993,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     item, title, "transfer", sub_cfg["target_drive"], False,
                     subscription_id=sub_id)
                 record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
-                _merge_coverage(owned, item, episode_total)  # 这条片源声明的范围已落网盘，本轮别再挑同范围的
+                _merge_coverage(owned, item, eff_total, sub_season)  # 这条片源声明的范围已落网盘，本轮别再挑同范围的
                 cloud_count = 0
                 unit = "集"
                 try:
@@ -2594,7 +3009,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 except Exception as exc:
                     log(f"入库扫描失败：{exc}")
                 update_transfer_job(job_id, status="completed", progress=100, remote_folder=transfer["folder"],
-                                    source_label=item.get("source_label") or "",
+                                    source_label=public_source_label(item.get("source"), item.get("source_label")),
                                     message=("转存完成 · 电影正片已入库" if is_movie else
                                              (f"转存完成 · 网盘端已入库 {cloud_count} {unit}" if cloud_count else "转存完成 · 网盘端已入库")))
                 if is_movie:
@@ -2602,9 +3017,9 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 # 用真实入库结果判断下一条候选，片源缺集时还能继续补；
                 # 只能并入不能覆盖，否则本轮刚提交的范围又丢了。
                 _merge_owned(owned, _owned_episodes(db, sub_id, location))
-                if _coverage_complete(owned, episode_total):
+                if _coverage_complete(owned, eff_total, sub_season):
                     covered_all = True
-                    record_activity(db, f"{title}：首条片源已覆盖全部 {episode_total} 集，停止继续提交")
+                    record_activity(db, f"{title}：首条片源已覆盖全部 {eff_total} 集，停止继续提交")
                     break
                 continue
             except Exception as exc:
@@ -2618,8 +3033,8 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     break
         rounds = attempt + 1
         if covered_all:
-            owned_count, total_count, _ = _round_summary(db, sub_id, episode_total, active, location)
-            total_count = episode_total or total_count
+            owned_count, total_count, _ = _round_summary(db, sub_id, eff_total, active, location)
+            total_count = eff_total or total_count
             summary = f"已提交覆盖全部 {total_count} 集，等待转存/下载完成"
             break
         if is_movie:
@@ -2627,11 +3042,14 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
             total_count = 1 if owned_count else 0
             summary = "电影正片已入库" if owned_count else "电影正片尚未入库"
             break
-        owned_count, total_count, summary = _round_summary(db, sub_id, episode_total, active, location)
+        owned_count, total_count, summary = _round_summary(db, sub_id, eff_total, active, location)
         if not active:
             break
         if total_count and owned_count >= total_count:
             break
+    if not local_mode and _coverage_complete(_owned_episodes(db, sub_id, "cloud"), eff_total, sub_season):
+        db.execute("UPDATE subscriptions SET completed_at=CASE WHEN completed_at='' THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE id=?",
+                   (sub_id,))
     pending_count = _pending_downloads(db, sub_id) if local_mode else 0
     max_cov = max([coverage_end(x) for x in active] or [0])
     found_text = f"找到 {len(active)} 条可用片源" + (f"，覆盖到第 {max_cov} 集" if max_cov else "")

@@ -84,7 +84,11 @@ def recover_interrupted(grace_seconds=10) -> int:
                     ('queued','transferring','downloading','cleaning')""", (row["id"], row["job_uuid"])).rowcount
                 if changed:
                     recovered += 1
-                    core.release_subscription_resource(row["subscription_id"], row["source_url"])
+                    # 只有尚未完成网盘转存（或临时转存已清掉）的任务才释放链接标记；
+                    # 若网盘转存已完成（remote_folder 非空），保留标记并在下次巡检直接断点续下该目录，避免重复转存。
+                    has_remote = bool(str(row["remote_folder"] or "").strip()) and str(row["cleanup_status"] or "") != "done"
+                    if not has_remote:
+                        core.release_subscription_resource(row["subscription_id"], row["source_url"])
             finally:
                 lock.release()
     return recovered
@@ -116,16 +120,49 @@ def start_recovery_service():
     threading.Thread(target=service, name="job-recovery", daemon=True).start()
 
 
-def _sync_library(job, cfg):
+def _sync_library(job, cfg, prune_cloud: bool = False):
     if not job.get("subscription_id"):
         return
+    sub_id = int(job["subscription_id"])
     core.update_transfer_job(job["id"], sync_pending=1)
     import library
     try:
-        library.sync(int(job["subscription_id"]), cfg, prune=False)
+        library.sync(sub_id, cfg, prune=prune_cloud)
         core.update_transfer_job(job["id"], sync_pending=0)
+        with closing(core.db_connect()) as db:
+            sub = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+            if sub:
+                local_mode = cfg.get("subscription_save_mode") == "local"
+                loc = "local" if local_mode else "cloud"
+                if core.is_movie_subscription(sub):
+                    done = core._owned_file_count(db, sub_id, loc) >= 1
+                else:
+                    eff_total = int(sub["episode_total"] or 0) or core._explicit_full_total(db, sub_id)
+                    other_pending = db.execute(
+                        """SELECT COUNT(*) n FROM transfer_jobs WHERE subscription_id=? AND id<>?
+                           AND action='download' AND status IN ('queued','transferring','downloading','cleaning')""",
+                        (sub_id, int(job["id"])),
+                    ).fetchone()["n"]
+                    done = (core._coverage_complete(core._owned_episodes(db, sub_id, loc),
+                                                    eff_total, core.subscription_season(sub["title"]))
+                            and int(other_pending or 0) == 0)
+                if done:
+                    db.execute("UPDATE subscriptions SET completed_at=CASE WHEN completed_at='' "
+                               "THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE id=?", (sub_id,))
+                    db.commit()
     except Exception as exc:
         core.log(f"下载已完成，入库扫描将重试：{exc}")
+
+
+def _reconcile_local_fast(job, cfg) -> None:
+    """在释放全局下载锁前先把刚落盘的文件写入 subscription_files，消除相邻排队任务重下同一集的竞态。"""
+    if not job.get("subscription_id"):
+        return
+    try:
+        import library
+        library.reconcile_local(int(job["subscription_id"]), cfg)
+    except Exception as exc:
+        core.log(f"锁内本地入库对账失败：{exc}")
 
 
 def _cancel_partials(job, cfg):
@@ -141,7 +178,7 @@ def _cancel_partials(job, cfg):
     root = core.safe_job_download_root(job.get("download_root"), cfg)
     owner = localfiles.read_json(target_dir / localfiles.OWNER)
     if (target_dir.is_dir() and localfiles.safe_path(target_dir, root) and
-            owner.get("job_uuid") == job.get("job_uuid")):
+            localfiles.owns_job(owner, job.get("job_uuid"))):
         return downloads.clear_partials(target_dir)
     return 0
 
@@ -238,21 +275,41 @@ def _wait_download_slot(job_id: int) -> bool:
     return False
 
 
-def _cleanup(job_id: int, drive: str, folder: str) -> tuple[bool, str]:
+def _has_verified_local_episodes(sub_id: int, cfg: dict) -> bool:
+    root = core.download_root_path(cfg)
+    with closing(core.db_connect()) as db:
+        rows = db.execute("SELECT path FROM subscription_files WHERE subscription_id=? AND location='local' AND episode>0",
+                          (int(sub_id),)).fetchall()
+    for row in rows:
+        p = Path(str(row["path"] or ""))
+        try:
+            if p.is_file() and p.stat().st_size > 0 and localfiles.safe_path(p, root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _cleanup(job_id: int, drive: str, folder: str, all_owned: bool = False) -> tuple[bool, str]:
     expected = TEMP_REMOTE_ROOT.rstrip("/") + "/"
     if not folder.startswith(expected) or len(folder) <= len(expected):
         return False, "安全保护：只允许清理本次任务创建的临时转存目录"
     if ".." in folder.split("/") or core.job_canceled(job_id):
         return False, "任务已取消或清理路径不安全"
     job = core.get_transfer_job(job_id)
-    local_path = Path(job.get("local_path") or "") if job else Path()
-    # 单文件下载的 local_path 是文件本身，清单在同级目录；目录下载则直接用目录。
-    manifest_root = local_path.parent if local_path.is_file() else local_path
-    owner = localfiles.read_json(manifest_root / localfiles.OWNER)
-    if (not job or folder != job.get("remote_folder")
-            or not localfiles.verify_manifest(manifest_root)
-            or (owner and owner.get("job_uuid") != job.get("job_uuid"))):
+    if not job or folder != job.get("remote_folder"):
         return False, "文件清单核验失败，已保留网盘文件"
+    if all_owned and job.get("subscription_id"):
+        if not _has_verified_local_episodes(int(job["subscription_id"]), core.load_config()):
+            return False, "本地既有剧集核验失败，已保留网盘文件"
+    else:
+        local_path = Path(job.get("local_path") or "")
+        # 单文件下载的 local_path 是文件本身，清单在同级目录；目录下载则直接用目录。
+        manifest_root = local_path.parent if local_path.is_file() else local_path
+        owner = localfiles.read_json(manifest_root / localfiles.OWNER)
+        if (not localfiles.verify_manifest(manifest_root, job_uuid=str(job.get("job_uuid") or ""))
+                or (owner and not localfiles.owns_job(owner, job.get("job_uuid")))):
+            return False, "文件清单核验失败，已保留网盘文件"
     if core.job_canceled(job_id):
         return False, "任务已取消，已保留网盘文件"
     core.update_transfer_job(job_id, status="cleaning", message="本地文件已核验，正在清理本次网盘转存")
@@ -302,57 +359,95 @@ def run_job(job_id: int) -> None:
     if core.job_canceled(job_id):
         _finalize_canceled_job(job_id, job, cfg)
         return
-    core.update_transfer_job(job_id, status="transferring", progress=2, message="正在转存到 " + job["target_drive"])
-    remote_title = job["title"]
-    remote_root = cfg.get("save_root") or "/快影自动追剧"
     cleanup = bool(job.get("cleanup_requested"))
-    if job["action"] == "download":
-        remote_root = TEMP_REMOTE_ROOT if cleanup else remote_root.rstrip("/") + "/NAS下载"
-        remote_title = f"{job['title']} · {'临时下载' if cleanup else '下载'} {job_id}"
-    remote_cfg = dict(cfg)
-    remote_cfg["save_root"] = remote_root
+    drive_label = core.DRIVE_NAMES.get(job["target_drive"], job["target_drive"])
+    existing_remote = str(job.get("remote_folder") or "").strip()
+    reuse_existing_remote = bool(
+        job["action"] == "download" and existing_remote and str(job.get("cleanup_status") or "") != "done"
+    )
     removed_partials = 0
     try:
-        transfer = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
-        if core.job_canceled(job_id):
-            core.update_transfer_job(job_id, allow_canceled=True, remote_folder=transfer.get("folder") or "")
-            _finalize_canceled_job(job_id, job, cfg)
-            return
-        drive_label = core.DRIVE_NAMES.get(job["target_drive"], job["target_drive"])
-        core.update_transfer_job(job_id, own_url="", own_passcode="",
-            remote_folder=transfer.get("folder") or "", progress=10,
-            message=f"转存完成（已存入{drive_label}网盘）")
-        if job["action"] == "download" and job.get("subscription_id"):
-            # 自动追剧下先转存再按真实目录大小判定；手动下载尊重用户自己的选择，不强制删盘。
-            verdict = _remote_size_verdict(
-                job, downloads.inspect_remote(job["target_drive"], transfer["folder"]))
-            if verdict.get("oversized"):
-                cleanup_error = ""
-                try:
-                    downloads.cleanup_remote(job["target_drive"], transfer["folder"])
-                except Exception as exc:
-                    cleanup_error = f"；删除转存失败：{exc}"
-                core.mark_resource_oversize(job.get("subscription_id"), job.get("source_url") or "")
-                if verdict.get("movie"):
-                    size_text = f"{verdict['bytes'] / 1024 ** 3:.2f}GB"
-                else:
-                    per_ep = verdict.get("per_episode") or verdict["bytes"]
-                    size_text = f"{per_ep / 1024 ** 3:.2f}GB/集（总计 {verdict['bytes'] / 1024 ** 3:.1f}GB）"
-                message = (f"片源过大（{size_text}，{verdict.get('episodes') or verdict.get('files')} "
-                           f"{'部' if verdict.get('movie') else '集'}），已删除转存，继续找下一条{cleanup_error}")
-                core.update_transfer_job(job_id, status="error", progress=8, error=message, message=message)
-                core.log_activity(f"{job['title']}：{message}")
-                core.trigger_run_now()
+        if reuse_existing_remote:
+            # 上次云端转存已成功，仅本地下载中断或失败：直接复用网盘已有目录，绝不二次重复转存。
+            transfer = {"drive": job["target_drive"], "folder": existing_remote, "share_url": "", "passcode": ""}
+        else:
+            core.update_transfer_job(job_id, status="transferring", progress=2, message="正在转存到 " + job["target_drive"])
+            remote_title = job["title"]
+            remote_root = cfg.get("save_root") or "/快影自动追剧"
+            if job["action"] == "download":
+                remote_root = TEMP_REMOTE_ROOT if cleanup else remote_root.rstrip("/") + "/NAS下载"
+                remote_title = f"{job['title']} · {'临时下载' if cleanup else '下载'} {job_id}"
+            remote_cfg = dict(cfg)
+            remote_cfg["save_root"] = remote_root
+            if job["action"] == "download" and job.get("subscription_id") and not _job_is_movie(job):
+                import json
+                sub_id = int(job["subscription_id"])
+                with closing(core.db_connect()) as db:
+                    sub_row = db.execute("SELECT qualities_json,title FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+                    sub_q = json.loads((sub_row["qualities_json"] if sub_row else "") or "[]") if sub_row else []
+                    owned_local = core._owned_triples(db, sub_id, "local")
+                remote_cfg["_filter_spec"] = {
+                    "owned": owned_local,
+                    "qualities": sub_q or list(cfg.get("qualities") or ["1080p"]),
+                    "sub_season": core.subscription_season(sub_row["title"] if sub_row else job["title"]),
+                    "is_movie": False,
+                }
+            transfer = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
+            if core.job_canceled(job_id):
+                core.update_transfer_job(job_id, allow_canceled=True, remote_folder=transfer.get("folder") or "")
+                _finalize_canceled_job(job_id, job, cfg)
                 return
-        if job["action"] == "transfer":
-            _sync_library(job, cfg)
-            core.update_transfer_job(job_id, status="completed", progress=100,
-                                     message=f"转存完成 · 已存入{drive_label}网盘")
-            core.log_activity(f"网页转存成功：{job['title']}")
-            return
-        if not cleanup and job.get("subscription_id"):
-            # 转存只需几十秒：不等后续漫长的本地下载，先把云端已转存集数入库展示。
-            threading.Thread(target=_sync_library, args=(dict(job, id=job_id), cfg), daemon=True).start()
+            if transfer.get("skipped_all_owned"):
+                if job.get("subscription_id") and transfer.get("real_coverage"):
+                    import json
+                    with closing(core.db_connect()) as db:
+                        ver = core.content_version({"coverage": transfer["real_coverage"], "file_count": 0})
+                        sig = core.signature(job["source_pan"], job["source_url"])
+                        db.execute("UPDATE resources SET coverage_json=?,content_version=?,transferred_at=CURRENT_TIMESTAMP "
+                                   "WHERE subscription_id=? AND signature=?",
+                                   (json.dumps(transfer["real_coverage"], ensure_ascii=False), ver,
+                                    int(job["subscription_id"]), sig))
+                        db.commit()
+                msg = "经核对分享目录内剧集本地均已拥有，已跳过重复转存与下载"
+                core.update_transfer_job(job_id, status="completed", progress=100, cleanup_status="not_requested",
+                                         message=msg)
+                core.log_activity(f"{job['title']}：{msg}")
+                return
+            core.update_transfer_job(job_id, own_url="", own_passcode="",
+                remote_folder=transfer.get("folder") or "", progress=10,
+                message=f"转存完成（已存入{drive_label}网盘）")
+            if job["action"] == "download" and job.get("subscription_id"):
+                # 自动追剧下先转存再按真实目录大小判定；手动下载尊重用户自己的选择，不强制删盘。
+                verdict = _remote_size_verdict(
+                    job, downloads.inspect_remote(job["target_drive"], transfer["folder"]))
+                if verdict.get("oversized"):
+                    cleanup_error = ""
+                    try:
+                        downloads.cleanup_remote(job["target_drive"], transfer["folder"])
+                    except Exception as exc:
+                        cleanup_error = f"；删除转存失败：{exc}"
+                    core.mark_resource_oversize(job.get("subscription_id"), job.get("source_url") or "")
+                    if verdict.get("movie"):
+                        size_text = f"{verdict['bytes'] / 1024 ** 3:.2f}GB"
+                    else:
+                        per_ep = verdict.get("per_episode") or verdict["bytes"]
+                        size_text = f"{per_ep / 1024 ** 3:.2f}GB/集（总计 {verdict['bytes'] / 1024 ** 3:.1f}GB）"
+                    message = (f"片源过大（{size_text}，{verdict.get('episodes') or verdict.get('files')} "
+                               f"{'部' if verdict.get('movie') else '集'}），已删除转存，继续找下一条{cleanup_error}")
+                    core.update_transfer_job(job_id, status="error", progress=8, remote_folder="",
+                                             error=message, message=message)
+                    core.log_activity(f"{job['title']}：{message}")
+                    core.trigger_run_now()
+                    return
+            if job["action"] == "transfer":
+                _sync_library(job, cfg, prune_cloud=bool(job.get("subscription_id")))
+                core.update_transfer_job(job_id, status="completed", progress=100,
+                                         message=f"转存完成 · 已存入{drive_label}网盘")
+                core.log_activity(f"网页转存成功：{job['title']}")
+                return
+            if not cleanup and job.get("subscription_id"):
+                # 转存只需几十秒：不等后续漫长的本地下载，先把云端已转存集数入库展示。
+                threading.Thread(target=_sync_library, args=(dict(job, id=job_id), cfg), daemon=True).start()
         if core.job_canceled(job_id):
             _finalize_canceled_job(job_id, job, cfg)
             return
@@ -369,6 +464,9 @@ def run_job(job_id: int) -> None:
             local = downloads.download_remote(job["target_drive"], transfer["folder"], root,
                                               f"{job['title']} {job.get('quality') or ''}".strip(),
                                               lambda d, t, c: _progress(job_id, d, t, c, transferred=True))
+            # 释放全局下载锁前先把刚落盘的集数对账进 subscription_files，防止下一个排队任务重复下载同集。
+            if local and Path(str(local.get("path") or "")).exists():
+                _reconcile_local_fast(job, cfg)
         except Exception:
             if core.job_canceled(job_id):
                 try:
@@ -378,23 +476,29 @@ def run_job(job_id: int) -> None:
             raise
         finally:
             downloads.DOWNLOAD_LOCK.release()
-        if not local.get("files") or not Path(local["path"]).is_dir():
+        all_owned = bool(local.get("all_owned"))
+        if (not all_owned and not local.get("files")) or not Path(local["path"]).is_dir():
             raise RuntimeError("下载结果为空，已保留网盘文件")
         if core.job_canceled(job_id):
             _finalize_canceled_job(job_id, job, cfg, removed_partials)
             return
         core.update_transfer_job(job_id, local_path=local["path"], progress=100,
-            downloaded_bytes=local.get("bytes") or 0, message="本地文件下载并核验完成")
-        _sync_library(job, cfg)
+            downloaded_bytes=local.get("bytes") or 0,
+            message=("本地已有全部剧集，无需重复下载" if all_owned else "本地文件下载并核验完成"))
+        _sync_library(job, cfg, prune_cloud=bool(not cleanup and job.get("subscription_id")))
         cleanup_ok = None
         cleanup_message = "网盘转存已保留"
         if cleanup:
-            cleanup_ok, cleanup_message = _cleanup(job_id, job["target_drive"], transfer["folder"])
+            cleanup_ok, cleanup_message = _cleanup(job_id, job["target_drive"], transfer["folder"],
+                                                   all_owned=all_owned)
             core.update_transfer_job(job_id, cleanup_status="done" if cleanup_ok else "failed")
-        message = f"下载完成：{local['files']} 个文件。{cleanup_message}"
+        if all_owned:
+            message = f"本地已有全部 {local.get('skipped_files') or 0} 集，已跳过重复下载。{cleanup_message}"
+        else:
+            message = f"下载完成：{local['files']} 个文件。{cleanup_message}"
         core.update_transfer_job(job_id, status="completed", progress=100, error="" if cleanup_ok is not False else cleanup_message,
             message=message)
-        core.log_activity(f"网页下载成功：{job['title']}，{local['files']} 个文件；{cleanup_message}")
+        core.log_activity(f"网页下载成功：{job['title']}，{local.get('files') or 0} 个新增文件；{cleanup_message}")
     except Exception as exc:
         message = str(exc)
         if core.job_canceled(job_id) or "任务已取消" in message:
@@ -402,8 +506,11 @@ def run_job(job_id: int) -> None:
             return
         core.update_transfer_job(job_id, status="error", error=message, message=message)
         core.log_activity(f"网页任务失败：{job['title']}，{message}")
-        # 自动追剧提交的下载失败：撤销已处理标记，下一轮巡检重新尝试。
-        if not core.job_canceled(job_id):
+        # 只有网盘尚未转存成功（或临时目录已清理）时才释放链接标记；
+        # 已转存到网盘的保留标记，下次巡检直接从已有 remote_folder 续下，不重复转存。
+        latest = core.get_transfer_job(job_id) or {}
+        has_remote = bool(str(latest.get("remote_folder") or "").strip()) and str(latest.get("cleanup_status") or "") != "done"
+        if not core.job_canceled(job_id) and not has_remote:
             core.release_subscription_resource(job.get("subscription_id"), job.get("source_url") or "")
 
 
@@ -476,6 +583,8 @@ def run_fetch(job_id: int) -> None:
             local = downloads.download_any(job["target_drive"], job["source_url"],
                                            str(job.get("quality") or "") or "file", root, job["title"],
                                            lambda d, t, c: _progress(job_id, d, t, c))
+            if local and Path(str(local.get("path") or "")).exists():
+                _reconcile_local_fast(job, cfg)
         except Exception:
             if core.job_canceled(job_id):
                 try:
@@ -488,12 +597,16 @@ def run_fetch(job_id: int) -> None:
         if core.job_canceled(job_id):
             _finalize_canceled_job(job_id, job, cfg, removed_partials)
             return
+        if local.get("all_owned"):
+            msg = f"本地已有全部 {local.get('skipped_files') or 0} 集，已跳过重复下载"
+        else:
+            msg = f"已下载到 NAS：{local['files']} 个文件"
         core.update_transfer_job(job_id, local_path=local["path"], progress=100,
             downloaded_bytes=local.get("bytes") or 0,
-            message=f"已下载到 NAS：{local['files']} 个文件")
+            message=msg)
         _sync_library(job, cfg)
         core.update_transfer_job(job_id, status="completed", progress=100)
-        core.log_activity(f"已从网盘下载到 NAS：{job['title']}，{local['files']} 个文件")
+        core.log_activity(f"已从网盘下载到 NAS：{job['title']}，{local.get('files') or 0} 个新增文件")
     except Exception as exc:
         message = str(exc)
         if core.job_canceled(job_id) or "任务已取消" in message:
@@ -576,6 +689,52 @@ def cancel_job(job_id: int) -> dict:
     return core.get_transfer_job(job_id) or job
 
 
+def _requeue_existing_remote_download(job: dict) -> dict | None:
+    """复用已完成网盘转存（remote_folder 仍在）的失败任务直接续下，不再重复转存分享。"""
+    job_id = int(job["id"])
+    with core.JOB_SUBMIT_LOCK, closing(core.db_connect()) as db:
+        cur = db.execute("SELECT * FROM transfer_jobs WHERE id=? AND job_uuid=? AND status='error'",
+                         (job_id, job["job_uuid"])).fetchone()
+        if not cur:
+            return None
+        if cur["task_key"]:
+            active_same = db.execute(
+                """SELECT * FROM transfer_jobs WHERE task_key=? AND status IN
+                   ('queued','transferring','downloading','cleaning')""",
+                (cur["task_key"],),
+            ).fetchone()
+            if active_same:
+                return dict(active_same, duplicate=True)
+        db.execute(
+            """UPDATE transfer_jobs SET status='queued',cancel_requested=0,worker_id='',
+               error='',message='复用已转存网盘目录，重新排队下载',updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND job_uuid=? AND status='error'""",
+            (job_id, job["job_uuid"]),
+        )
+    threading.Thread(target=run_job, args=(job_id,), daemon=True).start()
+    return core.get_transfer_job(job_id)
+
+
+def resume_interrupted_subscription_downloads(sub_id: int) -> int:
+    """自动追剧巡检恢复：已转存到网盘但本地下载中断的任务，直接从原 remote_folder 续下。"""
+    if not sub_id:
+        return 0
+    with closing(core.db_connect()) as db:
+        rows = db.execute(
+            """SELECT * FROM transfer_jobs WHERE subscription_id=? AND action='download'
+               AND status='error' AND cancel_requested=0 AND remote_folder<>''
+               AND cleanup_status<>'done' AND error NOT LIKE '%片源过大%'
+               ORDER BY id ASC LIMIT 5""",
+            (int(sub_id),),
+        ).fetchall()
+    resumed = 0
+    for row in rows:
+        requeued = _requeue_existing_remote_download(dict(row))
+        if requeued and not requeued.get("duplicate"):
+            resumed += 1
+    return resumed
+
+
 def retry_job(job_id: int) -> dict:
     job = core.get_transfer_job(job_id)
     if not job or job.get("status") != "error":
@@ -583,6 +742,12 @@ def retry_job(job_id: int) -> dict:
     if job["action"] == "fetch":
         return start_fetch(job["target_drive"], job["source_url"], job["quality"], job["title"],
                            job["download_root"], job.get("subscription_id"))
+    if (job["action"] == "download" and str(job.get("remote_folder") or "").strip()
+            and str(job.get("cleanup_status") or "") != "done"
+            and "片源过大" not in str(job.get("error") or "")):
+        requeued = _requeue_existing_remote_download(job)
+        if requeued:
+            return requeued
     return start_job(_candidate(job), job["title"], job["action"], job["target_drive"],
                      bool(job["cleanup_requested"]), job["download_root"], job.get("subscription_id"))
 
@@ -597,7 +762,7 @@ def retry_cleanup(job_id: int) -> dict:
         raise ValueError("该任务无需清理")
     local_path = Path(job["local_path"])
     manifest_root = local_path.parent if local_path.is_file() else local_path
-    if not localfiles.verify_manifest(manifest_root):
+    if not localfiles.verify_manifest(manifest_root, job_uuid=str(job.get("job_uuid") or "")):
         raise ValueError("本地文件清单核验失败，不能清理网盘")
     def worker():
         lock = _job_lock(job_id)

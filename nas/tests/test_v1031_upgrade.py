@@ -92,7 +92,7 @@ class UpgradeAndVersionTests(V1030Base):
         row = db.execute("SELECT job_uuid FROM transfer_jobs WHERE id=?", (job_id,)).fetchone()
         version = db.execute("PRAGMA user_version").fetchone()[0]
         db.close()
-        self.assertEqual(version, 5)
+        self.assertEqual(version, core._SCHEMA_VERSION)
         self.assertTrue(row[0])
 
     def test_mcp_reports_current_version(self):

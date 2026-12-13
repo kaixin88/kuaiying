@@ -31,16 +31,48 @@ def set_job(job: dict | None) -> None:
     _context.job = job
 
 
-def _destination(root: Path, title: str) -> Path:
-    # Claim the name atomically even when an API is called outside the queue.
-    while True:
-        destination = fresh_destination(root, title)
-        try:
-            destination.mkdir(parents=True)
-            break
-        except FileExistsError:
-            continue
+def _active_sub_id() -> int:
     job = getattr(_context, "job", None)
+    if job and job.get("action") in ("download", "fetch"):
+        return int(job.get("subscription_id") or 0)
+    return 0
+
+
+def _find_subscription_dir(root: Path, title: str, sub_id: int) -> Path | None:
+    """追剧增量下载归口同一主目录，避免每更一集生成 (2)/(3)/(20) 碎片文件夹。"""
+    if sub_id <= 0 or not root.is_dir():
+        return None
+    try:
+        for path in sorted(root.iterdir(), key=lambda p: p.name):
+            if not path.is_dir() or not localfiles.safe_path(path, root):
+                continue
+            owner = localfiles.read_json(path / localfiles.OWNER)
+            if (owner.get("app") == "kuaiying" and owner.get("kind") == "download"
+                    and int(owner.get("subscription_id") or 0) == sub_id):
+                return path
+        legacy = root / safe_filename(title)
+        if legacy.is_dir() and localfiles.safe_path(legacy, root):
+            owner = localfiles.read_json(legacy / localfiles.OWNER)
+            if not owner:
+                return legacy
+    except OSError:
+        return None
+    return None
+
+
+def _destination(root: Path, title: str) -> Path:
+    job = getattr(_context, "job", None)
+    sub_id = _active_sub_id()
+    destination = _find_subscription_dir(root, title, sub_id) if sub_id else None
+    if destination is None:
+        # Claim the name atomically even when an API is called outside the queue.
+        while True:
+            destination = fresh_destination(root, title)
+            try:
+                destination.mkdir(parents=True)
+                break
+            except FileExistsError:
+                continue
     if job:
         localfiles.mark(destination, job)
         core.update_transfer_job(job["id"], local_path=str(destination))
@@ -131,17 +163,19 @@ def _quark_collect(client: QuarkClient, folder_id: str, prefix: str = "") -> lis
     return result
 
 
-def _filter_subscription_files(files: list[dict]) -> tuple[list[dict], dict | None]:
-    """追剧增量下载过滤：剔除推广快捷方式、未勾选的 4K 子目录以及本地已落盘的旧集数。"""
+def _filter_subscription_files(files: list[dict], root: Path | None = None,
+                               title: str = "") -> tuple[list[dict], dict | None]:
+    """追剧增量下载过滤：剔除推广快捷方式、未勾选的 4K 子目录以及本地已落盘的旧集数（含综艺上/下集）。"""
     if not files:
         return files, None
     non_junk = [x for x in files if Path(x["relative"]).suffix.lower() not in {".url", ".lnk"}]
     if non_junk:
         files = non_junk
-    job = getattr(_context, "job", None)
-    sub_id = int(job.get("subscription_id") or 0) if job and job.get("action") == "download" else 0
+    sub_id = _active_sub_id()
     if not sub_id:
         return files, None
+    cfg = load_config()
+    eff_root = root.resolve() if root else core.download_root_path(cfg)
     try:
         db = core.db_connect()
         try:
@@ -153,16 +187,9 @@ def _filter_subscription_files(files: list[dict]) -> tuple[list[dict], dict | No
                 qualities = json.loads(sub_dict.get("qualities_json") or "[]")
             except json.JSONDecodeError:
                 qualities = []
-            wanted = qualities or list(load_config().get("qualities") or ["1080p"])
-            # 合集分享里同时有 4K 与 1080P 子目录时，若用户没选 4K，只保留非 4K 文件。
-            allowed_q = [
-                x for x in files
-                if not core.is_higher_unselected_quality(core.quality_of(x["relative"]), wanted)
-            ]
-            if any(Path(x["relative"]).suffix.lower() in core.maintenance.MEDIA_EXTS for x in allowed_q):
-                files = allowed_q
+            wanted = qualities or list(cfg.get("qualities") or ["1080p"])
             rows = db.execute(
-                """SELECT season,episode,path FROM subscription_files
+                """SELECT season,episode,name,path FROM subscription_files
                    WHERE subscription_id=? AND location='local' AND episode>0""",
                 (sub_id,),
             ).fetchall()
@@ -170,36 +197,84 @@ def _filter_subscription_files(files: list[dict]) -> tuple[list[dict], dict | No
             db.close()
     except Exception:
         return files, None
-    owned_eps: set[tuple[int, int]] = set()
+    owned_triples: list[list] = []
+    seen_triples: set[tuple[int, int, str]] = set()
     existing_dir: Path | None = None
     for row in rows:
         p = Path(str(row["path"] or ""))
         try:
             if p.is_file() and p.stat().st_size > 0:
-                owned_eps.add((int(row["season"] or 1), int(row["episode"])))
-                if existing_dir is None and p.parent.is_dir():
-                    existing_dir = p.parent
+                triple = (int(row["season"] or 1), int(row["episode"]),
+                          core.maintenance._part(str(row["name"] or p.name)))
+                if triple not in seen_triples:
+                    seen_triples.add(triple)
+                    owned_triples.append([triple[0], triple[1], triple[2]])
+                if existing_dir is None:
+                    existing_dir = localfiles.find_manifest_root(p, eff_root) or (
+                        p.parent if p.parent.is_dir() else None)
         except OSError:
             continue
-    if not owned_eps:
-        return files, None
-    needed = []
-    skipped_media = 0
-    for item in files:
-        name = Path(item["relative"]).name
-        ext = Path(name).suffix.lower()
-        ep = core.maintenance._episode(name)
-        if ep and not core.maintenance._part(name):
-            season = ep[0] if ep[2] else (core.maintenance._season_hint(item["relative"]) or ep[0])
-            if (int(season), int(ep[1])) in owned_eps:
-                if ext in core.maintenance.MEDIA_EXTS:
-                    skipped_media += 1
+    # 磁盘实时兜底扫描：防止前一个任务刚落盘还未完成入库，或用户手工拷入的旧集被重复下载。
+    try:
+        import library
+        for disk_row in library._scan_local(sub_dict, cfg):
+            ep_no = int(disk_row.get("episode") or 0)
+            if ep_no <= 0 or int(disk_row.get("size") or 0) <= 0:
                 continue
-        needed.append(item)
-    has_media_left = any(Path(x["relative"]).suffix.lower() in core.maintenance.MEDIA_EXTS for x in needed)
-    if not has_media_left and skipped_media > 0 and existing_dir and localfiles.verify_manifest(existing_dir):
-        return [], {"path": str(existing_dir), "files": skipped_media, "bytes": 0}
-    return (needed if has_media_left else files), None
+            triple = (int(disk_row.get("season") or 1), ep_no,
+                      core.maintenance._part(str(disk_row.get("name") or "")))
+            if triple not in seen_triples:
+                seen_triples.add(triple)
+                owned_triples.append([triple[0], triple[1], triple[2]])
+            if existing_dir is None:
+                dp = Path(str(disk_row.get("path") or ""))
+                existing_dir = localfiles.find_manifest_root(dp, eff_root) or (
+                    dp.parent if dp.parent.is_dir() else None)
+    except Exception:
+        pass
+    needed, meta = core.filter_share_entries(files, {
+        "owned": owned_triples,
+        "qualities": wanted,
+        "sub_season": core.subscription_season(sub_dict.get("title") or ""),
+        "is_movie": False,
+    })
+    if meta.get("all_owned"):
+        # 本次转存目录中的所有剧集在本地均已存在：绝不因为子目录无独立 manifest 而退回全量重下！
+        dest = existing_dir or _find_subscription_dir(eff_root, title or sub_dict["title"], sub_id)
+        if dest is None:
+            dest = eff_root / safe_filename(title or sub_dict["title"])
+            dest.mkdir(parents=True, exist_ok=True)
+        return [], {"path": str(dest), "files": 0,
+                    "skipped_files": int(meta.get("skipped_media") or 0),
+                    "bytes": 0, "all_owned": True}
+    return needed, None
+
+
+def _prepare_target(destination: Path, item: dict, sub_id: int, strict_manual: bool = True) -> tuple[Path | None, dict | None]:
+    """同剧复用单目录时：已有同大小文件直接跳过网络下载；已有海报等附件不重复覆盖；同路径不同体积视频自动分流命名。"""
+    import hashlib
+    target = destination.joinpath(*item["relative"].split("/"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        return target, item
+    if not sub_id:
+        if strict_manual:
+            raise RuntimeError("本地目标已存在，拒绝覆盖：" + item["relative"])
+        return target, item
+    if target.is_file():
+        expected = int(item.get("size") or 0)
+        actual = target.stat().st_size
+        if expected > 0 and actual == expected:
+            return None, item
+        ext = Path(target.name).suffix.lower()
+        if ext not in core.maintenance.MEDIA_EXTS:
+            return None, None
+        digest = hashlib.sha256(str(item.get("id") or item["relative"]).encode()).hexdigest()[:8]
+        parts = item["relative"].split("/")
+        parts[-1] = f"{target.stem}~{digest}{ext}"
+        renamed = dict(item, relative="/".join(parts))
+        return destination.joinpath(*parts), renamed
+    raise RuntimeError("本地目标路径为目录，拒绝覆盖：" + item["relative"])
 
 
 def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dict:
@@ -218,34 +293,44 @@ def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dic
         time.sleep(5)
     if not files:
         raise RuntimeError("转存目录里没有可下载文件")
-    files, shortcut = _filter_subscription_files(files)
+    files, shortcut = _filter_subscription_files(files, root, title)
     if shortcut is not None:
         return shortcut
+    sub_id = _active_sub_id()
+    job = getattr(_context, "job", None)
     destination = _destination(root, title)
     total = sum(x["size"] for x in files)
     done = 0
     threads = _download_threads()
+    manifest_files = []
     for item in files:
         job = getattr(_context, "job", None)
         if job and core.job_canceled(job["id"]):
             raise RuntimeError("任务已取消")
-        target = destination.joinpath(*item["relative"].split("/"))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            raise RuntimeError("本地目标已存在，拒绝覆盖：" + item["relative"])
+        target, recorded = _prepare_target(destination, item, sub_id, strict_manual=True)
+        if target is None:
+            if recorded is not None:
+                done += int(recorded.get("size") or 0)
+                manifest_files.append(recorded)
+            continue
         part = target.with_name(target.name + ".part")
         if progress:
-            progress(done, total, item["relative"])
-        client.download_file(item["id"], str(part), threads=threads, known_size=item["size"],
-            progress=(lambda written, base=done, name=item["relative"]: progress(base + written, total, name)) if progress else None)
+            progress(done, total, recorded["relative"])
+        client.download_file(recorded["id"], str(part), threads=threads, known_size=recorded["size"],
+            progress=(lambda written, base=done, name=recorded["relative"]: progress(base + written, total, name)) if progress else None)
         actual = part.stat().st_size
-        if actual != item["size"]:
-            raise RuntimeError(f"文件大小校验失败：{item['relative']}（{actual}/{item['size']}）")
+        if actual != recorded["size"]:
+            raise RuntimeError(f"文件大小校验失败：{recorded['relative']}（{actual}/{recorded['size']}）")
         part.replace(target)
         done += actual
+        manifest_files.append(recorded)
         if progress:
-            progress(done, total, item["relative"])
-    return localfiles.save_manifest(destination, files)
+            progress(done, total, recorded["relative"])
+    if not manifest_files:
+        return {"path": str(destination), "files": 0, "skipped_files": len(files), "bytes": 0, "all_owned": True}
+    return localfiles.save_manifest(destination, manifest_files,
+                                    job_uuid=str(job.get("job_uuid") or "") if job else "",
+                                    merge=bool(sub_id))
 
 
 def _cleanup_quark(remote_folder: str) -> None:
@@ -287,31 +372,43 @@ def _download_baidu(remote_folder: str, root: Path, title: str, progress) -> dic
     files = _baidu_collect(client, remote_folder)
     if not files:
         raise RuntimeError("转存目录里没有可下载文件")
-    files, shortcut = _filter_subscription_files(files)
+    files, shortcut = _filter_subscription_files(files, root, title)
     if shortcut is not None:
         return shortcut
+    sub_id = _active_sub_id()
+    job = getattr(_context, "job", None)
     destination = _destination(root, title)
     total = sum(x["size"] for x in files)
     done = 0
+    manifest_files = []
     for item in files:
         job = getattr(_context, "job", None)
         if job and core.job_canceled(job["id"]):
             raise RuntimeError("任务已取消")
-        target = destination.joinpath(*item["relative"].split("/"))
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target, recorded = _prepare_target(destination, item, sub_id, strict_manual=False)
+        if target is None:
+            if recorded is not None:
+                done += int(recorded.get("size") or 0)
+                manifest_files.append(recorded)
+            continue
         part = target.with_name(target.name + ".part")
         if progress:
-            progress(done, total, item["relative"])
-        _baidu_write(client, item["url"], part, item["size"],
-                     (lambda n, base=done, name=item["relative"]: progress(base + n, total, name)) if progress else None)
+            progress(done, total, recorded["relative"])
+        _baidu_write(client, recorded["url"], part, recorded["size"],
+                     (lambda n, base=done, name=recorded["relative"]: progress(base + n, total, name)) if progress else None)
         actual = part.stat().st_size
-        if actual != item["size"]:
-            raise RuntimeError(f"文件大小校验失败：{item['relative']}（{actual}/{item['size']}）")
+        if actual != recorded["size"]:
+            raise RuntimeError(f"文件大小校验失败：{recorded['relative']}（{actual}/{recorded['size']}）")
         part.replace(target)
         done += actual
+        manifest_files.append(recorded)
         if progress:
-            progress(done, total, item["relative"])
-    return localfiles.save_manifest(destination, files)
+            progress(done, total, recorded["relative"])
+    if not manifest_files:
+        return {"path": str(destination), "files": 0, "skipped_files": len(files), "bytes": 0, "all_owned": True}
+    return localfiles.save_manifest(destination, manifest_files,
+                                    job_uuid=str(job.get("job_uuid") or "") if job else "",
+                                    merge=bool(sub_id))
 
 
 def _baidu_parallel_write(client, url: str, part: Path, expected: int, progress=None) -> bool:
@@ -449,6 +546,20 @@ def _cleanup_baidu(remote_folder: str) -> None:
         raise RuntimeError("百度清理失败：" + str(result))
 
 
+def _guangya_collect(folder_id: str, prefix: str = "", depth: int = 0) -> list[dict]:
+    if depth > 5:
+        return []
+    result = []
+    entries = list(gy_share.list_folder(folder_id))
+    for item, name in localfiles.allocate_names(entries, "name", "id"):
+        relative = f"{prefix}/{name}" if prefix else name
+        if item.get("type") == "directory":
+            result.extend(_guangya_collect(str(item["id"]), relative, depth + 1))
+        elif item.get("type") == "file" and item.get("id"):
+            result.append({"id": str(item["id"]), "relative": relative, "size": int(item.get("size") or 0)})
+    return result
+
+
 def _download_guangya(remote_folder: str, root: Path, title: str, progress) -> dict:
     parent = ""
     for part in [x for x in remote_folder.split("/") if x]:
@@ -457,10 +568,51 @@ def _download_guangya(remote_folder: str, root: Path, title: str, progress) -> d
             raise RuntimeError("光鸭转存目录不存在：" + remote_folder)
     if not parent:
         raise RuntimeError("拒绝操作光鸭根目录")
-    destination = fresh_destination(root, title)
+    sub_id = _active_sub_id()
+    job = getattr(_context, "job", None)
+    if sub_id:
+        try:
+            remote_files = _guangya_collect(parent)
+        except Exception:
+            remote_files = []
+        if remote_files:
+            needed, shortcut = _filter_subscription_files(remote_files, root, title)
+            if shortcut is not None:
+                return shortcut
+            if len(needed) < len(remote_files):
+                destination = _destination(root, title)
+                staging = root / ("." + safe_filename(title) + "-" + uuid.uuid4().hex[:8])
+                staging.mkdir(parents=True)
+                if job:
+                    localfiles.mark(staging, job, "staging")
+                ops = [{"id": f"dl-{i}", "type": "download", "remote_id": x["id"],
+                        "local_dir": str(staging)} for i, x in enumerate(needed)]
+                _, items = gy_share.run_ops(ops, scene="download", wait=7200)
+                if not any(x.get("state") == "SUCCEEDED" for x in items):
+                    raise RuntimeError("光鸭增量下载未完成，本地临时目录已保留供排查：" + str(staging))
+                moved_manifest = []
+                for item in needed:
+                    fname = Path(item["relative"]).name
+                    cand = next((p for p in staging.rglob("*") if p.is_file() and p.name == fname), None)
+                    if not cand:
+                        continue
+                    target, recorded = _prepare_target(destination, {"id": item["id"], "relative": fname,
+                                                                     "size": cand.stat().st_size},
+                                                       sub_id, strict_manual=False)
+                    if target is not None and recorded is not None:
+                        shutil.move(str(cand), str(target))
+                        moved_manifest.append(recorded)
+                    elif recorded is not None:
+                        moved_manifest.append(recorded)
+                shutil.rmtree(staging, ignore_errors=True)
+                if not moved_manifest:
+                    return {"path": str(destination), "files": 0, "skipped_files": len(needed), "bytes": 0, "all_owned": True}
+                return localfiles.save_manifest(destination, moved_manifest,
+                                                job_uuid=str(job.get("job_uuid") or "") if job else "",
+                                                merge=True)
+    destination = (_find_subscription_dir(root, title, sub_id) if sub_id else None) or fresh_destination(root, title)
     staging = root / ("." + safe_filename(title) + "-" + uuid.uuid4().hex[:8])
     staging.mkdir(parents=True)
-    job = getattr(_context, "job", None)
     if job:
         localfiles.mark(staging, job, "staging")
         core.update_transfer_job(job["id"], local_path=str(staging))
@@ -475,7 +627,19 @@ def _download_guangya(remote_folder: str, root: Path, title: str, progress) -> d
         raise RuntimeError("光鸭下载未完成，本地临时目录已保留供排查：" + str(staging))
     entries = [x for x in staging.iterdir() if x.name != localfiles.OWNER]
     source = entries[0] if len(entries) == 1 else staging
-    if source.is_dir():
+    if destination.exists():
+        # 复用已有追剧主目录：逐个合并新文件，不覆盖已有完整剧集。
+        src_root = source if source.is_dir() else staging
+        for f in src_root.rglob("*"):
+            if not f.is_file() or f.name in (localfiles.OWNER, localfiles.MANIFEST) or f.name.endswith(".part"):
+                continue
+            rel = str(f.relative_to(src_root)).replace("\\", "/")
+            dst = destination.joinpath(*rel.split("/"))
+            if dst.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(dst))
+    elif source.is_dir():
         shutil.move(str(source), str(destination))
     else:
         destination.mkdir()
@@ -524,8 +688,17 @@ def _download_quark_one(remote_path: str, root: Path, title: str, progress) -> d
     if kind == "dir":
         return _download_quark(remote_path, root, title, progress)
     name = safe_filename(Path(str(remote_path).replace("\\", "/")).name or "未命名")
+    sub_id = _active_sub_id()
+    job = getattr(_context, "job", None)
     destination = _destination(root, title or Path(name).stem)
     target = destination / name
+    if sub_id and target.is_file() and target.stat().st_size > 0:
+        size = target.stat().st_size
+        result = localfiles.save_manifest(destination, [{"id": fid, "relative": name, "size": size}],
+                                          job_uuid=str(job.get("job_uuid") or "") if job else "",
+                                          merge=True)
+        result["path"] = str(target)
+        return result
     part = target.with_name(target.name + ".part")
     expected = {"total": 0}
 
@@ -545,7 +718,9 @@ def _download_quark_one(remote_path: str, root: Path, title: str, progress) -> d
     size = target.stat().st_size
     if progress:
         progress(size, size, name)
-    result = localfiles.save_manifest(destination, [{"id": fid, "relative": name, "size": size}])
+    result = localfiles.save_manifest(destination, [{"id": fid, "relative": name, "size": size}],
+                                      job_uuid=str(job.get("job_uuid") or "") if job else "",
+                                      merge=bool(sub_id))
     result["path"] = str(target)
     return result
 
@@ -574,22 +749,32 @@ def _download_baidu_one(remote_path: str, root: Path, title: str, progress) -> d
     if kind == "dir":
         return _download_baidu(remote_path, root, title, progress)
     name = safe_filename(info.get("server_filename") or "未命名")
+    expected = int(info.get("size") or 0)
+    sub_id = _active_sub_id()
+    job = getattr(_context, "job", None)
     destination = _destination(root, title or Path(name).stem)
     target = destination / name
+    if sub_id and target.is_file() and target.stat().st_size > 0 and (not expected or target.stat().st_size == expected):
+        size = target.stat().st_size
+        result = localfiles.save_manifest(destination, [{"id": info.get("fs_id") or remote_path,
+            "relative": name, "size": size}],
+            job_uuid=str(job.get("job_uuid") or "") if job else "", merge=True)
+        result["path"] = str(target)
+        return result
     part = target.with_name(target.name + ".part")
     if progress:
         progress(0, 0, name)
-    _baidu_write(client, info["dlink"], part, int(info.get("size") or 0),
-                 (lambda n: progress(n, int(info.get("size") or 0), name)) if progress else None)
+    _baidu_write(client, info["dlink"], part, expected,
+                 (lambda n: progress(n, expected, name)) if progress else None)
     size = part.stat().st_size
-    expected = int(info.get("size") or 0)
     if expected and size != expected:
         raise RuntimeError(f"文件大小校验失败：{name}（{size}/{expected}）")
     part.replace(target)
     if progress:
         progress(size, expected or size, name)
     result = localfiles.save_manifest(destination, [{"id": info.get("fs_id") or remote_path,
-        "relative": name, "size": expected}])
+        "relative": name, "size": expected}],
+        job_uuid=str(job.get("job_uuid") or "") if job else "", merge=bool(sub_id))
     result["path"] = str(target)
     return result
 

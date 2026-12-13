@@ -44,9 +44,34 @@ def read_json(path: Path) -> dict:
 
 
 def mark(path: Path, job: dict, kind="download") -> None:
+    existing = read_json(path / OWNER)
+    uuids = list(existing.get("job_uuids") or []) if existing.get("app") == "kuaiying" else []
+    old_uuid = str(existing.get("job_uuid") or "").strip()
+    if old_uuid and old_uuid not in uuids:
+        uuids.append(old_uuid)
+    new_uuid = str(job.get("job_uuid") or "").strip()
+    if new_uuid and new_uuid not in uuids:
+        uuids.append(new_uuid)
     core.atomic_json(path / OWNER, {"app": "kuaiying", "kind": kind,
-        "job_id": job.get("id"), "job_uuid": job.get("job_uuid") or "",
+        "job_id": job.get("id"), "job_uuid": new_uuid,
+        "job_uuids": uuids[-100:],
         "subscription_id": job.get("subscription_id"), "title": job.get("title") or ""})
+
+
+def owns_job(owner: dict, job_uuid: str | None) -> bool:
+    target = str(job_uuid or "").strip()
+    if not target or not isinstance(owner, dict):
+        return False
+    return owner.get("job_uuid") == target or target in (owner.get("job_uuids") or [])
+
+
+def find_manifest_root(path: Path, allowed_root: Path) -> Path | None:
+    cur = path.parent if path.is_file() else path
+    while safe_path(cur, allowed_root):
+        if (cur / MANIFEST).is_file() or (cur / OWNER).is_file():
+            return cur
+        cur = cur.parent
+    return None
 
 
 def legacy_name(name: str, title: str) -> bool:
@@ -103,8 +128,9 @@ def fingerprint(path: Path) -> str:
     return "sample256:" + value.hexdigest()
 
 
-def save_manifest(destination: Path, files: list[dict]) -> dict:
+def save_manifest(destination: Path, files: list[dict], job_uuid: str = "", merge: bool = False) -> dict:
     rows, total, used, identities = [], 0, set(), set()
+    tag_uuid = str(job_uuid or "").strip()
     for item in files:
         relative = str(item["relative"])
         target = destination.joinpath(*relative.split("/"))
@@ -119,20 +145,46 @@ def save_manifest(destination: Path, files: list[dict]) -> dict:
         expected = item.get("size")
         if expected is not None and int(expected) != size:
             raise RuntimeError("下载文件大小与远端清单不一致：" + relative)
-        rows.append({"id": identity, "relative": relative, "size": size,
-                     "mtime_ns": stat.st_mtime_ns, "sha256": fingerprint(target)})
+        entry = {"id": identity, "relative": relative, "size": size,
+                 "mtime_ns": stat.st_mtime_ns, "sha256": fingerprint(target)}
+        if tag_uuid:
+            entry["job_uuid"] = tag_uuid
+        rows.append(entry)
         total += size
     if not rows:
         raise RuntimeError("下载结果为空，已保留网盘文件")
-    core.atomic_json(destination / MANIFEST, {"version": 1, "verified": True, "files": rows})
+    persisted = list(rows)
+    if merge:
+        old_data = read_json(destination / MANIFEST)
+        kept = []
+        for old in (old_data.get("files") or []):
+            try:
+                rel = str(old["relative"])
+                ident = str(old["id"])
+                old_target = destination.joinpath(*rel.split("/"))
+                if (rel.casefold() in used or ident in identities
+                        or not safe_path(old_target, destination) or not old_target.is_file()):
+                    continue
+                used.add(rel.casefold())
+                identities.add(ident)
+                kept.append(old)
+            except (KeyError, TypeError, OSError):
+                continue
+        persisted = kept + rows
+    core.atomic_json(destination / MANIFEST, {"version": 1, "verified": True, "files": persisted})
     return {"path": str(destination), "files": len(rows), "bytes": total, "verified": True}
 
 
-def verify_manifest(destination: Path) -> bool:
+def verify_manifest(destination: Path, job_uuid: str = "") -> bool:
     data = read_json(destination / MANIFEST)
     files = data.get("files") or []
     if not data.get("verified") or not files:
         return False
+    target_uuid = str(job_uuid or "").strip()
+    if target_uuid and any(x.get("job_uuid") for x in files if isinstance(x, dict)):
+        scoped = [x for x in files if isinstance(x, dict) and x.get("job_uuid") == target_uuid]
+        if scoped:
+            files = scoped
     used, identities = set(), set()
     try:
         for item in files:
@@ -147,10 +199,6 @@ def verify_manifest(destination: Path) -> bool:
             stat = target.stat()
             if stat.st_size != item["size"]:
                 return False
-            # 下载完成时记录的 mtime 没变，就不必把几十 GB 视频再读一遍；
-            # 有任何改动（包括同大小改写）都会回到指纹/哈希校验。
-            if item.get("mtime_ns") is not None and stat.st_mtime_ns == item["mtime_ns"]:
-                continue
             expected_hash = str(item["sha256"])
             actual_hash = fingerprint(target) if expected_hash.startswith("sample256:") else digest(target)
             if actual_hash != expected_hash:

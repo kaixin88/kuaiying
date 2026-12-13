@@ -235,13 +235,13 @@ $('searchForm').onsubmit=async e=>{
         searchResults=mergeResourceResults(quick.results,searchResults);
         if(!fullDone){
           resourceSearchState='partial_searching';
-          setLoading(`已先找到 ${quick.results.length} 条快搜片源，正在继续检索更多渠道…`);
+          setLoading(`已先找到 ${quick.results.length} 条片源，正在继续检索更多渠道…`);
         }
         buildFilters();renderResults();
       }
     }).catch(()=>{
       if(seq!==searchSeq)return;
-      if(!fullDone)setLoading('快搜暂未返回，正在查找更多片源…');
+      if(!fullDone)setLoading('正在查找并校验更多片源…');
     });
     const fullReq=api('/api/search/resources',{method:'POST',body:{title}}).then(res=>{
       if(seq!==searchSeq)return;
@@ -353,7 +353,7 @@ function mergeResourceResults(){
     const limit=eps>1?1.5*1024**3*eps:4*1024**3;
     return size<=limit?0:1;
   };
-  if(!allMode)out.sort((a,b)=>sizeTier(a)-sizeTier(b)||qRank(a.quality)-qRank(b.quality));
+  if(!allMode)out.sort((a,b)=>sizeTier(a)-sizeTier(b)||qRank(a.quality)-qRank(b.quality)||(a.source==='kuaisou'?0:1)-(b.source==='kuaisou'?0:1));
   return out;
 }
 function subscriptionOf(d){const subs=appState.subscriptions||[];if(d.id)return subs.find(s=>String(s.douban_id||'')===String(d.id));return subs.find(s=>s.title===d.title)}
@@ -481,7 +481,8 @@ function renderResults(note){
   }
   $('results').innerHTML=inlineBanner+items.map(x=>{
     const tags=[`<span class="tag">${PAN[x.pan]?.name||esc(x.pan)}</span>`,`<span class="tag quality">${esc(x.quality||'清晰度未知')}</span>`];
-    if(x.source_label)tags.push(`<span class="tag source ${x.source==='kuaisou'?'kuaisou':''}">${esc(x.source_label)}</span>`);
+    const srcLabel=x.source_label;
+    if(srcLabel)tags.push(`<span class="tag source ${x.source==='kuaisou'?'kuaisou':''}">${esc(srcLabel)}</span>`);
     if(x.file_count)tags.push(`<span class="tag">${x.file_count} 个文件</span>`);
     if(x.coverage_label)tags.push(`<span class="tag episode">${esc(x.coverage_label)}</span>`);
     if(x.passcode)tags.push('<span class="tag">有提取码</span>');
@@ -491,7 +492,7 @@ function renderResults(note){
     const actions=canUse?`<div class="result-actions"><button class="soft" data-id="${x.id}" data-action="transfer">转存</button><button class="primary" data-id="${x.id}" data-action="download">下载到 NAS</button></div>`:`<div class="result-actions"><span class="muted">未授权${PAN[x.pan]?.name||esc(x.pan)}，到设置授权后可转存</span></div>`;
     return `<article class="result-card"><a class="result-main" href="${esc(x.share_url)}" target="_blank" rel="noopener noreferrer" title="打开原分享"><span class="pan-logo ${esc(x.pan)}">${PAN[x.pan]?.short||'盘'}</span><div class="result-info"><h3>${esc(x.raw_title||x.title)}</h3><div class="tags">${tags.join('')}</div></div><span class="open-hint">查看 ↗</span></a>${actions}</article>`}).join('')+pager;
   if(!items.length&&partialSearching){
-    $('noFiltered').innerHTML='<b>正在继续搜索符合该筛选条件的片源…</b><p>当前仅返回部分快搜结果，全量搜索完成后会自动刷新。</p>';
+    $('noFiltered').innerHTML='<b>正在继续搜索符合该筛选条件的片源…</b><p>当前仅返回首批结果，全量搜索完成后会自动刷新。</p>';
   }else{
     $('noFiltered').innerHTML='<b>没有符合筛选条件的资源</b><p>换个来源或清晰度看看。</p>';
   }

@@ -381,6 +381,16 @@ def _store(sub_id: int, cloud: list[dict], local: list[dict], cloud_ok: bool) ->
 def _store_rows(db, sub_id, cloud, local, cloud_ok):
     if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
         return
+    old_cloud_eps = set()
+    old_cloud_total = 0
+    if cloud_ok:
+        for r in db.execute(
+            "SELECT season,episode FROM subscription_files WHERE subscription_id=? AND location='cloud'",
+            (sub_id,),
+        ).fetchall():
+            old_cloud_total += 1
+            if int(r["episode"] or 0) > 0:
+                old_cloud_eps.add((int(r["season"] or 1), int(r["episode"])))
     seen = set()
     for item in cloud + local:
         path = item["path"]
@@ -398,8 +408,37 @@ def _store_rows(db, sub_id, cloud, local, cloud_ok):
           WHERE subscription_id=? AND (location='local' OR location='cloud')""", (sub_id,)).fetchall():
         if (row["location"], row["path"]) not in seen and (row["location"] == "local" or cloud_ok):
             db.execute("DELETE FROM subscription_files WHERE id=?", (row["id"],))
-            if row["location"] == "cloud":
+    if cloud_ok:
+        new_cloud_eps = {
+            (int(x.get("season") or 1), int(x.get("episode") or 0))
+            for x in cloud if int(x.get("episode") or 0) > 0
+        }
+        lost_eps = old_cloud_eps - new_cloud_eps
+        # 只有「某一集真的在云端被彻底删光了」或「整部电影/剧集云端目录被删空」才定向释放相关片源；
+        # prune=True 删掉同集重复副本时该集仍在 new_cloud_eps 中，绝不能连坐清空整部剧的 transferred_at。
+        if lost_eps or (old_cloud_total > 0 and not cloud):
+            db.execute("UPDATE subscriptions SET completed_at='' WHERE id=?", (sub_id,))
+            if not cloud:
                 db.execute("UPDATE resources SET transferred_at=NULL WHERE subscription_id=?", (sub_id,))
+            else:
+                for res in db.execute(
+                    "SELECT id,coverage_json FROM resources WHERE subscription_id=? AND transferred_at IS NOT NULL",
+                    (sub_id,),
+                ).fetchall():
+                    try:
+                        cov = json.loads(res["coverage_json"] or "[]")
+                    except Exception:
+                        cov = []
+                    hit = False
+                    for part in cov:
+                        s = int(part.get("season") or 1)
+                        start = int(part.get("start") or 1)
+                        end = int(part.get("end") or 0)
+                        if any(ls == s and start <= le <= end for ls, le in lost_eps):
+                            hit = True
+                            break
+                    if hit:
+                        db.execute("UPDATE resources SET transferred_at=NULL WHERE id=?", (res["id"],))
 
 
 def reconcile_local(sub_id: int, cfg: dict):
@@ -675,21 +714,61 @@ def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
             if resolved.is_file():
                 count = 1
                 resolved.unlink()
+                if resolved.exists():
+                    failed.append(str(resolved))
+                    continue
+                removed += count
             else:
                 # 整棵目录含链接时拒绝递归删除。
                 if any(localfiles.is_link(p) for p in resolved.rglob("*")):
                     skipped.append(str(resolved))
                     continue
+                target_uuid = str(job.get("job_uuid") or "").strip()
+                manifest = localfiles.read_json(resolved / localfiles.MANIFEST)
+                mfiles = [x for x in (manifest.get("files") or []) if isinstance(x, dict)]
+                own_entries = [x for x in mfiles if target_uuid and x.get("job_uuid") == target_uuid]
+                other_entries = [x for x in mfiles if x.get("job_uuid") and x.get("job_uuid") != target_uuid]
+                if other_entries and not own_entries:
+                    # 升级前的老清单没有 job_uuid，无法证明共享目录里哪些文件属于本任务；
+                    # 这种情况下宁可拒绝删除，也不能把其他增量任务已落盘的剧集一起删掉。
+                    skipped.append(str(resolved) + "（共享目录缺少本任务清单，未删除）")
+                    continue
+                if own_entries and other_entries:
+                    # 同一追剧主目录合并了多次增量下载：只精准删除本次任务写入的文件，保留早期集数。
+                    del_count = 0
+                    for entry in own_entries:
+                        target_file = resolved.joinpath(*str(entry.get("relative") or "").split("/"))
+                        if localfiles.safe_path(target_file, resolved) and target_file.is_file():
+                            target_file.unlink()
+                            del_count += 1
+                            parent_dir = target_file.parent
+                            while parent_dir != resolved and localfiles.safe_path(parent_dir, resolved):
+                                try:
+                                    parent_dir.rmdir()
+                                except OSError:
+                                    break
+                                parent_dir = parent_dir.parent
+                    manifest["files"] = other_entries
+                    core.atomic_json(resolved / localfiles.MANIFEST, manifest)
+                    owner_meta = localfiles.read_json(resolved / localfiles.OWNER)
+                    if owner_meta:
+                        uuids = [u for u in (owner_meta.get("job_uuids") or []) if u != target_uuid]
+                        owner_meta["job_uuids"] = uuids
+                        if owner_meta.get("job_uuid") == target_uuid:
+                            owner_meta["job_uuid"] = uuids[-1] if uuids else ""
+                        core.atomic_json(resolved / localfiles.OWNER, owner_meta)
+                    removed += del_count
+                    continue
                 count = sum(1 for p in resolved.rglob("*") if p.is_file()
                             and p.name not in (localfiles.OWNER, localfiles.MANIFEST))
                 shutil.rmtree(resolved)
+                if resolved.exists():
+                    failed.append(str(resolved))
+                    continue
+                removed += count
         except OSError:
             failed.append(str(resolved))
             continue
-        if resolved.exists():
-            failed.append(str(resolved))
-            continue
-        removed += count
     notes = [] if removed else ["NAS 上没有找到这个任务的文件（可能已删除，或当时选的是转存到网盘）"]
     if skipped:
         notes.append("为安全起见没有删除下载目录以外的文件夹：" + "、".join(skipped))

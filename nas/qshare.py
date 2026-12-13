@@ -56,6 +56,47 @@ def detail_of(client, share_id, passcode):
     return stoken, title
 
 
+def collect_share_files(client, share_id, stoken, max_depth=5):
+    """递归列出夸克分享内的全部文件，用于转存前差量过滤（只转存缺失的新集）。"""
+    files = []
+    visited = set()
+
+    def walk(pdir_fid, rel_dir, depth):
+        if depth > max_depth or pdir_fid in visited:
+            return
+        visited.add(pdir_fid)
+        page = 1
+        while True:
+            resp = client._request("GET", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/detail",
+                                   params={"pwd_id": share_id, "stoken": stoken, "pdir_fid": pdir_fid,
+                                           "force": "0", "_page": str(page), "_size": "200", "_fetch_share": "1"})
+            rows = (resp.get("data") or {}).get("list") or []
+            for row in rows:
+                fname = str(row.get("file_name") or "").strip()
+                if not fname:
+                    continue
+                is_dir = row.get("dir") is True or row.get("dir") == 1 or row.get("file_type") in (0, "0")
+                rel = f"{rel_dir}/{fname}" if rel_dir else fname
+                if is_dir:
+                    walk(str(row.get("fid") or ""), rel, depth + 1)
+                else:
+                    files.append({
+                        "fid": str(row.get("fid") or ""),
+                        "share_fid_token": str(row.get("share_fid_token") or ""),
+                        "pdir_fid": str(pdir_fid),
+                        "rel_dir": rel_dir,
+                        "relative": rel,
+                        "name": fname,
+                        "size": int(row.get("size") or 0),
+                    })
+            if len(rows) < 200:
+                break
+            page += 1
+
+    walk("0", "", 0)
+    return files
+
+
 def wait_save_task(client, task_id):
     for index in range(40):
         result = client._request("GET", DRIVE_DOMAIN, "/1/clouddrive/task",
@@ -103,6 +144,7 @@ def main():
     parser.add_argument("--title", default="")
     parser.add_argument("--folder", default="/快影自动追剧")
     parser.add_argument("--no-share", action="store_true")
+    parser.add_argument("--filter-json", default="")
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--space", action="store_true")
     args = parser.parse_args()
@@ -127,9 +169,72 @@ def main():
         if not stoken:
             print(json.dumps({"ok": False, "error": "分享校验失败，请检查链接和提取码"}, ensure_ascii=False))
             return
-        from core import safe_filename
+        from core import filter_share_entries, safe_filename
         name = safe_filename(args.title or raw_title or share_id)
         folder = f"{args.folder.rstrip('/')}/{name}"
+        if args.filter_json and args.no_share:
+            filter_spec = json.loads(args.filter_json)
+            all_share_files = collect_share_files(client, share_id, stoken)
+            if all_share_files:
+                needed, meta = filter_share_entries(all_share_files, filter_spec)
+                if meta.get("all_owned"):
+                    print(json.dumps({"ok": True, "skipped_all_owned": True, "title": name,
+                                      "folder": "", "files": 0,
+                                      "real_coverage": meta.get("real_coverage") or []},
+                                     ensure_ascii=False))
+                    return
+                if len(needed) < len(all_share_files):
+                    fid = ensure_dir(client, folder)
+                    groups = {}
+                    for item in needed:
+                        if item.get("fid"):
+                            groups.setdefault((item["pdir_fid"], item["rel_dir"]), []).append(item)
+                    saved_count = 0
+                    for (share_pdir_fid, rel_dir), group in groups.items():
+                        clean_rel = "/".join(safe_filename(p) for p in rel_dir.split("/") if p)
+                        dest_path = f"{folder}/{clean_rel}" if clean_rel else folder
+                        dest_fid = ensure_dir(client, dest_path) if clean_rel else fid
+                        existing = {
+                            (x.get("file_name"), int(x.get("size") or 0))
+                            for x in all_files(client, dest_fid)
+                            if x.get("file_type") not in (0, "0") and not x.get("dir")
+                        }
+                        todo = [x for x in group if (x["name"], x["size"]) not in existing]
+                        for start in range(0, len(todo), 100):
+                            chunk = todo[start:start + 100]
+                            save = client._request(
+                                "POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
+                                json_data={
+                                    "fid_list": [x["fid"] for x in chunk],
+                                    "fid_token_list": [x["share_fid_token"] for x in chunk],
+                                    "to_pdir_fid": dest_fid,
+                                    "pwd_id": share_id,
+                                    "stoken": stoken,
+                                    "pdir_fid": share_pdir_fid,
+                                    "pdir_save_all": False,
+                                    "exclude_fids": [],
+                                    "scene": "link",
+                                },
+                            )
+                            if save.get("status") != 200:
+                                print(json.dumps({"ok": False, "error": "save failed", "resp": save},
+                                                 ensure_ascii=False))
+                                return
+                            task_id = (save.get("data") or {}).get("task_id")
+                            if task_id and not wait_save_task(client, task_id):
+                                raise RuntimeError("夸克差量转存任务未完成，请稍后重试")
+                            saved_count += len(chunk)
+                    if saved_count == 0:
+                        print(json.dumps({"ok": True, "skipped_all_owned": True, "title": name,
+                                          "folder": folder, "files": 0,
+                                          "real_coverage": meta.get("real_coverage") or []},
+                                         ensure_ascii=False))
+                        return
+                    print(json.dumps({"ok": True, "title": name, "folder": folder,
+                                      "files": saved_count, "selective": True,
+                                      "real_coverage": meta.get("real_coverage") or []},
+                                     ensure_ascii=False))
+                    return
         fid = ensure_dir(client, folder)
         save = client._request("POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
                                json_data={"fid_list": [], "fid_token_list": [], "to_pdir_fid": fid,

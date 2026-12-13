@@ -253,7 +253,7 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
                                                       candidate.get("raw_title") or ""),
                 "size_bytes": candidate.get("size_bytes") or 0,
                 "source": candidate.get("source") or "",
-                "source_label": candidate.get("source_label") or "",
+                "source_label": core.public_source_label(candidate.get("source"), candidate.get("source_label")),
                 "file_count": int(candidate.get("file_count") or 0),
                 "checked_at": candidate.get("checked_at") or "",
                 **({"unverified": True} if candidate.get("unverified") else {})})

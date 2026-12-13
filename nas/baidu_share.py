@@ -121,6 +121,30 @@ def list_files(client, shareid, share_uk, dir_path="/"):
         page += 1
 
 
+def collect_share_files(client, shareid, share_uk, dir_path="/", prefix="", depth=0, max_depth=4):
+    """递归列出百度分享内的全部文件，用于转存前差量过滤（只转存缺失的新集）。"""
+    if depth > max_depth:
+        return []
+    out = []
+    for item in list_files(client, shareid, share_uk, dir_path):
+        name = str(item.get("server_filename") or "").strip()
+        if not name:
+            continue
+        rel = f"{prefix}/{name}" if prefix else name
+        if int(item.get("isdir") or 0) == 1:
+            sub_path = str(item.get("path") or (dir_path.rstrip("/") + "/" + name))
+            out.extend(collect_share_files(client, shareid, share_uk, sub_path, rel, depth + 1, max_depth))
+        elif item.get("fs_id"):
+            out.append({
+                "fs_id": item["fs_id"],
+                "name": name,
+                "relative": rel,
+                "rel_dir": prefix,
+                "size": int(item.get("size") or 0),
+            })
+    return out
+
+
 def transfer(client, shareid, share_uk, sekey, fsids, to_dir):
     return client.req("/share/transfer", {"shareid": shareid, "from": share_uk, "sekey": sekey,
         "channel": "chunlei", "web": 1, "app_id": 250528, "bdstoken": client.token(), "clienttype": 0},
@@ -142,6 +166,7 @@ def main():
     parser.add_argument("--dir", default="")
     parser.add_argument("--folder", default="/快影自动追剧")
     parser.add_argument("--no-share", action="store_true")
+    parser.add_argument("--filter-json", default="")
     args = parser.parse_args()
     try:
         client = Baidu(cookie_str())
@@ -154,11 +179,59 @@ def main():
             return
         surl, pwd = parse_share(args.url, args.passcode)
         shareid, share_uk, sekey = resolve(client, surl, pwd)
+        to_dir = args.dir or (args.folder.rstrip("/") + "/" + re.sub(r'[\\/:*?"<>|]+', " ", args.title or surl))
+        if args.filter_json and args.no_share:
+            from core import filter_share_entries
+            filter_spec = json.loads(args.filter_json)
+            all_share_files = collect_share_files(client, shareid, share_uk)
+            if all_share_files:
+                needed, meta = filter_share_entries(all_share_files, filter_spec)
+                if meta.get("all_owned"):
+                    print(json.dumps({"ok": True, "skipped_all_owned": True, "files": 0,
+                                      "title": args.title, "folder": "",
+                                      "real_coverage": meta.get("real_coverage") or []},
+                                     ensure_ascii=False))
+                    return
+                if len(needed) < len(all_share_files):
+                    client.mkdir(to_dir)
+                    groups = {}
+                    for item in needed:
+                        groups.setdefault(item["rel_dir"], []).append(item)
+                    saved_count = 0
+                    for rel_dir, group in groups.items():
+                        clean_rel = "/".join(re.sub(r'[\\/:*?"<>|]+', " ", p).strip()
+                                             for p in rel_dir.split("/") if p.strip())
+                        dest = f"{to_dir}/{clean_rel}" if clean_rel else to_dir
+                        if clean_rel:
+                            client.mkdir(dest)
+                        try:
+                            existing_names = {str(x.get("server_filename") or "") for x in client.list_own(dest)}
+                        except FileNotFoundError:
+                            existing_names = set()
+                        todo_ids = [x["fs_id"] for x in group if x["name"] not in existing_names]
+                        for start in range(0, len(todo_ids), 100):
+                            batch = todo_ids[start:start + 100]
+                            res = transfer(client, shareid, share_uk, sekey, batch, dest)
+                            if res.get("errno") not in (0, 12):
+                                print(json.dumps({"ok": False, "stage": "transfer", "error": "百度差量转存失败",
+                                                  "resp": res}, ensure_ascii=False))
+                                return
+                            saved_count += len(batch)
+                    if saved_count == 0:
+                        print(json.dumps({"ok": True, "skipped_all_owned": True, "files": 0,
+                                          "title": args.title, "folder": to_dir,
+                                          "real_coverage": meta.get("real_coverage") or []},
+                                         ensure_ascii=False))
+                        return
+                    print(json.dumps({"ok": True, "files": saved_count, "title": args.title,
+                                      "folder": to_dir, "selective": True,
+                                      "real_coverage": meta.get("real_coverage") or []},
+                                     ensure_ascii=False))
+                    return
         files = list_files(client, shareid, share_uk)
         source_ids = [f.get("fs_id") for f in files if f.get("fs_id")]
         if not source_ids:
             raise RuntimeError("分享内没有文件")
-        to_dir = args.dir or (args.folder.rstrip("/") + "/" + re.sub(r'[\\/:*?"<>|]+', " ", args.title or surl))
         client.mkdir(to_dir)
         result = transfer(client, shareid, share_uk, sekey, source_ids, to_dir)
         if result.get("errno") not in (0, 12):

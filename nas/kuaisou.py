@@ -162,7 +162,9 @@ def _coverage(raw, title: str, episodes_count: int = 0) -> list[dict]:
         if out:
             return out
     if isinstance(raw, dict):
-        end = int(raw.get("ep_max") or raw.get("ep_expected") or episodes_count or 0)
+        # 只认该分享实际扫出的最大集号 ep_max；绝不能把豆瓣总集数 ep_expected/episodes_count
+        # 当成已更新集数，否则刚播 2 集但没扫出集号的链接会被误标成“全 40 集”导致后续断更。
+        end = int(raw.get("ep_max") or 0)
         if end > 0:
             season = _season_number(raw.get("season"), 0) or maintenance._season_hint(title) or 1
             return [{"season": season, "start": 1, "end": end}]
