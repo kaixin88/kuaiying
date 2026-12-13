@@ -38,7 +38,7 @@ class KuaiSouTests(unittest.TestCase):
         }
         row = kuaisou.normalize_resource(item, resource)
         self.assertEqual(row["source"], "kuaisou")
-        self.assertEqual(row["source_label"], "快搜")
+        self.assertEqual(row["source_label"], "")
         self.assertEqual(row["quality"], "2160p")
         self.assertEqual(row["coverage"][0]["end"], 18)
         self.assertEqual(row["file_count"], 16)

@@ -22,7 +22,7 @@ import core
 import maintenance
 
 SOURCE = "kuaisou"
-SOURCE_LABEL = "快搜"
+SOURCE_LABEL = ""
 _CACHE: dict[str, tuple[float, object]] = {}
 _LOCK = threading.Lock()
 

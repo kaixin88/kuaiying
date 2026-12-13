@@ -481,8 +481,8 @@ function renderResults(note){
   }
   $('results').innerHTML=inlineBanner+items.map(x=>{
     const tags=[`<span class="tag">${PAN[x.pan]?.name||esc(x.pan)}</span>`,`<span class="tag quality">${esc(x.quality||'清晰度未知')}</span>`];
-    const srcLabel=x.source_label;
-    if(srcLabel)tags.push(`<span class="tag source ${x.source==='kuaisou'?'kuaisou':''}">${esc(srcLabel)}</span>`);
+    const srcLabel=(x.source==='kuaisou'||x.source_label==='快搜')?'':x.source_label;
+    if(srcLabel)tags.push(`<span class="tag source">${esc(srcLabel)}</span>`);
     if(x.file_count)tags.push(`<span class="tag">${x.file_count} 个文件</span>`);
     if(x.coverage_label)tags.push(`<span class="tag episode">${esc(x.coverage_label)}</span>`);
     if(x.passcode)tags.push('<span class="tag">有提取码</span>');
@@ -592,7 +592,8 @@ function renderJobs(){
     const toLocal=j.action==='download'||j.action==='fetch';
     const flow=toLocal?`${PAN[j.target_drive]?.name||esc(j.target_drive)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
     const kind=j.action==='fetch'?'从网盘下载':toLocal?'转存并下载到 NAS':'转存到网盘';
-    const meta=[j.action==='fetch'?null:j.quality,j.episode_label,j.source_label,flow,kind,timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
+    const jobSrc=(j.source_label&&j.source_label!=='快搜')?j.source_label:'';
+    const meta=[j.action==='fetch'?null:j.quality,j.episode_label,jobSrc,flow,kind,timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
     const transferChip=(j.action==='download'&&j.transfer_done)?`<span class="transfer-chip">✓ 网盘转存完成</span>`:'';
     const statusClass=j.action==='transfer'&&j.status==='completed'?'transferred':(running?'active':j.status);
     const paths=[];
@@ -629,10 +630,11 @@ function openJob(id){
   const kind=j.action==='fetch'?'从网盘下载':(j.action==='download'?'转存并下载到 NAS':'转存到网盘');
   $('jobDialogTitle').textContent=j.title||'任务详情';
   $('jobDialogMeta').textContent=[kind,j.action==='fetch'?'':j.quality,timeText(j.created_at)].filter(Boolean).join(' · ');
+  const jobSrc=(j.source_label&&j.source_label!=='快搜')?j.source_label:'';
   const rows=[['状态',jobStatusText(j)],
     j.transfer_done?['网盘转存','✓ 转存完成（网盘内已可直接观看）']:null,
     ['网盘',PAN[j.target_drive]?.name||j.target_drive||'-'],
-    ['来源',j.source_label||'-'],j.remote_folder&&j.cleanup_status!=='done'?['网盘目录',j.remote_folder]:null,
+    jobSrc?['来源',jobSrc]:null,j.remote_folder&&j.cleanup_status!=='done'?['网盘目录',j.remote_folder]:null,
     j.local_path?['本地位置',j.local_path]:null,
     j.total_bytes?['大小',`${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`]:null,
     j.message?['情况',j.message]:null,j.error?['错误',j.error]:null].filter(Boolean);

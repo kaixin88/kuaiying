@@ -60,7 +60,10 @@ def _request(method: str, path: str, payload: dict | None = None, timeout: int =
 def _short(item: dict) -> dict:
     keys = ("id", "title", "raw_title", "quality", "pan", "coverage_label", "size_bytes",
             "share_url", "passcode", "source_label", "file_count")
-    return {k: item.get(k) for k in keys if item.get(k) not in (None, "", 0, [])}
+    out = {k: item.get(k) for k in keys if item.get(k) not in (None, "", 0, [])}
+    if out.get("source_label") == "快搜" or item.get("source") == "kuaisou":
+        out.pop("source_label", None)
+    return out
 
 
 def _title(value: str) -> str:

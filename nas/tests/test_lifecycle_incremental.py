@@ -69,7 +69,7 @@ class LifecycleBase(unittest.TestCase):
 
 
 class KuaisouDeLabelAndPriorityTests(LifecycleBase):
-    def test_kuaisou_keeps_label_and_top_sort_priority(self):
+    def test_kuaisou_has_no_user_visible_badge_anywhere_but_keeps_top_sort_priority(self):
         item = {"title": "藏海传", "episodes_count": 40}
         res = {
             "quality": "1080p", "pan_type": "quark",
@@ -80,7 +80,7 @@ class KuaisouDeLabelAndPriorityTests(LifecycleBase):
         }
         ks_row = kuaisou.normalize_resource(item, res)
         self.assertEqual(ks_row["source"], "kuaisou")
-        self.assertEqual(ks_row["source_label"], "快搜")
+        self.assertEqual(ks_row["source_label"], "")
 
         pan_row = {
             "title": "藏海传", "signature": "quark:pan1", "pan_type": "quark",
@@ -97,24 +97,25 @@ class KuaisouDeLabelAndPriorityTests(LifecycleBase):
         self.assertEqual(len(deduped), 1)
         self.assertEqual(deduped[0]["source"], "kuaisou")
 
-        # 2) Web 搜索结果、MCP 输出、历史任务记录保留「快搜」来源标签
+        # 2) Web 搜索结果、MCP 输出、历史任务记录均不暴露「快搜」字样
         built = web.build_search_results([dict(ks_row, source_label="快搜"), pan_row], core.load_config(), verify=False)
-        self.assertEqual(built[0]["source_label"], "快搜")
+        self.assertEqual(built[0]["source_label"], "")
         self.assertEqual(built[1]["source_label"], "Pansou · meitizy")
-        self.assertEqual(mcp_server._short({"id": "1", "title": "藏海传", "source": "kuaisou",
-                                            "source_label": "快搜"})["source_label"], "快搜")
+        self.assertNotIn("source_label", mcp_server._short({"id": "1", "title": "藏海传", "source": "kuaisou", "source_label": "快搜"}))
 
         jid = core.create_transfer_job(dict(ks_row, source_label="快搜"), "藏海传", "transfer", "quark", False)
-        self.assertEqual(core.get_transfer_job(jid)["source_label"], "快搜")
+        self.assertEqual(core.get_transfer_job(jid)["source_label"], "")
 
-        # 3) 静态前端保留快搜标签样式
+        # 3) 静态前端资源无快搜专属标签样式与提示文案
         static_dir = Path(core.BASE_DIR) / "static"
         html = (static_dir / "index.html").read_text(encoding="utf-8")
         css = (static_dir / "style.css").read_text(encoding="utf-8")
         js = (static_dir / "app.js").read_text(encoding="utf-8")
-        self.assertIn("内置快搜", html)
-        self.assertIn(".tag.source.kuaisou", css)
-        self.assertIn("x.source_label", js)
+        self.assertNotIn("内置快搜", html)
+        self.assertNotIn(".tag.source.kuaisou", css)
+        self.assertNotIn("条快搜片源", js)
+        self.assertNotIn("快搜暂未返回", js)
+        self.assertNotIn("部分快搜结果", js)
 
     def test_kuaisou_does_not_use_planned_episode_total_when_ep_max_is_zero(self):
         item = {"title": "新开播剧", "episodes_count": 40}
@@ -166,8 +167,8 @@ class CoverageParsingAndMigrationTests(LifecycleBase):
             job_row = db.execute("SELECT source_label FROM transfer_jobs WHERE id=?", (jid,)).fetchone()
         self.assertEqual(json.loads(res["coverage_json"]), [{"season": 1, "start": 1, "end": 12}])
         self.assertIsNone(res["transferred_at"])
-        self.assertEqual(res["source_label"], "快搜")
-        self.assertEqual(job_row["source_label"], "快搜")
+        self.assertEqual(res["source_label"], "")
+        self.assertEqual(job_row["source_label"], "")
 
 
 class CloudSelectiveTransferTests(LifecycleBase):

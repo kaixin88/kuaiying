@@ -170,13 +170,11 @@ def pansou_source(raw: str) -> tuple[str, str]:
 
 
 def public_source_label(source: str | None, label: str | None) -> str:
-    """保留来源标签；内置快搜仍显示为「快搜」，排序优先级不变。"""
+    """用户侧不展示内置快搜标记；其内部排序优先级保持不变。"""
     raw = str(label or "").strip()
-    if raw:
-        return raw
-    if str(source or "") == SOURCE_KUAISOU:
-        return "快搜"
-    return ""
+    if str(source or "") == SOURCE_KUAISOU or raw == "快搜":
+        return ""
+    return raw
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
     "target_drive": "quark",
@@ -818,6 +816,8 @@ def _prepare_schema(db: sqlite3.Connection) -> None:
                     if fixed != (row["coverage_json"] or "[]"):
                         db.execute("UPDATE resources SET coverage_json=?,transferred_at=NULL WHERE id=?",
                                    (fixed, row["id"]))
+                db.execute("UPDATE resources SET source_label='' WHERE source='kuaisou' OR source_label='快搜'")
+                db.execute("UPDATE transfer_jobs SET source_label='' WHERE source_label='快搜'")
             db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             changed = True
         if changed:
