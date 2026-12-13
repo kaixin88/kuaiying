@@ -1051,14 +1051,13 @@ def list_transfer_jobs(limit: int = 60) -> list[dict]:
 
 
 def remove_subscription(sub_id: int) -> None:
-    db = db_connect()
-    row = db.execute("SELECT title FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
-    cancelled = cancel_subscription_jobs(int(sub_id))
-    db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
-    db.commit()
-    if row:
-        suffix = f"，已停止 {cancelled} 个任务" if cancelled else ""
-        record_activity(db, f"已移除追剧：{row['title']}（不删除网盘文件{suffix}）")
+    with closing(db_connect()) as db:
+        row = db.execute("SELECT title FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        cancelled = cancel_subscription_jobs(int(sub_id))
+        db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
+        if row:
+            suffix = f"，已停止 {cancelled} 个任务" if cancelled else ""
+            record_activity(db, f"已移除追剧：{row['title']}（不删除网盘文件{suffix}）")
 
 
 def detect_pan(url: str, fallback: str | None = None) -> str | None:
@@ -1126,18 +1125,41 @@ def _clean_job_partials_by_rows(rows: list, cfg: dict | None = None) -> int:
         return 0
     cfg = cfg or load_config()
     removed = 0
+    owner_cache: dict[str, list[Path]] = {}
     for row in rows:
         try:
             local_raw = str(row["local_path"] or "").strip()
             job_uuid = str(row["job_uuid"] or "").strip()
-            if not local_raw or not job_uuid:
+            if not job_uuid:
                 continue
-            path = Path(local_raw)
-            target_dir = path.parent if path.is_file() else path
             root = safe_job_download_root(row["download_root"], cfg)
-            owner = localfiles.read_json(target_dir / localfiles.OWNER)
-            if target_dir.is_dir() and localfiles.safe_path(target_dir, root) and owner.get("job_uuid") == job_uuid:
-                removed += downloads.clear_partials(target_dir)
+            targets: list[Path] = []
+            if local_raw:
+                path = Path(local_raw)
+                target = path.parent if path.is_file() else path
+                owner = localfiles.read_json(target / localfiles.OWNER)
+                if (target.is_dir() and localfiles.safe_path(target, root)
+                        and owner.get("job_uuid") == job_uuid):
+                    targets.append(target)
+            # 排队中/刚取消的任务可能还没有 local_path；此时按 owner 标记在
+            # 下载根下找回该 job_uuid 的目录，不能把半截文件留在用户硬盘上。
+            if not targets:
+                cache_key = str(root)
+                if cache_key not in owner_cache:
+                    try:
+                        owner_cache[cache_key] = list(root.rglob(localfiles.OWNER))
+                    except OSError:
+                        owner_cache[cache_key] = []
+                for owner_file in owner_cache[cache_key]:
+                    target = owner_file.parent
+                    owner = localfiles.read_json(owner_file)
+                    if (owner.get("app") == "kuaiying"
+                            and owner.get("kind") in ("download", "staging")
+                            and owner.get("job_uuid") == job_uuid
+                            and localfiles.safe_path(target, root)):
+                        targets.append(target)
+            for target in dict.fromkeys(targets):
+                removed += downloads.clear_partials(target)
         except Exception:
             continue
     return removed

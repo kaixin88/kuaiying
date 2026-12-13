@@ -205,7 +205,7 @@ def _inside(path: Path, root: Path) -> bool:
 
 
 def _files(root: Path):
-    root = root.expanduser().resolve()
+    root = Path(root).expanduser().resolve()
     if not root.is_dir():
         return root, []
     files = []

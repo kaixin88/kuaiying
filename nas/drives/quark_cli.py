@@ -497,7 +497,8 @@ class QuarkClient:
             found = False
             
             for item in result.get("data", {}).get("list", []):
-                if item.get("file_name") == part and item.get("file_type") == 0:  # 0 = 文件夹
+                is_dir = item.get("dir") is True or item.get("dir") == 1 or item.get("file_type") in (0, "0")
+                if item.get("file_name") == part and is_dir:  # dir=True 是当前接口，file_type=0 兼容旧返回
                     current_id = item["fid"]
                     found = True
                     break
