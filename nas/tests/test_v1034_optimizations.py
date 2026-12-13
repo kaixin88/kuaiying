@@ -117,6 +117,23 @@ class QualitySelectionTests(V1034Base):
             got = core.aggregate_search("体积测试剧", cfg)
         self.assertEqual([r["signature"] for r in got], ["quark:normal4k", "quark:huge1080"])
 
+    def test_unknown_size_4k_does_not_outrank_known_1080(self):
+        """线上复现：4K 没标大小、快搜 1080 标了 25GB，4K 不能因为“未知”排第一。"""
+        cfg = dict(core.load_config(), qualities=["1080p", "2160p"], source_drives=["quark"],
+                   internal_search_services=["http://pansou.local"])
+        rows = [
+            {"signature": "pansou:4k", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/4k",
+             "raw_title": "蒸蒸日上 全22集 4K高清", "quality": "2160p",
+             "coverage": [{"season": 1, "start": 1, "end": 22}],
+             "size_bytes": 0, "file_count": 0},
+            {"signature": "kuaisou:1080", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/1080",
+             "raw_title": "蒸蒸日上 1080p 更新至 22 集", "quality": "1080p",
+             "coverage": None, "size_bytes": 25 * 1024 ** 3, "file_count": 14},
+        ]
+        with mock.patch.object(core, "search_one", return_value=rows):
+            got = core.aggregate_search("蒸蒸日上", cfg)
+        self.assertEqual([r["signature"] for r in got], ["kuaisou:1080", "pansou:4k"])
+
     def test_auto_follow_never_falls_back_upward_to_4k(self):
         sub_id = core.add_subscription("追剧不选4K", ["1080p"], "quark")
         row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()

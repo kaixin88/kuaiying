@@ -82,6 +82,17 @@ def candidate_size_tier(item: dict, is_movie: bool | None = None) -> int:
     return 0 if size <= int(1.5 * 1024 ** 3) * episodes else 1
 
 
+def candidate_rank_size_tier(item: dict, is_movie: bool | None = None) -> int:
+    """排序用体积档：0=已知正常，1=已知偏大，2=体积未知。
+
+    体积未知不能压过已知正常/已知偏大的片子，否则会出现
+    “4K 未标大小排第一、快搜 1080 反而最后”的倒挂。
+    """
+    if int(item.get("size_bytes") or 0) <= 0:
+        return 2
+    return candidate_size_tier(item, is_movie)
+
+
 def is_dual_quality(text: str) -> bool:
     """标题同时包含 4K/2160p 与 1080/720 等双版本标记时，整包往往存有两套视频。"""
     value = (text or "").lower()
@@ -126,13 +137,13 @@ def candidate_sort_key(item: dict, is_movie: bool | None = None,
         # 未勾选的高码率永远排最后；其余仍先看体积，再看用户选的清晰度顺序。
         unselected_penalty = 1 if q_tier == 3 else 0
         dual_penalty = 1 if is_dual_quality(str(item.get("raw_title") or "")) else 0
-        return (unselected_penalty, candidate_size_tier(item, is_movie), q_tier, dual_penalty,
+        return (unselected_penalty, candidate_rank_size_tier(item, is_movie), q_tier, dual_penalty,
                 q_order, source_priority(item), -coverage_end(item),
                 -int(item.get("file_count") or 0), -(item.get("size_bytes") or 0))
     quality = QUALITY_RANK.get(item.get("quality") or "", 9)
     # 先保证体积正常，再看清晰度/来源/覆盖：4K 单集 2GB 会让位给 1080p 单集 1GB；
     # 只有全是超大盘时才回退到超大盘。
-    return (candidate_size_tier(item, is_movie), quality, source_priority(item),
+    return (candidate_rank_size_tier(item, is_movie), quality, source_priority(item),
             -coverage_end(item), -int(item.get("file_count") or 0),
             -(item.get("size_bytes") or 0))
 
@@ -1974,7 +1985,7 @@ def dedupe_candidates(rows: list[dict], preferred_drive: str = "",
                       if preferred_qualities is not None
                       else (0, QUALITY_RANK.get(item.get("quality"), 99)))
             return (-(1 if q_rank[0] == 3 else 0),
-                    -candidate_size_tier(item),
+                    -candidate_rank_size_tier(item),
                     -q_rank[0],
                     0 if is_dual_quality(str(item.get("raw_title") or "")) else 1,
                     -source_priority(item),

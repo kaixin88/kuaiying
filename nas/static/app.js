@@ -348,7 +348,7 @@ function mergeResourceResults(){
     if(seen.has(key))continue;seen.add(key);out.push(item);
   }
   const sizeTier=item=>{
-    const size=Number(item.size_bytes||0);if(!size)return 0;
+    const size=Number(item.size_bytes||0);if(!size)return 2;
     const eps=Math.max(1,Number(item.file_count||0),(item.coverage||[]).reduce((n,r)=>n+Math.max(0,Number(r.end||0)-Number(r.start||0)+1),0));
     const limit=eps>1?1.5*1024**3*eps:4*1024**3;
     return size<=limit?0:1;
