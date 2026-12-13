@@ -112,6 +112,21 @@ status_app() {
         && [ -S "$SOCKET_PATH" ]
 }
 
+port_available() {
+    "$PYTHON_BIN" - "$UI_PORT" <<'PY'
+import socket
+import sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    raise SystemExit(1)
+finally:
+    sock.close()
+PY
+}
+
 start_pansou() {
     # 内置搜片服务是可选组件：启动结果不阻塞主服务。先把回环地址交给网页进程，
     # 搜片服务自己在后台就绪；未就绪时搜索会返回「搜索服务无响应」，不影响页面和追剧。
@@ -168,6 +183,9 @@ start_app() {
     fi
     stop_app
     prepare_env
+    if ! port_available; then
+        fail "启动失败：端口 ${UI_PORT} 已被占用。请关闭占用该端口的应用，或修改 KUAIYING_UI_PORT 后重试。"
+    fi
     start_pansou
 
     cd "$CODE_DIR" || fail "无法进入应用目录。"
