@@ -127,9 +127,79 @@ def _quark_collect(client: QuarkClient, folder_id: str, prefix: str = "") -> lis
         if _quark_is_dir(item):
             result.extend(_quark_collect(client, item["fid"], relative))
         else:
-            result.append({"id": item["fid"], "relative": relative, "size": int(item.get("size") or 0),
-                           "md5": item.get("md5") or ""})
+            result.append({"id": item["fid"], "relative": relative, "size": int(item.get("size") or 0)})
     return result
+
+
+def _filter_subscription_files(files: list[dict]) -> tuple[list[dict], dict | None]:
+    """追剧增量下载过滤：剔除推广快捷方式、未勾选的 4K 子目录以及本地已落盘的旧集数。"""
+    if not files:
+        return files, None
+    non_junk = [x for x in files if Path(x["relative"]).suffix.lower() not in {".url", ".lnk"}]
+    if non_junk:
+        files = non_junk
+    job = getattr(_context, "job", None)
+    sub_id = int(job.get("subscription_id") or 0) if job and job.get("action") == "download" else 0
+    if not sub_id:
+        return files, None
+    try:
+        db = core.db_connect()
+        try:
+            sub = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+            if not sub or core.is_movie_subscription(sub):
+                return files, None
+            sub_dict = dict(sub)
+            try:
+                qualities = json.loads(sub_dict.get("qualities_json") or "[]")
+            except json.JSONDecodeError:
+                qualities = []
+            wanted = qualities or list(load_config().get("qualities") or ["1080p"])
+            # 合集分享里同时有 4K 与 1080P 子目录时，若用户没选 4K，只保留非 4K 文件。
+            allowed_q = [
+                x for x in files
+                if not core.is_higher_unselected_quality(core.quality_of(x["relative"]), wanted)
+            ]
+            if any(Path(x["relative"]).suffix.lower() in core.maintenance.MEDIA_EXTS for x in allowed_q):
+                files = allowed_q
+            rows = db.execute(
+                """SELECT season,episode,path FROM subscription_files
+                   WHERE subscription_id=? AND location='local' AND episode>0""",
+                (sub_id,),
+            ).fetchall()
+        finally:
+            db.close()
+    except Exception:
+        return files, None
+    owned_eps: set[tuple[int, int]] = set()
+    existing_dir: Path | None = None
+    for row in rows:
+        p = Path(str(row["path"] or ""))
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                owned_eps.add((int(row["season"] or 1), int(row["episode"])))
+                if existing_dir is None and p.parent.is_dir():
+                    existing_dir = p.parent
+        except OSError:
+            continue
+    if not owned_eps:
+        return files, None
+    needed = []
+    skipped_media = 0
+    for item in files:
+        name = Path(item["relative"]).name
+        ext = Path(name).suffix.lower()
+        ep = core.maintenance._episode(name)
+        if ep and not core.maintenance._part(name):
+            season = ep[0] if ep[2] else (core.maintenance._season_hint(item["relative"]) or ep[0])
+            if (int(season), int(ep[1])) in owned_eps:
+                if ext in core.maintenance.MEDIA_EXTS:
+                    skipped_media += 1
+                continue
+        needed.append(item)
+    has_media_left = any(Path(x["relative"]).suffix.lower() in core.maintenance.MEDIA_EXTS for x in needed)
+    if not has_media_left and skipped_media > 0 and existing_dir and localfiles.verify_manifest(existing_dir):
+        return [], {"path": str(existing_dir), "files": skipped_media, "bytes": 0}
+    return (needed if has_media_left else files), None
 
 
 def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dict:
@@ -148,6 +218,9 @@ def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dic
         time.sleep(5)
     if not files:
         raise RuntimeError("转存目录里没有可下载文件")
+    files, shortcut = _filter_subscription_files(files)
+    if shortcut is not None:
+        return shortcut
     destination = _destination(root, title)
     total = sum(x["size"] for x in files)
     done = 0
@@ -163,7 +236,7 @@ def _download_quark(remote_folder: str, root: Path, title: str, progress) -> dic
         part = target.with_name(target.name + ".part")
         if progress:
             progress(done, total, item["relative"])
-        client.download_file(item["id"], str(part), threads=threads,
+        client.download_file(item["id"], str(part), threads=threads, known_size=item["size"],
             progress=(lambda written, base=done, name=item["relative"]: progress(base + written, total, name)) if progress else None)
         actual = part.stat().st_size
         if actual != item["size"]:
@@ -195,7 +268,7 @@ def _baidu_collect(client: Baidu, remote_folder: str, prefix: str = "") -> list[
             if not item.get("dlink"):
                 raise RuntimeError("百度没有返回文件下载地址：" + name)
             result.append({"id": item.get("fs_id"), "relative": relative, "size": int(item.get("size") or 0),
-                           "url": item["dlink"], "md5": item.get("md5") or ""})
+                           "url": item["dlink"]})
     return result
 
 
@@ -214,6 +287,9 @@ def _download_baidu(remote_folder: str, root: Path, title: str, progress) -> dic
     files = _baidu_collect(client, remote_folder)
     if not files:
         raise RuntimeError("转存目录里没有可下载文件")
+    files, shortcut = _filter_subscription_files(files)
+    if shortcut is not None:
+        return shortcut
     destination = _destination(root, title)
     total = sum(x["size"] for x in files)
     done = 0
@@ -238,7 +314,103 @@ def _download_baidu(remote_folder: str, root: Path, title: str, progress) -> dic
     return localfiles.save_manifest(destination, files)
 
 
+def _baidu_parallel_write(client, url: str, part: Path, expected: int, progress=None) -> bool:
+    """百度大文件多分片 Range 并发下载；不支持 206 时返回 False 退回单连接。"""
+    from concurrent.futures import ThreadPoolExecutor
+    segments = _download_threads()
+    ranges = QuarkClient.split_ranges(expected, segments)
+    if len(ranges) <= 1:
+        return False
+    base_headers = {"User-Agent": "netdisk;P2SP;2.2.91.136", "Referer": "https://pan.baidu.com/"}
+    abort = threading.Event()
+    progress_lock = threading.Lock()
+    written = [0]
+
+    def bump(n: int) -> None:
+        with progress_lock:
+            written[0] += n
+            if progress:
+                progress(written[0])
+
+    def fetch(seg: tuple) -> None:
+        start, end = seg
+        pos = start
+        for attempt in range(3):
+            if abort.is_set():
+                raise RuntimeError("任务已取消")
+            req = urllib.request.Request(url, headers={**base_headers, "Range": f"bytes={pos}-{end}"})
+            try:
+                with client.opener.open(req, timeout=45) as resp:
+                    status = getattr(resp, "status", None) or getattr(resp, "code", None)
+                    if status != 206:
+                        abort.set()
+                        raise ValueError("range_unsupported")
+                    with part.open("r+b") as fh:
+                        fh.seek(pos)
+                        while pos <= end:
+                            if abort.is_set():
+                                raise RuntimeError("任务已取消")
+                            chunk = resp.read(min(1024 * 1024, end - pos + 1))
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            pos += len(chunk)
+                            bump(len(chunk))
+                if pos <= end:
+                    raise RuntimeError(f"百度分段提前结束：{pos}/{end}")
+                return
+            except ValueError as exc:
+                if str(exc) == "range_unsupported":
+                    raise
+                if attempt == 2:
+                    abort.set()
+                    raise
+            except Exception as exc:
+                job = getattr(_context, "job", None)
+                if abort.is_set() or "任务已取消" in str(exc) or (job and core.job_canceled(job["id"])):
+                    abort.set()
+                    raise RuntimeError("任务已取消") from exc
+                if attempt == 2:
+                    abort.set()
+                    raise
+                time.sleep(attempt + 1)
+
+    try:
+        with part.open("wb") as fh:
+            fh.truncate(expected)
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futures = [pool.submit(fetch, r) for r in ranges]
+            errors = []
+            for f in futures:
+                try:
+                    f.result()
+                except Exception as exc:
+                    errors.append(exc)
+        # 一个分片发现不支持 206 时，其它分片可能被 abort 成“任务已取消”；
+        # 必须优先识别 range_unsupported 并回退单连接，不能被取消异常掩盖。
+        if any(isinstance(exc, ValueError) and str(exc) == "range_unsupported" for exc in errors):
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        if errors:
+            raise errors[0]
+        return True
+    except ValueError as exc:
+        if str(exc) == "range_unsupported":
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        raise
+
+
 def _baidu_write(client, url, part: Path, expected: int, progress=None):
+    if expected >= (16 << 20):
+        if _baidu_parallel_write(client, url, part, expected, progress):
+            return
     request = urllib.request.Request(url, headers={
         "User-Agent": "netdisk;P2SP;2.2.91.136", "Referer": "https://pan.baidu.com/"})
     for attempt in range(3):
@@ -246,6 +418,9 @@ def _baidu_write(client, url, part: Path, expected: int, progress=None):
         try:
             with client.opener.open(request, timeout=45) as response, part.open("wb") as output:
                 while True:
+                    job = getattr(_context, "job", None)
+                    if job and core.job_canceled(job["id"]):
+                        raise RuntimeError("任务已取消")
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
@@ -414,7 +589,7 @@ def _download_baidu_one(remote_path: str, root: Path, title: str, progress) -> d
     if progress:
         progress(size, expected or size, name)
     result = localfiles.save_manifest(destination, [{"id": info.get("fs_id") or remote_path,
-        "relative": name, "size": expected, "md5": info.get("md5") or ""}])
+        "relative": name, "size": expected}])
     result["path"] = str(target)
     return result
 

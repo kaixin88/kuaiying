@@ -14,7 +14,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.0.34"
+VERSION = "1.0.35"
 PROTOCOL = "2024-11-05"
 MAX_TITLE_LENGTH = 60
 
@@ -78,7 +78,7 @@ def tool_search(title: str, include_resources: bool = True) -> dict:
     with ThreadPoolExecutor(max_workers=2) as pool:
         douban_future = pool.submit(_request, "POST", "/api/search", {"title": title}, timeout=25)
         resources_future = (pool.submit(_request, "POST", "/api/search/resources",
-                                        {"title": title}, timeout=24)
+                                        {"title": title}, timeout=28)
                             if include_resources else None)
         douban = douban_future.result()
         result = {"title": title, "douban": douban.get("douban", [])[:10],
@@ -88,11 +88,13 @@ def tool_search(title: str, include_resources: bool = True) -> dict:
                 resources = resources_future.result()
                 result["resources"] = [_short(x) for x in (resources.get("results") or [])[:20]]
                 result["resource_error"] = resources.get("resource_error", "")
+                result["search_state"] = resources.get("search_state", "done")
                 result["searching"] = bool(resources.get("searching"))
                 if result["searching"]:
                     result["hint"] = "片源仍在后台查询；稍后再次调用 search 同一片名即可取结果，不要重复换关键词。"
             except Exception as exc:
                 result["resource_error"] = str(exc)
+                result["search_state"] = "service_error"
     return result
 
 

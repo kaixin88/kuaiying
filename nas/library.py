@@ -114,8 +114,8 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
     return found, all_dirs, ok, junk, unknown
 
 
-def _dedupe(files: list[dict]) -> tuple[list[dict], list[dict]]:
-    """同季同集保留一个；优先 2160p，再比体积。电影（集号为 0）不动。
+def _dedupe(files: list[dict], preferred_qualities: list[str] | None = None) -> tuple[list[dict], list[dict]]:
+    """同季同集保留一个；先剔除未勾选的高码率，再按单集体积、最后按用户清晰度顺序。电影（集号为 0）不动。
 
     综艺的一期上下两段算不同文件，不能互相判重删掉。
     """
@@ -134,9 +134,19 @@ def _dedupe(files: list[dict]) -> tuple[list[dict], list[dict]]:
             continue
         key = (int(item["season"]), int(item["episode"]), maintenance._part(item["name"]))
         groups.setdefault(key, []).append(item)
+    wanted = [q for q in (preferred_qualities or []) if q in core.QUALITY_RANK]
     for items in groups.values():
-        items.sort(key=lambda x: (core.QUALITY_RANK.get(x.get("quality") or "", 9),
-                                  -(int(x.get("size") or 0))))
+        if wanted:
+            def _keep_key(x):
+                q_rank = core.preferred_quality_rank(x, wanted)
+                size = int(x.get("size") or 0)
+                # 单集 1.5GB 内算正常；未勾选的高码率永远排在后面。
+                size_tier = 0 if size <= 0 or size <= int(1.5 * 1024 ** 3) else 1
+                return (1 if q_rank[0] == 3 else 0, size_tier, q_rank[0], q_rank[1], -size)
+            items.sort(key=_keep_key)
+        else:
+            items.sort(key=lambda x: (core.QUALITY_RANK.get(x.get("quality") or "", 9),
+                                      -(int(x.get("size") or 0))))
         keep.append(items[0])
         removed.extend(items[1:])
     return keep, removed
@@ -478,7 +488,13 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     cloud = list({(item.get("drive"), item["path"]): item for item in cloud}.values())
     duplicates = []
     if cloud:
-        _, duplicates = _dedupe(cloud)
+        sub_qualities = []
+        try:
+            sub_qualities = json.loads(sub.get("qualities_json") or "[]")
+        except json.JSONDecodeError:
+            pass
+        sub_qualities = sub_qualities or list(cfg.get("qualities") or [])
+        _, duplicates = _dedupe(cloud, sub_qualities)
     removed = {"removed": 0, "removed_bytes": 0}
     if prune and client and cloud_ok and (duplicates or junk):
         fids = [x["fid"] for x in duplicates] + [x["fid"] for x in junk]
@@ -583,8 +599,10 @@ def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
         except Exception as exc:
             errors.append(f"{name}目录核对失败，文件没有删除：{exc}")
 
-    if sub:
-        # 追剧产生的文件按整部剧处理：各清晰度目录一起删（目录名和转存时保持一致）。
+    if folder:
+        add_folder(folder)
+    if sub and not targets:
+        # 兼容历史汇总任务（未单独记录有效 remote_folder 时按本剧目录定位）。
         try:
             qualities = json.loads(sub.get("qualities_json") or "[]")
         except json.JSONDecodeError:
@@ -599,8 +617,6 @@ def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
                 folder_name = core.safe_filename(folder_name)
             if folder_name:
                 add_folder(f"{root}/{folder_name}")
-    if folder:
-        add_folder(folder)
     removed = 0
     for key in targets:
         files, dirs = [], []
@@ -637,7 +653,10 @@ def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
             pass
     if str(job.get("local_path") or "").strip():
         paths.add(Path(job["local_path"]))
-    if sub and job.get("action") != "fetch":
+        if sub:
+            _, bases = _local_targets(sub, cfg)
+            allowed.update(bases)
+    elif sub and job.get("action") != "fetch":
         owned, bases = _local_targets(sub, cfg)
         paths.update(owned)
         allowed.update(bases)
@@ -724,9 +743,23 @@ def delete_job_files(job_id: int, scope: str = "all") -> dict:
                 if not Path(row["path"]).exists():
                     db.execute("DELETE FROM subscription_files WHERE id=?", (row["id"],))
             if result["cloud"]:
-                db.execute("DELETE FROM subscription_files WHERE subscription_id=? AND location='cloud'", (sub["id"],))
-        # 撤销「已处理」标记：还在追剧的剧，下次巡检发现缺集会重新转存或下载。
-        db.execute("UPDATE resources SET transferred_at=NULL WHERE subscription_id=?", (int(sub["id"]),))
+                remote_folder = str(job.get("remote_folder") or "").strip().replace("\\", "/").rstrip("/")
+                save_root = str(cfg.get("save_root") or "/快影自动追剧").rstrip("/")
+                if remote_folder and any(remote_folder.startswith(b + "/") for b in (save_root, "/快影自动追剧/临时下载")):
+                    for row in db.execute(
+                        "SELECT id,path FROM subscription_files WHERE subscription_id=? AND location='cloud'",
+                        (sub["id"],),
+                    ).fetchall():
+                        rpath = str(row["path"] or "").replace("\\", "/")
+                        if rpath == remote_folder or rpath.startswith(remote_folder + "/"):
+                            db.execute("DELETE FROM subscription_files WHERE id=?", (row["id"],))
+                else:
+                    db.execute("DELETE FROM subscription_files WHERE subscription_id=? AND location='cloud'", (sub["id"],))
+        # 撤销本次任务对应链接的「已处理」标记（汇总任务则整部撤销），下次巡检发现缺集会重新补齐。
+        if str(job.get("source_url") or "").strip():
+            core.release_subscription_resource(int(sub["id"]), str(job["source_url"]))
+        else:
+            db.execute("UPDATE resources SET transferred_at=NULL WHERE subscription_id=?", (int(sub["id"]),))
     blocked = any(any(word in note for word in ("安全", "失败", "没能删除", "没有删除下载", "授权", "需要在光鸭", "没有删除下载目录"))
                   for note in result["notes"])
     if not blocked:

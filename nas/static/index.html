@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261211a">
+<link rel="stylesheet" href="static/style.css?v=20261213b">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -69,7 +69,7 @@
   </section>
   <section class="panel tasks-jobs">
     <div class="section-head"><div><h2>下载与转存</h2><p>手动下载和自动追剧的转存记录都在这里。</p></div></div>
-    <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
+    <div id="taskFilters" class="segmented filter-tabs"><button class="active" data-status="all">全部</button><button data-status="active">进行中</button><button data-status="transferred">转存完成</button><button data-status="completed">已完成</button><button data-status="error">失败</button></div>
     <div id="jobs" class="job-list"></div>
   </section>
   </div>
@@ -93,8 +93,9 @@
             <section class="settings-card"><div class="card-title"><span>⌕</span><div><h2>清晰度与搜索范围</h2><p>应用自带搜片服务，并同时使用内置快搜；无需额外配置。</p></div></div>
               <div class="notice compact">搜片服务由应用内置，无需也不能另外配置。资源搜索自动使用「网盘授权」里已授权的网盘：授权了哪个就搜哪个，未授权的不搜。豆瓣影片不受影响。</div>
               <label>需要的清晰度</label><div class="check-row">
-                <label><input type="checkbox" name="quality" value="2160p">2160p</label><label><input type="checkbox" name="quality" value="1080p">1080p</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux</label>
+                <label><input type="checkbox" name="quality" value="1080p">1080p（推荐）</label><label><input type="checkbox" name="quality" value="2160p">2160p（4K）</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux（原盘）</label>
               </div>
+              <small class="field-help">只展示并自动选择你勾选的清晰度；未勾选 2160p（4K）或 Remux 时绝不会排在前面或被自动选中。同时勾选多项时按从左到右优先 1080p。</small>
             </section>
             <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
               <label>自动追剧默认保存位置</label>
@@ -240,7 +241,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261213a"></script>
+<script src="static/app.js?v=20261213b"></script>
 </body></html>
 
 

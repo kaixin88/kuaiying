@@ -135,6 +135,7 @@ def state_payload() -> dict:
         auth_state[drive] = entry
     return {"config": public_config(cfg), "resolved_download_root": download_root,
             "download_root_error": download_error,
+            "patrol_running": core.is_patrol_active(),
             "auth": auth_state,
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "jobs": core.list_transfer_jobs(),
@@ -142,7 +143,8 @@ def state_payload() -> dict:
 
 
 def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
-                      progress_key: str = "", timeout: float | None = None) -> list[dict]:
+                      progress_key: str = "", timeout: float | None = None,
+                      preferred_qualities: list[str] | None = None) -> list[dict]:
     """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。
 
     timeout 到了不再等剩下的检测，先把已确认的返回；未完成的按「待确认」一并展示，
@@ -214,7 +216,7 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
     for item in pending:
         item["unverified"] = True
         kept.append(item)
-    kept.sort(key=core.candidate_sort_key)
+    kept.sort(key=lambda x: core.candidate_sort_key(x, preferred_qualities=preferred_qualities))
     return kept
 
 
@@ -222,10 +224,16 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
                          verify: bool = True, filter_quality: bool = True,
                          limit: int = 80) -> list[dict]:
     """过滤清晰度、验活，并把可操作片源放进短期缓存。"""
+    wanted = list(cfg.get("qualities") or ["1080p"])
     if filter_quality:
-        items = [x for x in items if not x.get("quality") or x.get("quality") in cfg.get("qualities", [])]
+        items = [
+            x for x in items
+            if not core.is_higher_unselected_quality(x.get("quality"), wanted, str(x.get("raw_title") or ""))
+            and (not x.get("quality") or x.get("quality") in wanted)
+        ]
     if verify and cfg.get("verify_links", True):
-        items = verify_candidates(items, progress_key=progress_key, timeout=8)
+        items = verify_candidates(items, progress_key=progress_key, timeout=6,
+                                  preferred_qualities=wanted if filter_quality else None)
     else:
         items = items[:limit]
     result = []
@@ -255,7 +263,7 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
 def _pool_key(title: str, cfg: dict | None = None, mode="full") -> tuple:
     cfg = cfg or core.load_config()
     return (str(core.DB_FILE), re.sub(r"\s+", "", str(title or "")).lower(), mode,
-            tuple(sorted(cfg.get("source_drives") or [])), tuple(sorted(cfg.get("qualities") or [])),
+            tuple(sorted(cfg.get("source_drives") or [])), tuple(cfg.get("qualities") or []),
             json.dumps([cfg.get("search_services"), cfg.get("internal_search_services"),
                         cfg.get("kuaisou_enabled", True)], sort_keys=True))
 
@@ -264,7 +272,7 @@ def _pool_key(title: str, cfg: dict | None = None, mode="full") -> tuple:
 # 用户/前端稍后再查同一个接口即可拿到结果，搜索本身不被响应时限截断。
 SEARCH_TASKS: dict[tuple, dict] = {}
 SEARCH_TASK_LOCK = threading.Lock()
-SEARCH_WAIT = 20
+SEARCH_WAIT = 18
 SEARCH_TASK_TTL = 600
 
 
@@ -287,10 +295,14 @@ def full_search_task(title: str, cfg: dict) -> dict:
     def work():
         try:
             items, meta = core.aggregate_search(title, cfg, True, include_fast=True)
-            pool_store(title, items, verify=True, cfg=cfg)
-            task["meta"] = meta or {}
-            task["empty"] = not items
-            task["failed"] = bool(task["meta"].get("warning") or task["meta"].get("errors"))
+            meta = dict(meta or {})
+            before_store = len(items)
+            kept_count = pool_store(title, items, verify=True, cfg=cfg)
+            if before_store > kept_count:
+                meta["filtered_quality"] = int(meta.get("filtered_quality") or 0) + (before_store - kept_count)
+            task["meta"] = meta
+            task["empty"] = kept_count == 0
+            task["failed"] = bool(meta.get("warning") or meta.get("errors"))
         except Exception as exc:
             task["error"] = str(exc)
             task["failed"] = True
@@ -304,26 +316,37 @@ def full_search_task(title: str, cfg: dict) -> dict:
 
 def pool_store(title: str, rows: list[dict], verify: bool, cfg: dict | None = None) -> int:
     """把一次搜索的全部候选存进池子，返回可用总条数（超过上限只留前 300 条）。"""
+    eff_cfg = cfg or core.load_config()
     rows = [x for x in rows if x.get("pan_type") in core.DRIVES
-            and core.detect_pan(x.get("share_url") or "") == x.get("pan_type")][:POOL_MAX_ROWS]
+            and core.detect_pan(x.get("share_url") or "") == x.get("pan_type")]
+    if verify:
+        wanted = list(eff_cfg.get("qualities") or ["1080p"])
+        rows = [
+            x for x in rows
+            if not core.is_higher_unselected_quality(x.get("quality"), wanted, str(x.get("raw_title") or ""))
+            and (not x.get("quality") or x.get("quality") in wanted)
+        ]
+        rows.sort(key=lambda r: core.candidate_sort_key(r, preferred_qualities=wanted))
+    rows = rows[:POOL_MAX_ROWS]
     now = time.time()
     with POOL_LOCK:
         for key in [k for k, v in SEARCH_POOLS.items() if now - v["ts"] > 3600]:
             SEARCH_POOLS.pop(key, None)
-        SEARCH_POOLS[_pool_key(title, cfg, "full" if verify else "all")] = {"rows": rows, "verify": verify, "ts": now,
-                                          "total": len(rows)}
+        SEARCH_POOLS[_pool_key(title, eff_cfg, "full" if verify else "all")] = {
+            "rows": rows, "verify": verify, "ts": now, "total": len(rows),
+        }
     return len(rows)
 
 
 def pool_page(title: str, page: int, cfg: dict | None = None, mode="full") -> tuple[list[dict], dict]:
     """按页取候选；验活模式下空页自动往后翻，最多连翻 3 页，避免一整页全失效。"""
+    eff_cfg = cfg or core.load_config()
     with POOL_LOCK:
-        pool = SEARCH_POOLS.get(_pool_key(title, cfg, mode))
+        pool = SEARCH_POOLS.get(_pool_key(title, eff_cfg, mode))
         if pool:
             pool["ts"] = time.time()
     if not pool:
         raise ValueError("搜索结果已过期，请重新搜索后再加载更多")
-    cfg = core.load_config()
     page = max(1, int(page))
     total = pool["total"]
     result: list[dict] = []
@@ -332,7 +355,7 @@ def pool_page(title: str, page: int, cfg: dict | None = None, mode="full") -> tu
         rows = pool["rows"][start:start + PAGE_SIZE]
         if not rows:
             break
-        result = build_search_results(rows, cfg, verify=pool["verify"], filter_quality=False,
+        result = build_search_results(rows, eff_cfg, verify=pool["verify"], filter_quality=pool["verify"],
                                       limit=PAGE_SIZE, progress_key=title if pool["verify"] else "")
         if not pool["verify"]:
             for row in result:
@@ -604,6 +627,7 @@ class Handler(BaseHTTPRequestHandler):
                 drives = authorized_drives()
                 if not drives:
                     self.json({"ok": True, "title": title, "results": [], "drives": [],
+                               "search_state": "no_auth",
                                "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
                     return
                 search_cfg = dict(cfg)
@@ -616,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     result, resource_error = [], str(exc)
                 self.json({"ok": True, "title": title, "results": result, "drives": drives,
-                           "resource_error": resource_error})
+                           "search_state": "fast", "resource_error": resource_error})
             elif route == "/api/search/resources":
                 title = core.validate_title(data.get("title"))
                 cfg = core.load_config()
@@ -626,17 +650,20 @@ class Handler(BaseHTTPRequestHandler):
                 search_cfg["request_timeout"] = min(int(search_cfg.get("request_timeout") or 25), core.MAX_SEARCH_TIMEOUT)
                 if not drives:
                     self.json({"ok": True, "title": title, "results": [], "drives": [],
+                               "search_state": "no_auth",
                                "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
                     return
                 clean_meta = {}
                 page_meta = {"page": 1, "total": 0, "page_size": PAGE_SIZE, "has_more": False}
+                search_state = "done"
                 try:
                     task = full_search_task(title, search_cfg)
                     task["event"].wait(SEARCH_WAIT)
                     clean_meta = task.get("meta") or {}
                     if not task["done"]:
                         self.json({"ok": True, "title": title, "results": [], "drives": drives,
-                                   "searching": True, "retry_after": 3, "page": 1, "total": 0,
+                                   "searching": True, "search_state": "searching",
+                                   "retry_after": 3, "page": 1, "total": 0,
                                    "page_size": PAGE_SIZE, "has_more": False,
                                    "resource_error": "正在后台查询片源，通常 10–30 秒出结果；"
                                                      "稍后会自动刷新，不用重新搜索"})
@@ -644,39 +671,70 @@ class Handler(BaseHTTPRequestHandler):
                     if task.get("error"):
                         raise RuntimeError(task["error"])
                     result, page_meta = pool_page(title, 1, search_cfg)
-                    resource_error = "" if result else str(clean_meta.get("warning") or "")
+                    resource_error = ""
+                    if not result:
+                        resource_error = str(clean_meta.get("warning") or "")
+                        if not resource_error and clean_meta.get("errors"):
+                            resource_error = "部分搜索源暂时不可用：" + "；".join(clean_meta["errors"])[:500]
+                        if resource_error:
+                            search_state = "service_error"
+                        elif int(clean_meta.get("filtered_quality") or 0) > 0:
+                            search_state = "filtered_empty"
+                            wanted_text = " / ".join(search_cfg.get("qualities") or ["1080p"])
+                            resource_error = (f"没有符合已选清晰度（{wanted_text}）的片源；"
+                                              f"已按你的设置隐藏 {clean_meta['filtered_quality']} 条高码率/4K 片源")
                 except Exception as exc:
                     result, resource_error = [], str(exc)
+                    search_state = "service_error"
                 core.log_activity(f"网页搜索资源：{title}，本轮 {len(result)} 条 / 共 {page_meta['total']} 条")
                 self.json({"ok": True, "title": title, "results": result, "drives": drives,
-                           "resource_error": resource_error, "clean_meta": clean_meta, **page_meta})
+                           "search_state": search_state, "resource_error": resource_error,
+                           "clean_meta": clean_meta, **page_meta})
             elif route == "/api/search/resources/status":
                 title = core.validate_title(data.get("title"))
                 drives = authorized_drives()
+                if not drives:
+                    self.json({"ok": True, "title": title, "searching": False, "search_state": "no_auth",
+                               "results": [], "drives": [], "total": 0, "page": 1, "page_size": PAGE_SIZE,
+                               "has_more": False, "resource_error": "还没有授权任何网盘，资源搜索已暂停；先到设置完成授权"})
+                    return
                 search_cfg = dict(core.load_config(), source_drives=drives)
                 key = _pool_key(title, search_cfg)
                 with SEARCH_TASK_LOCK:
                     task = SEARCH_TASKS.get(key)
+                if not task:
+                    with POOL_LOCK:
+                        has_pool = key in SEARCH_POOLS
+                    if not has_pool:
+                        task = full_search_task(title, search_cfg)
                 if task and not task["done"]:
-                    self.json({"ok": True, "title": title, "searching": True, "results": [],
-                               "drives": drives, "total": 0, "page": 1, "page_size": PAGE_SIZE,
-                               "has_more": False,
-                               "resource_error": "正在后台查询片源，稍后自动显示"})
+                    self.json({"ok": True, "title": title, "searching": True, "search_state": "searching",
+                               "results": [], "drives": drives, "total": 0, "page": 1, "page_size": PAGE_SIZE,
+                               "has_more": False, "resource_error": "正在后台查询片源，稍后自动显示"})
                     return
                 if task and task.get("error"):
-                    self.json({"ok": True, "title": title, "searching": False, "results": [],
-                               "drives": drives, "total": 0, "page": 1, "page_size": PAGE_SIZE,
+                    self.json({"ok": True, "title": title, "searching": False, "search_state": "service_error",
+                               "results": [], "drives": drives, "total": 0, "page": 1, "page_size": PAGE_SIZE,
                                "has_more": False, "resource_error": task["error"]})
                     return
                 result, page_meta = pool_page(title, 1, search_cfg)
                 resource_error = ""
-                if not result and task:
-                    meta = task.get("meta") or {}
-                    resource_error = str(meta.get("warning") or "")
-                    if not resource_error and meta.get("errors"):
-                        resource_error = "部分搜索源暂时不可用：" + "；".join(meta["errors"])[:500]
-                self.json({"ok": True, "title": title, "searching": False, "results": result,
-                           "drives": drives, "resource_error": resource_error, **page_meta})
+                search_state = "done"
+                clean_meta = (task.get("meta") if task else None) or {}
+                if not result:
+                    resource_error = str(clean_meta.get("warning") or "")
+                    if not resource_error and clean_meta.get("errors"):
+                        resource_error = "部分搜索源暂时不可用：" + "；".join(clean_meta["errors"])[:500]
+                    if resource_error:
+                        search_state = "service_error"
+                    elif int(clean_meta.get("filtered_quality") or 0) > 0:
+                        search_state = "filtered_empty"
+                        wanted_text = " / ".join(search_cfg.get("qualities") or ["1080p"])
+                        resource_error = (f"没有符合已选清晰度（{wanted_text}）的片源；"
+                                          f"已按你的设置隐藏 {clean_meta['filtered_quality']} 条高码率/4K 片源")
+                self.json({"ok": True, "title": title, "searching": False, "search_state": search_state,
+                           "results": result, "drives": drives, "resource_error": resource_error,
+                           "clean_meta": clean_meta, **page_meta})
             elif route == "/api/search/resources/more":
                 title = core.validate_title(data.get("title"))
                 page = int(data.get("page") or 2)
@@ -944,6 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise ValueError(f"下载目录无法使用：{root}。请确认这个目录存在，且允许本应用写入（{exc.strerror or exc}）")
         core.save_config(cfg)
+        clear_search_state()
         self.json({"ok": True, "resolved_download_root": str(core.download_root_path(cfg))})
 
     def log_message(self, fmt, *args):

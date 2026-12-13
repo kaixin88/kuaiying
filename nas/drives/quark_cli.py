@@ -584,7 +584,6 @@ class QuarkClient:
         ranges = self.split_ranges(total, threads)
         if len(ranges) <= 1:
             return False
-        file_lock = threading.Lock()
         progress_lock = threading.Lock()
         abort = threading.Event()
         written = [0]
@@ -606,26 +605,25 @@ class QuarkClient:
                     raise RuntimeError("任务已取消")
                 headers = dict(self.DOWNLOAD_HEADERS, Range=f"bytes={pos}-{end}")
                 try:
-                    # read timeout 45s：断流（服务端不再吐字节）会在这里抛异常，
-                    # 由下一轮从 pos 续传，而不是挂在死连接上干等。
+                    # 每个分片使用独立文件句柄在各自区间顺序写入，避免多线程共用句柄跨 GB 来回 seek 抢锁。
                     with requests.get(url, headers=headers, cookies=self.client.cookies,
                                       stream=True, allow_redirects=True, timeout=(30, 45)) as response:
                         if response.status_code != 206:
                             abort.set()
                             raise _RangeUnsupported()
-                        for block in response.iter_content(1 << 20):
-                            if abort.is_set():
-                                raise RuntimeError("任务已取消")
-                            if not block:
-                                continue
-                            take = min(len(block), end - pos + 1)
-                            with file_lock:
-                                handle.seek(pos)
-                                handle.write(block[:take])
-                            pos += take
-                            bump(take)
-                            if pos > end:
-                                break
+                        with open(save_path, "r+b") as seg_handle:
+                            seg_handle.seek(pos)
+                            for block in response.iter_content(1 << 20):
+                                if abort.is_set():
+                                    raise RuntimeError("任务已取消")
+                                if not block:
+                                    continue
+                                take = min(len(block), end - pos + 1)
+                                seg_handle.write(block[:take])
+                                pos += take
+                                bump(take)
+                                if pos > end:
+                                    break
                     if pos <= end:
                         raise RuntimeError(f"分段下载提前结束：{pos}/{end}")
                     return
@@ -644,10 +642,22 @@ class QuarkClient:
         try:
             with open(save_path, "wb") as handle:
                 handle.truncate(total)
-                with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-                    futures = [pool.submit(fetch, part) for part in ranges]
-                    for future in futures:
+            with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                futures = [pool.submit(fetch, part) for part in ranges]
+                errors = []
+                for future in futures:
+                    try:
                         future.result()
+                    except Exception as exc:
+                        errors.append(exc)
+            # 任一分片发现服务端不支持 Range 时，其它分片会被 abort 成“任务已取消”；
+            # 以 RangeUnsupported 为准回退单连接，不能被其它线程的取消异常掩盖。
+            if any(isinstance(exc, _RangeUnsupported) for exc in errors):
+                if os.path.exists(save_path):
+                    os.remove(save_path)
+                return False
+            if errors:
+                raise errors[0]
         except _RangeUnsupported:
             if os.path.exists(save_path):
                 os.remove(save_path)
@@ -689,14 +699,15 @@ class QuarkClient:
         raise RuntimeError(f"下载中断（已写入 {written} 字节）：{last_error}")
 
     def download_file(self, file_id: str, save_path: str, progress=None, threads: int = 4,
-                      total_cb=None) -> str:
-        """每个文件固定切 4–6 段并发；探测到总大小后先回调 total_cb，便于显示真实进度。"""
-        import requests
+                      total_cb=None, known_size: int = 0) -> str:
+        """每个文件固定切 4–6 段并发；已知精确大小时直接并发拉取，省去额外探测往返。"""
         url = self.get_download_url(file_id)
-        try:
-            total = self._probe_download(url)
-        except Exception:
-            total = 0
+        total = int(known_size or 0)
+        if total <= 0:
+            try:
+                total = self._probe_download(url)
+            except Exception:
+                total = 0
         if total and total_cb:
             try:
                 total_cb(total)

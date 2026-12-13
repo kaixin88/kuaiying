@@ -74,7 +74,8 @@ def _request_json(url: str, timeout: float, deadline: float | None = None) -> di
                 left = remaining()
                 cmd[cmd.index("--max-time") + 1] = str(left)
                 cmd[cmd.index("--connect-timeout") + 1] = str(min(8, left))
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=left)
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", timeout=left)
             except (OSError, subprocess.SubprocessError) as exc:
                 last_error = str(exc)
             else:

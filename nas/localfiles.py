@@ -78,12 +78,29 @@ def allocate_names(entries: list[dict], name_key: str, id_key: str) -> list[tupl
     return result
 
 
+FAST_HASH_THRESHOLD = 64 * 1024 * 1024
+FAST_HASH_SAMPLE = 4 * 1024 * 1024
+
+
 def digest(path: Path, algorithm="sha256") -> str:
     value = hashlib.new(algorithm)
     with path.open("rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             value.update(block)
     return value.hexdigest()
+
+
+def fingerprint(path: Path) -> str:
+    """小文件算完整 SHA-256；大视频抽样首/中/尾各 4MB + 大小，避免几十 GB 文件下完后卡在 99% 全盘重读。"""
+    size = path.stat().st_size
+    if size < FAST_HASH_THRESHOLD:
+        return digest(path)
+    value = hashlib.sha256(f"size:{size}:".encode())
+    with path.open("rb") as source:
+        for offset in (0, max(0, (size - FAST_HASH_SAMPLE) // 2), max(0, size - FAST_HASH_SAMPLE)):
+            source.seek(offset)
+            value.update(source.read(FAST_HASH_SAMPLE))
+    return "sample256:" + value.hexdigest()
 
 
 def save_manifest(destination: Path, files: list[dict]) -> dict:
@@ -97,14 +114,13 @@ def save_manifest(destination: Path, files: list[dict]) -> dict:
             raise RuntimeError("下载文件清单不完整或存在路径碰撞，已保留网盘文件")
         used.add(key)
         identities.add(identity)
-        size = target.stat().st_size
+        stat = target.stat()
+        size = stat.st_size
         expected = item.get("size")
         if expected is not None and int(expected) != size:
             raise RuntimeError("下载文件大小与远端清单不一致：" + relative)
-        if item.get("md5") and digest(target, "md5").lower() != str(item["md5"]).lower():
-            raise RuntimeError("下载文件校验和不一致：" + relative)
         rows.append({"id": identity, "relative": relative, "size": size,
-                     "mtime_ns": target.stat().st_mtime_ns, "sha256": digest(target)})
+                     "mtime_ns": stat.st_mtime_ns, "sha256": fingerprint(target)})
         total += size
     if not rows:
         raise RuntimeError("下载结果为空，已保留网盘文件")
@@ -131,11 +147,13 @@ def verify_manifest(destination: Path) -> bool:
             stat = target.stat()
             if stat.st_size != item["size"]:
                 return False
-            # 下载完成时记录的 mtime 没变，就不必把几十 GB 视频再完整读一遍；
-            # 有任何改动（包括同大小改写）都会回到 SHA-256 全量校验。
+            # 下载完成时记录的 mtime 没变，就不必把几十 GB 视频再读一遍；
+            # 有任何改动（包括同大小改写）都会回到指纹/哈希校验。
             if item.get("mtime_ns") is not None and stat.st_mtime_ns == item["mtime_ns"]:
                 continue
-            if digest(target) != item["sha256"]:
+            expected_hash = str(item["sha256"])
+            actual_hash = fingerprint(target) if expected_hash.startswith("sample256:") else digest(target)
+            if actual_hash != expected_hash:
                 return False
     except (OSError, KeyError, TypeError):
         return False

@@ -82,7 +82,53 @@ def candidate_size_tier(item: dict, is_movie: bool | None = None) -> int:
     return 0 if size <= int(1.5 * 1024 ** 3) * episodes else 1
 
 
-def candidate_sort_key(item: dict, is_movie: bool | None = None) -> tuple:
+def is_dual_quality(text: str) -> bool:
+    """标题同时包含 4K/2160p 与 1080/720 等双版本标记时，整包往往存有两套视频。"""
+    value = (text or "").lower()
+    has_4k = "2160" in value or bool(re.search(r"(?<![0-9a-z])(?:4k|uhd)(?![0-9a-z])", value))
+    has_hd = bool(re.search(r"(?<![0-9])(?:1080[pi]?|720p)(?![0-9])", value))
+    return (has_4k and has_hd) or ("双版本" in value and has_4k)
+
+
+def is_higher_unselected_quality(quality: str | None, qualities: list[str] | None,
+                                 raw_title: str = "") -> bool:
+    """用户未勾选高码率（如只选 1080p 未选 4K/Remux）时，拦截更高档位及含 4K 的双版本包。"""
+    wanted = [q for q in (qualities or []) if q in QUALITY_RANK] or ["1080p"]
+    best_wanted_rank = min(QUALITY_RANK[q] for q in wanted)
+    if raw_title and is_dual_quality(raw_title) and best_wanted_rank > QUALITY_RANK["2160p"]:
+        return True
+    if not quality or quality in wanted:
+        return False
+    rank = QUALITY_RANK.get(quality)
+    return rank is not None and rank < best_wanted_rank
+
+
+def preferred_quality_rank(item: dict, qualities: list[str] | None) -> tuple[int, int]:
+    """按用户所选清晰度顺序排优先级：命中项排第 0 档，无标常规片源第 1 档，向下回退第 2 档，未选高码率第 3 档。"""
+    wanted = [q for q in (qualities or []) if q in QUALITY_RANK]
+    q = str(item.get("quality") or "")
+    raw_title = str(item.get("raw_title") or "")
+    if not wanted:
+        return 0, QUALITY_RANK.get(q, 9)
+    if is_higher_unselected_quality(q or None, wanted, raw_title):
+        return 3, QUALITY_RANK.get(q, 9)
+    if q in wanted:
+        return 0, wanted.index(q)
+    if not q:
+        return 1, 0
+    return 2, quality_distance(item, wanted)
+
+
+def candidate_sort_key(item: dict, is_movie: bool | None = None,
+                       preferred_qualities: list[str] | None = None) -> tuple:
+    if preferred_qualities is not None:
+        q_tier, q_order = preferred_quality_rank(item, preferred_qualities)
+        # 未勾选的高码率永远排最后；其余仍先看体积，再看用户选的清晰度顺序。
+        unselected_penalty = 1 if q_tier == 3 else 0
+        dual_penalty = 1 if is_dual_quality(str(item.get("raw_title") or "")) else 0
+        return (unselected_penalty, candidate_size_tier(item, is_movie), q_tier, dual_penalty,
+                q_order, source_priority(item), -coverage_end(item),
+                -int(item.get("file_count") or 0), -(item.get("size_bytes") or 0))
     quality = QUALITY_RANK.get(item.get("quality") or "", 9)
     # 先保证体积正常，再看清晰度/来源/覆盖：4K 单集 2GB 会让位给 1080p 单集 1GB；
     # 只有全是超大盘时才回退到超大盘。
@@ -92,8 +138,13 @@ def candidate_sort_key(item: dict, is_movie: bool | None = None) -> tuple:
 
 
 def quality_distance(item: dict, qualities: list[str]) -> int:
-    """片源清晰度和订阅设置的距离，用来在没命中时挑最接近的一条。"""
-    rank = QUALITY_RANK.get(str(item.get("quality") or ""), 9)
+    """片源清晰度和订阅设置的距离，用来在没命中时挑最接近的一条（绝不向未勾选的更高清晰度靠近）。"""
+    raw = str(item.get("quality") or "")
+    if is_higher_unselected_quality(raw or None, qualities, str(item.get("raw_title") or "")):
+        return 99
+    if not raw:
+        return 0
+    rank = QUALITY_RANK.get(raw, 9)
     wanted = [QUALITY_RANK.get(q, 9) for q in (qualities or [])] or [QUALITY_RANK["1080p"]]
     return min(abs(rank - target) for target in wanted)
 
@@ -107,7 +158,8 @@ def pansou_source(raw: str) -> tuple[str, str]:
     return f"pansou:{channel}", f"Pansou · {channel}"
 DEFAULT_CONFIG = {
     "source_drives": list(DRIVES),
-    "target_drive": "quark",    "qualities": ["2160p", "1080p"],
+    "target_drive": "quark",
+    "qualities": ["1080p"],
     "first_drive": "",
     "search_services": [],
     "internal_search_services": [],
@@ -1073,19 +1125,50 @@ def update_transfer_job(job_id: int, allow_canceled: bool = False, **fields) -> 
         db.execute(f"UPDATE transfer_jobs SET {columns} WHERE {where}", (*values.values(), *args))
 
 
+def _enrich_job(item: dict) -> dict:
+    item["episode_label"] = coverage_label(coverage_of(item.get("raw_title") or item.get("title") or ""),
+                                           item.get("raw_title") or "")
+    action = str(item.get("action") or "")
+    status = str(item.get("status") or "")
+    remote_folder = str(item.get("remote_folder") or "").strip()
+    cleanup_done = str(item.get("cleanup_status") or "") == "done"
+    oversize_deleted = "片源过大" in str(item.get("error") or item.get("message") or "")
+    transfer_done = bool(
+        (action == "transfer" and status == "completed")
+        or (action == "download" and remote_folder and not cleanup_done and not oversize_deleted)
+    )
+    item["transfer_done"] = transfer_done
+    if status == "transferring":
+        label = "转存中"
+    elif status == "completed":
+        label = "转存完成" if action == "transfer" else "下载完成"
+    elif status == "queued":
+        label = "转存完成 · 等待下载" if transfer_done else "排队中"
+    elif status == "downloading":
+        label = "转存完成 · 下载中" if transfer_done else "下载中"
+    elif status == "cleaning":
+        label = "下载完成 · 清理中"
+    elif status == "error":
+        if item.get("cancel_requested"):
+            label = "已取消（网盘已转存）" if (transfer_done and not item.get("cleanup_requested")) else "已取消"
+        else:
+            label = "下载失败（网盘已转存）" if transfer_done else "失败"
+    else:
+        label = status
+    item["status_label"] = label
+    return item
+
+
 def get_transfer_job(job_id: int) -> dict | None:
     with closing(db_connect()) as db:
         row = db.execute("SELECT * FROM transfer_jobs WHERE id=?", (job_id,)).fetchone()
-        return dict(row) if row else None
+        return _enrich_job(dict(row)) if row else None
 
 
 def list_transfer_jobs(limit: int = 60) -> list[dict]:
     db = db_connect()
     rows = [dict(r) for r in db.execute("SELECT * FROM transfer_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
-    for item in rows:
-        item["episode_label"] = coverage_label(coverage_of(item.get("raw_title") or item.get("title") or ""),
-                                              item.get("raw_title") or "")
-    return rows
+    return [_enrich_job(item) for item in rows]
 
 
 def remove_subscription(sub_id: int) -> None:
@@ -1278,12 +1361,16 @@ def quality_of(text: str) -> str | None:
     value = (text or "").lower()
     if "remux" in value:
         return "remux"
-    # 标题常见「4K更至13」「4K更11」：4K 后面直接跟中文，不能依赖 \b 词边界。
-    if "2160p" in value or re.search(r"(?<![0-9a-z])4k(?![0-9a-z])", value):
+    # 标题常见「4K更至13」「UHD」「臻彩」：4K 后面可能直接跟中文，不能依赖 \b 词边界。
+    if ("2160p" in value or "2160i" in value
+            or re.search(r"(?<![0-9a-z])(?:4k|uhd)(?![0-9a-z])", value)
+            or "臻彩" in value or "帧享" in value):
         return "2160p"
-    if "1080p" in value:
+    if ("1080p" in value or "1080i" in value
+            or re.search(r"(?<![0-9a-z])fhd(?![0-9a-z])", value)
+            or re.search(r"(?:蓝光|超清|bd|hd)\s*1080(?![0-9])", value)):
         return "1080p"
-    if "720p" in value:
+    if "720p" in value or re.search(r"(?<![0-9a-z])hd720(?![0-9a-z])", value):
         return "720p"
     return None
 
@@ -1872,8 +1959,9 @@ def _dedupe_key(row: dict) -> tuple:
     return note, row.get("quality") or "", coverage
 
 
-def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]:
-    """同一条片名/清晰度/集数覆盖的多条分享，只留体积最大、优先网盘那份。"""
+def dedupe_candidates(rows: list[dict], preferred_drive: str = "",
+                      preferred_qualities: list[str] | None = None) -> list[dict]:
+    """同一条片名/清晰度/集数覆盖的多条分享，只留体积合理、优先清晰度与网盘那份。"""
     best: dict[tuple, dict] = {}
     for row in rows:
         key = _dedupe_key(row)
@@ -1882,12 +1970,18 @@ def dedupe_candidates(rows: list[dict], preferred_drive: str = "") -> list[dict]
             best[key] = row
             continue
         def score(item):
-            return (-candidate_size_tier(item),
+            q_rank = (preferred_quality_rank(item, preferred_qualities)
+                      if preferred_qualities is not None
+                      else (0, QUALITY_RANK.get(item.get("quality"), 99)))
+            return (-(1 if q_rank[0] == 3 else 0),
+                    -candidate_size_tier(item),
+                    -q_rank[0],
+                    0 if is_dual_quality(str(item.get("raw_title") or "")) else 1,
                     -source_priority(item),
                     int(item.get("size_bytes") or 0) > 0,
                     int(item.get("size_bytes") or 0),
                     1 if item.get("pan_type") == preferred_drive else 0,
-                    -QUALITY_RANK.get(item.get("quality"), 99))
+                    -q_rank[1])
         if score(row) > score(current):
             best[key] = row
     return list(best.values())
@@ -1899,12 +1993,17 @@ def fast_search(title: str, cfg: dict, douban_id: str = "") -> list[dict]:
         return []
     cfg = dict(cfg, _deadline=min(float(cfg.get("_deadline") or float("inf")), time.monotonic() + SEARCH_BUDGET))
     import kuaisou
+    wanted = list(cfg.get("qualities") or ["1080p"])
     rows = []
     for row in kuaisou.search(title, douban_id, cfg):
-        if row["pan_type"] in cfg["source_drives"] and row.get("quality") in cfg["qualities"]:
+        if row["pan_type"] not in cfg["source_drives"]:
+            continue
+        if is_higher_unselected_quality(row.get("quality"), wanted, str(row.get("raw_title") or "")):
+            continue
+        if not row.get("quality") or row.get("quality") in wanted:
             rows.append(row)
-    rows = dedupe_candidates(rows, str(cfg.get("target_drive") or ""))
-    rows.sort(key=candidate_sort_key)
+    rows = dedupe_candidates(rows, str(cfg.get("target_drive") or ""), wanted)
+    rows.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted))
     return rows
 
 
@@ -1912,26 +2011,32 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                      include_fast: bool = True):
     """先查内部片源 Provider，再查 Pansou 聚合；失败或空结果自动降级。
 
-    确定性去重永远先跑；可选 AI 清洗只在配置了接口后做软过滤。
+    确定性去重永远先跑；未勾选的高码率（如 4K/Remux）严格剔除，绝不排到前面或误选；
+    可选 AI 清洗只在配置了接口后做软过滤。
     """
     cfg = dict(cfg, _deadline=min(float(cfg.get("_deadline") or float("inf")), time.monotonic() + SEARCH_BUDGET))
+    wanted_qualities = list(cfg.get("qualities") or ["1080p"])
     found: dict[str, dict] = {}
+    filtered_higher_sigs: set[str] = set()
     errors = []
     kuaisou_count = 0
     kuaisou_error = ""
-    started = time.monotonic()
     if include_fast and cfg.get("kuaisou_enabled", True):
         try:
             import kuaisou
             for row in kuaisou.search(title, douban_id, cfg):
-                if row["pan_type"] in cfg["source_drives"] and row.get("quality") in cfg["qualities"]:
-                    found.setdefault(row["signature"], row)
-                    kuaisou_count += 1
+                if row["pan_type"] not in cfg["source_drives"]:
+                    continue
+                if is_higher_unselected_quality(row.get("quality"), wanted_qualities, str(row.get("raw_title") or "")):
+                    filtered_higher_sigs.add(row["signature"])
+                    continue
+                found.setdefault(row["signature"], row)
+                kuaisou_count += 1
         except Exception as exc:
             kuaisou_error = str(exc)
             errors.append(f"快搜源: {exc}")
             log(f"快搜源不可用，回退 Pansou：{exc}")
-    # 「片名 + 空格 + 类型」是常见写法：先用原串查，结果太少再用空间前的片名补搜。
+    # 「片名 + 空格 + 类型」是常见写法：先用原串查，结果太少再用空格前的片名补搜。
     variants = title_variants(title)
     plain = variants[1] if len(variants) > 1 else title
     services = []
@@ -1957,11 +2062,15 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                 errors.append(f"{service.get('name') if isinstance(service, dict) else service}: {exc}")
                 continue
             for row in rows:
-                if row["pan_type"] in cfg["source_drives"]:
-                    found.setdefault(row["signature"], row)
+                if row["pan_type"] not in cfg["source_drives"]:
+                    continue
+                if is_higher_unselected_quality(row.get("quality"), wanted_qualities, str(row.get("raw_title") or "")):
+                    filtered_higher_sigs.add(row["signature"])
+                    continue
+                found.setdefault(row["signature"], row)
             available = {r.get("quality") for r in found.values() if r["pan_type"] in cfg["source_drives"]}
             # 快搜开启时始终补查 Pansou，避免快搜只有一两条就提前截断。
-            if not (include_fast and cfg.get("kuaisou_enabled", True)) and found and set(cfg["qualities"]).issubset(available):
+            if not (include_fast and cfg.get("kuaisou_enabled", True)) and found and set(wanted_qualities).issubset(available):
                 break
         if timed_out:
             break
@@ -1970,8 +2079,8 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             break
     if not services and not (include_fast and cfg.get("kuaisou_enabled", True)):
         raise RuntimeError("还没有可用的搜索源：内置搜片服务未就绪，且内置快搜未启用")
-    warning = search_health_warning(services) if not found and time.monotonic() < cfg["_deadline"] else ""
-    if not found and errors:
+    warning = search_health_warning(services) if not found and not filtered_higher_sigs and time.monotonic() < cfg["_deadline"] else ""
+    if not found and not filtered_higher_sigs and errors:
         # 预算耗尽时 search_health_warning 可能来不及探测，不能让前端看到
         # searching=false + 0 条 + 空 resource_error 的“假成功”。
         detail = "；".join(dict.fromkeys(
@@ -1982,8 +2091,9 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
     for row in merged:
         row.setdefault("coverage_label", coverage_label(row.get("coverage"), row.get("raw_title") or ""))
     before = len(merged)
-    merged = dedupe_candidates(merged, str(cfg.get("target_drive") or ""))
+    merged = dedupe_candidates(merged, str(cfg.get("target_drive") or ""), wanted_qualities)
     meta = {"dedupe_before": before, "dedupe_removed": before - len(merged),
+            "filtered_quality": len(filtered_higher_sigs),
             "kuaisou": {"used": kuaisou_count, "error": kuaisou_error},
             "warning": warning,
             "errors": list(dict.fromkeys(
@@ -1992,7 +2102,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                    "dropped": 0, "error": ""}}
     merged, ai_meta = ai.clean_candidates(plain or title, merged, cfg)
     meta["ai"] = ai_meta
-    merged.sort(key=candidate_sort_key)
+    merged.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted_qualities))
     return (merged, meta) if with_meta else merged
 
 
@@ -2288,30 +2398,43 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     # 每轮重读会把上一轮的记录抹掉，5 轮复检就变成同一部剧提交 5 条下载（1.0.18 的坑）。
     owned = _owned_episodes(db, sub_id, location)
     _merge_owned(owned, _pending_episode_coverages(db, sub_id))
+    search_meta: dict = {}
+    skipped_higher_quality = 0
     for attempt in range(max_rounds):
         if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
             break  # 用户中途删了这部剧，不再继续复检
-        candidates = aggregate_search(title, sub_cfg,
+        raw_search = aggregate_search(
+            title, sub_cfg, with_meta=True,
             douban_id=str((row["douban_id"] if isinstance(row, sqlite3.Row) else row.get("douban_id")) or ""))
+        if isinstance(raw_search, tuple) and len(raw_search) == 2:
+            candidates, search_meta = raw_search
+            search_meta = search_meta or {}
+        else:
+            candidates, search_meta = list(raw_search or []), {}
         candidates = [item for item in candidates if item.get("pan_type") == sub_cfg["target_drive"]]
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
         active = enrich_candidate_sizes(active)
         _merge_owned(owned, _owned_episodes(db, sub_id, location))
-        uncovered = [r for r in active if not _already_covered(r, owned)]
-        skipped = len(active) - len(uncovered)
+        all_uncovered = [r for r in active if not _already_covered(r, owned)]
+        skipped = len(active) - len(all_uncovered)
+        # 严禁向用户未勾选的更高清晰度（如只选 1080p 时的 4K / Remux）回退。
+        uncovered = [r for r in all_uncovered
+                     if not is_higher_unselected_quality(r.get("quality"), sub_cfg["qualities"],
+                                                         str(r.get("raw_title") or ""))]
+        skipped_higher_quality = len(all_uncovered) - len(uncovered) + int(search_meta.get("filtered_quality") or 0)
         last_uncovered = len(uncovered)
         if not uncovered:
-            break  # 本轮片源都已被待下载任务/已入库覆盖，不用再重复搜索同一范围
-        pool = [r for quality in sub_cfg["qualities"] for r in uncovered if r.get("quality") == quality]
+            break  # 本轮可用片源都已被待下载任务/已入库覆盖（或仅有未选的高码率），不用重复搜
+        pool = [r for r in uncovered if r.get("quality") in sub_cfg["qualities"]]
         fallback = False
         if not pool and uncovered:
-            # 一条都没命中设置清晰度时，退回最接近的那条，别整轮空转。
+            # 一条都没命中设置清晰度时，只允许退回未标清晰度常规片源或更低档清晰度（如 720p），绝不向上选 4K。
             pool = sorted(uncovered,
                           key=lambda r: (quality_distance(r, sub_cfg["qualities"]),)
-                          + candidate_sort_key(r, is_movie))
+                          + candidate_sort_key(r, is_movie, sub_cfg["qualities"]))
             fallback = True
         else:
-            pool.sort(key=lambda r: candidate_sort_key(r, is_movie))
+            pool.sort(key=lambda r: candidate_sort_key(r, is_movie, sub_cfg["qualities"]))
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
         checked = 0
         unlabeled_count = 0
@@ -2323,8 +2446,29 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
             quality = item.get("quality") or ""
             resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
                                   (sub_id, item["signature"])).fetchone()
-            if not resource or (resource["transferred_at"] and not local_mode):
+            if not resource:
                 continue
+            if resource["transferred_at"]:
+                if not local_mode:
+                    continue
+                # 本地模式下：若该链接已完成过本地下载（但因标题虚标集数仍差集），不再每轮死循环重下；
+                # 仅在之前只做过云端转存、尚未下到本地时允许补下一次。
+                done_dl = db.execute(
+                    """SELECT 1 FROM transfer_jobs WHERE subscription_id=? AND action='download'
+                       AND status='completed' AND cancel_requested=0""",
+                    (sub_id,),
+                ).fetchall()
+                if done_dl:
+                    done_urls = {
+                        normalize_share_url(r["source_url"])
+                        for r in db.execute(
+                            """SELECT source_url FROM transfer_jobs WHERE subscription_id=?
+                               AND action='download' AND status='completed'""",
+                            (sub_id,),
+                        ).fetchall()
+                    }
+                    if normalize_share_url(resource["share_url"]) in done_urls:
+                        continue
             if _already_covered(item, owned):
                 continue  # 这轮已经拿到同范围，或实际入库已覆盖
             if not (item.get("coverage") or coverage_of(item.get("raw_title") or "")):
@@ -2352,10 +2496,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     db.commit()
                     saved += 1
                     _merge_coverage(owned, item)
-                    record_activity(db, f"{title} {quality}：{note}已提交下载到 NAS（任务 #{job['id']}）")
-                    # 本地模式同一时刻只跑一条下载：并发下同一部剧抢带宽还互相重复，
-                    # 剩下的等它下完，下个巡检周期再补。
-                    break
+                    record_activity(db, f"{title} {quality}：{note}已提交转存并下载到 NAS（任务 #{job['id']}）")
+                    # 不同集数范围的分段片源允许立即并发完成云端秒存，本地拉取由下载队列按顺序串行执行，互不阻塞。
+                    if is_movie:
+                        break
+                    continue
                 except Exception as exc:
                     db.rollback()
                     failed += 1
@@ -2369,9 +2514,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 db.commit()
                 saved += 1
                 consecutive_failures = 0
-                auto_job = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
-                  AND message LIKE '网盘端已入库%' ORDER BY id DESC LIMIT 1""", (title,)).fetchone()
-                job_id = int(auto_job["id"]) if auto_job else create_transfer_job(
+                job_id = create_transfer_job(
                     item, title, "transfer", sub_cfg["target_drive"], False,
                     subscription_id=sub_id)
                 record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
@@ -2390,10 +2533,10 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                                              f"（{samples}），已按能认出的集数统计")
                 except Exception as exc:
                     log(f"入库扫描失败：{exc}")
-                update_transfer_job(job_id, status="completed", remote_folder=transfer["folder"],
+                update_transfer_job(job_id, status="completed", progress=100, remote_folder=transfer["folder"],
                                     source_label=item.get("source_label") or "",
-                                    message=("电影正片已入库" if is_movie else
-                                             (f"网盘端已入库 {cloud_count} {unit}" if cloud_count else "网盘端已入库")))
+                                    message=("转存完成 · 电影正片已入库" if is_movie else
+                                             (f"转存完成 · 网盘端已入库 {cloud_count} {unit}" if cloud_count else "转存完成 · 网盘端已入库")))
                 if is_movie:
                     break
                 # 用真实入库结果判断下一条候选，片源缺集时还能继续补；
@@ -2423,16 +2566,24 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     pending_count = _pending_downloads(db, sub_id) if local_mode else 0
     max_cov = max([coverage_end(x) for x in active] or [0])
     found_text = f"找到 {len(active)} 条可用片源" + (f"，覆盖到第 {max_cov} 集" if max_cov else "")
+    wanted_text = "/".join(sub_cfg.get("qualities") or ["1080p"])
     if saved or failed:
         tail = f"；当前有 {pending_count} 个下载任务" if pending_count else ""
         record_activity(db, f"{title}：本次复检 {rounds} 次、尝试 {checked_total} 条候选，{summary}{tail}")
     elif not active:
-        record_activity(db, f"{title}：本轮没有找到可用片源")
+        if search_meta.get("warning") or search_meta.get("errors"):
+            record_activity(db, f"{title}：搜片服务暂未就绪或响应超时，尚未完成搜索，稍后自动重试")
+        elif skipped_higher_quality:
+            record_activity(db, f"{title}：仅搜到未勾选的高码率/4K 片源（已跳过 {skipped_higher_quality} 条），继续等待 {wanted_text}")
+        else:
+            record_activity(db, f"{title}：已搜索完成，暂未找到可用片源")
     elif pending_count:
         tail = "缺集已纳入待下载" if last_uncovered else "当前片源已在下载队列或已入库"
         record_activity(db, f"{title}：{found_text}；已有 {pending_count} 个下载任务，{tail}")
-    elif skipped and not last_uncovered:
+    elif skipped and not last_uncovered and not skipped_higher_quality:
         record_activity(db, f"{title}：已是最新，现有片源都已转存过")
+    elif skipped_higher_quality and not last_uncovered:
+        record_activity(db, f"{title}：新片源为未勾选的高码率/4K，已按设置跳过，继续等待 {wanted_text}")
     else:
         record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
     db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
@@ -2516,6 +2667,21 @@ def _request_rerun() -> None:
 def _take_rerun() -> bool:
     with closing(db_connect()) as db, transaction(db):
         return bool(db.execute("DELETE FROM runtime_flags WHERE name='rerun'").rowcount)
+
+
+def is_patrol_active() -> bool:
+    """探测后台是否正在跑巡检（或已排队补跑），供前端区分「正在搜」和「搜完没结果」。"""
+    try:
+        with closing(db_connect()) as db:
+            if db.execute("SELECT 1 FROM runtime_flags WHERE name='rerun'").fetchone():
+                return True
+    except Exception:
+        pass
+    handle = _acquire_run_lock()
+    if handle is None:
+        return True
+    _release_run_lock(handle)
+    return False
 
 
 def run_once() -> list[dict]:

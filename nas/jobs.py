@@ -146,6 +146,21 @@ def _cancel_partials(job, cfg):
     return 0
 
 
+def _cleanup_canceled_temp(job: dict) -> str:
+    """取消开启了自动清理的下载任务时，顺带回收本次在 /临时下载 下新建的网盘目录。"""
+    folder = str(job.get("remote_folder") or "").strip()
+    expected = TEMP_REMOTE_ROOT.rstrip("/") + "/"
+    if not job.get("cleanup_requested") or not folder.startswith(expected) or len(folder) <= len(expected):
+        return ""
+    if ".." in folder.split("/"):
+        return ""
+    try:
+        downloads.cleanup_remote(str(job.get("target_drive") or ""), folder)
+        return "done"
+    except Exception:
+        return "failed"
+
+
 def _finalize_canceled_job(job_id: int, job: dict, cfg: dict, removed: int = 0) -> None:
     """工作线程检测到取消信号退出前，把仍在表中的任务收敛为明确的已取消状态。"""
     current = core.get_transfer_job(job_id)
@@ -155,9 +170,21 @@ def _finalize_canceled_job(job_id: int, job: dict, cfg: dict, removed: int = 0) 
         removed += _cancel_partials(job, cfg)
     except Exception:
         pass
-    message = "任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+    temp_state = _cleanup_canceled_temp(current)
+    suffix = ""
+    if removed:
+        suffix += f"，已清理 {removed} 个未完成分片"
+    if temp_state == "done":
+        suffix += "，已清理临时网盘转存"
+    elif current.get("remote_folder") and not current.get("cleanup_requested"):
+        suffix += "（网盘转存已完成并保留）"
+    message = "任务已取消" + suffix
+    extra = {"cleanup_status": "done"} if temp_state == "done" else {}
     core.update_transfer_job(job_id, allow_canceled=True, status="error",
-                             error=message, message=message)
+                             error=message, message=message, **extra)
+    # 已转存且保留在网盘的任务不要撤销资源标记，否则下一轮巡检会重复转存同一分享。
+    if not current.get("remote_folder") or temp_state == "done":
+        core.release_subscription_resource(current.get("subscription_id"), current.get("source_url") or "")
     core.log_activity(f"已取消任务：{job['title']}")
 
 
@@ -167,30 +194,41 @@ def _candidate(job: dict) -> dict:
             "share_url": job["source_url"], "passcode": job.get("source_passcode") or ""}
 
 
-def _progress(job_id: int, done: int, total: int, current: str) -> None:
+def _progress(job_id: int, done: int, total: int, current: str, transferred: bool = False) -> None:
     if core.job_canceled(job_id):
         raise RuntimeError("任务已取消")
     now = time.monotonic()
     if now - _last_progress.get(job_id, 0) < 0.7 and (not total or done < total):
         return
     _last_progress[job_id] = now
-    percent = min(99, round(done * 100 / total)) if total else 1
+    if transferred:
+        percent = min(99, 10 + round(done * 89 / total)) if total else 10
+        prefix = "网盘已转存 · 正在下载 "
+    else:
+        percent = min(99, round(done * 100 / total)) if total else 1
+        prefix = "正在下载 "
     core.update_transfer_job(job_id, status="downloading", progress=percent,
-        downloaded_bytes=int(done), total_bytes=int(total), message="正在下载 " + str(current)[-150:])
+        downloaded_bytes=int(done), total_bytes=int(total), message=prefix + str(current)[-140:])
 
 
 def _wait_download_slot(job_id: int) -> bool:
-    """全局下载槽：同一时间只下一个文件，后来者保持排队状态，按提交顺序进入。
+    """全局下载槽：只串行化「往 NAS 拉文件」，云端转存绝不等待此锁。
 
     返回 False 表示排队期间任务被取消，调用方应直接退出。
     """
-    core.update_transfer_job(job_id, status="queued",
-        message="已转存，下载排队中：全局同时只下一个文件，前一个下完就轮到它")
+    current_job = core.get_transfer_job(job_id) or {}
+    transferred = bool(current_job.get("action") == "download" and current_job.get("remote_folder"))
+    wait_msg = ("转存完成（网盘可直接观看）· NAS 下载排队中，前一个下完自动开始"
+                if transferred else "下载排队中：全局同时只下一个文件，前一个下完就轮到它")
+    core.update_transfer_job(job_id, status="queued", message=wait_msg)
     while not core.job_canceled(job_id):
         with closing(core.db_connect()) as db:
-            older = db.execute("""SELECT 1 FROM transfer_jobs WHERE id<? AND action IN ('download','fetch')
-                AND status IN ('queued','transferring','downloading','cleaning') AND cancel_requested=0 LIMIT 1""",
-                (job_id,)).fetchone()
+            # 只有真正已进入下载等待或正在下载/清理的前序任务才占位；
+            # 还在云端转存中（transferring）的任务不阻塞已就绪的下载任务。
+            older = db.execute("""SELECT 1 FROM transfer_jobs WHERE id<? AND cancel_requested=0 AND (
+                (action='fetch' AND status IN ('queued','downloading','cleaning')) OR
+                (action='download' AND remote_folder<>'' AND status IN ('queued','downloading','cleaning'))
+            ) LIMIT 1""", (job_id,)).fetchone()
         if not older and downloads.DOWNLOAD_LOCK.acquire(timeout=0.2):
             if core.job_canceled(job_id):
                 downloads.DOWNLOAD_LOCK.release()
@@ -277,12 +315,15 @@ def run_job(job_id: int) -> None:
     try:
         transfer = core.save_to_drive(job["target_drive"], _candidate(job), remote_title, remote_cfg)
         if core.job_canceled(job_id):
+            core.update_transfer_job(job_id, allow_canceled=True, remote_folder=transfer.get("folder") or "")
             _finalize_canceled_job(job_id, job, cfg)
             return
+        drive_label = core.DRIVE_NAMES.get(job["target_drive"], job["target_drive"])
         core.update_transfer_job(job_id, own_url="", own_passcode="",
-            remote_folder=transfer.get("folder") or "", progress=8, message="网盘转存完成")
-        if job["action"] == "download":
-            # 先转存再按真实目录大小判定，不能靠标题猜；超大盘就删掉这次转存，继续找下一条。
+            remote_folder=transfer.get("folder") or "", progress=10,
+            message=f"转存完成（已存入{drive_label}网盘）")
+        if job["action"] == "download" and job.get("subscription_id"):
+            # 自动追剧下先转存再按真实目录大小判定；手动下载尊重用户自己的选择，不强制删盘。
             verdict = _remote_size_verdict(
                 job, downloads.inspect_remote(job["target_drive"], transfer["folder"]))
             if verdict.get("oversized"):
@@ -292,8 +333,11 @@ def run_job(job_id: int) -> None:
                 except Exception as exc:
                     cleanup_error = f"；删除转存失败：{exc}"
                 core.mark_resource_oversize(job.get("subscription_id"), job.get("source_url") or "")
-                unit = "GB" if verdict.get("movie") else "GB/集"
-                size_text = f"{verdict['bytes'] / 1024 ** 3:.2f}{unit}"
+                if verdict.get("movie"):
+                    size_text = f"{verdict['bytes'] / 1024 ** 3:.2f}GB"
+                else:
+                    per_ep = verdict.get("per_episode") or verdict["bytes"]
+                    size_text = f"{per_ep / 1024 ** 3:.2f}GB/集（总计 {verdict['bytes'] / 1024 ** 3:.1f}GB）"
                 message = (f"片源过大（{size_text}，{verdict.get('episodes') or verdict.get('files')} "
                            f"{'部' if verdict.get('movie') else '集'}），已删除转存，继续找下一条{cleanup_error}")
                 core.update_transfer_job(job_id, status="error", progress=8, error=message, message=message)
@@ -302,25 +346,29 @@ def run_job(job_id: int) -> None:
                 return
         if job["action"] == "transfer":
             _sync_library(job, cfg)
-            core.update_transfer_job(job_id, status="completed", progress=100, message="已转存到网盘")
+            core.update_transfer_job(job_id, status="completed", progress=100,
+                                     message=f"转存完成 · 已存入{drive_label}网盘")
             core.log_activity(f"网页转存成功：{job['title']}")
             return
+        if not cleanup and job.get("subscription_id"):
+            # 转存只需几十秒：不等后续漫长的本地下载，先把云端已转存集数入库展示。
+            threading.Thread(target=_sync_library, args=(dict(job, id=job_id), cfg), daemon=True).start()
         if core.job_canceled(job_id):
             _finalize_canceled_job(job_id, job, cfg)
             return
         root = core.safe_job_download_root(job.get("download_root"), cfg)
-        core.update_transfer_job(job_id, download_root=str(root), status="queued", progress=8,
-            message="已转存，下载排队中")
+        core.update_transfer_job(job_id, download_root=str(root), status="queued", progress=10,
+            message=f"转存完成（已存入{drive_label}网盘）· 下载排队中")
         core.log_activity(f"{job['title']}：已转存，下载排队中（任务 #{job_id}）")
         if not _wait_download_slot(job_id):
             _finalize_canceled_job(job_id, job, cfg)
             return
         try:
-            core.update_transfer_job(job_id, status="downloading", progress=5,
-                message="转存完成，开始下载到 NAS")
+            core.update_transfer_job(job_id, status="downloading", progress=10,
+                message="转存完成 · 开始下载到 NAS")
             local = downloads.download_remote(job["target_drive"], transfer["folder"], root,
                                               f"{job['title']} {job.get('quality') or ''}".strip(),
-                                              lambda d, t, c: _progress(job_id, d, t, c))
+                                              lambda d, t, c: _progress(job_id, d, t, c, transferred=True))
         except Exception:
             if core.job_canceled(job_id):
                 try:
@@ -495,11 +543,22 @@ def cancel_job(job_id: int) -> dict:
                 db.execute("UPDATE transfer_jobs SET cancel_requested=1 WHERE id=? AND job_uuid=?",
                            (job_id, job["job_uuid"]))
             removed = _cancel_partials(current, cfg)
-            message = "任务已取消" + (f"，已清理 {removed} 个未完成分片" if removed else "")
+            temp_state = _cleanup_canceled_temp(current)
+            suffix = ""
+            if removed:
+                suffix += f"，已清理 {removed} 个未完成分片"
+            if temp_state == "done":
+                suffix += "，已清理临时网盘转存"
+            elif current.get("remote_folder") and not current.get("cleanup_requested"):
+                suffix += "（网盘转存已完成并保留）"
+            message = "任务已取消" + suffix
+            cleanup_sql = ",cleanup_status='done'" if temp_state == "done" else ""
             with closing(core.db_connect()) as db:
-                db.execute("""UPDATE transfer_jobs SET status='error',worker_id='',cancel_requested=1,
-                    error=?,message=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND job_uuid=?""",
+                db.execute(f"""UPDATE transfer_jobs SET status='error',worker_id='',cancel_requested=1,
+                    error=?,message=?{cleanup_sql},updated_at=CURRENT_TIMESTAMP WHERE id=? AND job_uuid=?""",
                            (message, message, job_id, job["job_uuid"]))
+            if not current.get("remote_folder") or temp_state == "done":
+                core.release_subscription_resource(current.get("subscription_id"), current.get("source_url") or "")
             core.log_activity(f"已取消任务：{job['title']}")
             return core.get_transfer_job(job_id) or current
         finally:

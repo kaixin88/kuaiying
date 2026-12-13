@@ -290,3 +290,12 @@
 .primary.danger{background:linear-gradient(135deg,#d92d20,#f04438);box-shadow:0 5px 14px rgba(217,45,32,.22)}
 .settings-card.danger .card-title>span{background:#fef3f2;color:#d92d20}
 .cleanup-actions{flex-wrap:wrap}
+
+/* ---- 2026-12-13 转存完成可视化与搜索状态区分 ---- */
+.transfer-chip{display:inline-flex;align-items:center;gap:4px;border-radius:20px;padding:4px 10px;font-size:12px;font-weight:700;background:#eaf8f0;color:#067647;border:1px solid #abefc6;white-space:nowrap}
+.status.transferred{background:#eaf8f0;color:#067647}
+.status-pill.searching{background:#eef4ff;color:#1570ef}
+.job-paths{display:flex;flex-direction:column;gap:3px;font-size:12px;color:#566174;word-break:break-all}
+.inline-searching{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:10px;border-radius:11px;background:#f4f3ff;border:1px solid #d9d6fe;color:#4a3fb8;font-size:12.5px}
+.spinner.sm{width:16px;height:16px;border-width:2px;flex:0 0 16px;margin:0}
+.empty .primary{margin-top:16px}
