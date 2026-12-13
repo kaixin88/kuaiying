@@ -24,7 +24,10 @@ MAX_PREVIEW = 200
 
 def is_partial(name: str) -> bool:
     low = (name or "").lower()
-    return any(low.endswith(mark) or (mark + ".") in low for mark in PARTIAL_MARKS)
+    # 只允许下载器把“最后一个后缀”作为分片标记。
+    # 不能使用 ``mark + "." in low``：正常视频名如
+    # ``Movie.Part.1.mkv`` 会因此被误删。
+    return low.endswith(PARTIAL_MARKS)
 
 
 def _normalize(text: str) -> str:
@@ -73,42 +76,114 @@ def _is_noise_number(value: str, match: re.Match) -> bool:
     return False
 
 
+_CHINESE_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                   "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def parse_chinese_int(text: str) -> int | None:
+    """解析 1–99 的阿拉伯数字或中文数字（如 二、十、十二、二十、二十一）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        value = int(raw)
+        return value if 0 < value < 100 else None
+    if "十" in raw:
+        left, right = raw.split("十", 1)
+        if "十" in right:
+            return None
+        tens = 1 if left == "" else _CHINESE_DIGITS.get(left)
+        ones = 0 if right == "" else _CHINESE_DIGITS.get(right)
+        if tens is None or ones is None or tens <= 0:
+            return None
+        value = tens * 10 + ones
+        return value if 0 < value < 100 else None
+    value = 0
+    for ch in raw:
+        digit = _CHINESE_DIGITS.get(ch)
+        if digit is None:
+            return None
+        value = value * 10 + digit
+    return value if 0 < value < 100 else None
+
+
 def _episode(name: str) -> tuple[int, int, bool] | None:
     """返回 (季, 集, 是否文件名里明确写了季)。"""
     value = str(name or "")
     match = re.search(r"(?i)s(\d{1,2})[\s._\-\[\]]*e(?:p)?[\s._\-\[\]]*(\d{1,4})", value)
     if match:
         return int(match.group(1)), int(match.group(2)), True
+    explicit_season = _season_hint(value)
     match = re.search(r"(?:第\s*)?(\d{1,4})\s*(?:集|话|期)", value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1)), False
-    match = re.search(r"(?i)(?:^|[\s._\-\[\(])(?:e|ep|episode)[\s._-]*(\d{1,4})", value)
+        return explicit_season or 1, int(match.group(1)), explicit_season is not None
+    # 先移除中文/英文季数标记，再解析集数，避免“第2季.01”被当成第2集。
+    season = explicit_season or 1
+    season_mark = re.search(
+        r"(?i)(?:第\s*(?:\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*季|"
+        r"(?:^|[\s._\-\[\(])(?:season|s)[\s._\-]*\d{1,2})(?=$|[\s._\-\]\)])",
+        value,
+    )
+    episode_value = value
+    if season_mark:
+        episode_value = value[:season_mark.start()] + " " + value[season_mark.end():]
+    match = re.search(r"(?:第\s*)?(\d{1,4})\s*(?:集|话|期)", episode_value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1)), False
-    match = re.search(r"\[(\d{1,4})\]", value)
+        return season, int(match.group(1)), bool(season_mark)
+    match = re.search(r"(?i)(?:^|[\s._\-\[\(])(?:e|ep|episode)[\s._-]*(\d{1,4})", episode_value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1)), False
+        return season, int(match.group(1)), bool(season_mark)
+    match = re.search(r"\[(\d{1,4})\]", episode_value)
+    if match and 0 < int(match.group(1)) < 1000:
+        return season, int(match.group(1)), bool(season_mark)
+    # Movie.Part.1 / Show.CD1 是分卷而不是第 1 集；没有显式集号时不要猜。
+    if _part(value):
+        return None
+    # 允许季号写在文件名、集号由目录排序表达：第二季/01.mkv。
+    if season_mark:
+        match = re.match(r"^\s*(\d{1,4})(?:[\s._-]|$)", episode_value)
+        if match and 0 < int(match.group(1)) < 1000:
+            return season, int(match.group(1)), True
     # 纯序号文件名：01.mkv / 12 - 标题.mp4 / E01...
-    match = re.match(r"^\s*(\d{1,4})(?:[\s._-]|$)", value)
+    match = re.match(r"^\s*(\d{1,4})(?:[\s._-]|$)", episode_value)
     if match and 0 < int(match.group(1)) < 1000:
-        return 1, int(match.group(1)), False
+        return season, int(match.group(1)), bool(season_mark)
     # 剧名后面紧跟集数（中文剧名最常见）：后会有期.01.2160p.mkv / 后会有期 12.mp4 / 后会有期01.mkv
     # 只取第一个不是分辨率、年份、编码的数字，避免把 2160p、2026 当成集数。
-    for item in re.finditer(r"(?<!\d)\d{1,4}(?!\d)", value):
-        if _is_noise_number(value, item):
+    for item in re.finditer(r"(?<!\d)\d{1,4}(?!\d)", episode_value):
+        if _is_noise_number(episode_value, item):
             continue
         number = int(item.group(0))
         if 0 < number < 1000:
-            return 1, number, False
+            return season, number, bool(season_mark)
     return None
 
 
 def _part(name: str) -> str:
-    """综艺、访谈常把一期拆成上下两段，返回 "上"/"下"/""，用来避免上下期被当成重复删掉。"""
+    """综艺、访谈或分卷视频常把同一集拆成多段，返回分段标识避免被当成重复删掉。"""
     stem = Path(str(name or "")).stem
     match = re.search(r"(?:^|[\s._\-\(（\[【]|第?\d{1,4}[期集话])(上|下)"
-                      r"(?=[\s._\-\)）\]】]|$|半|集|期|部)", stem)
-    return match.group(1) if match else ""
+                      r"(?=[\s._\-\)）\]】]|$|半|集|期|篇|部)", stem)
+    if match:
+        return match.group(1)
+    match = re.search(r"(?:第?\d{1,4}[期集话][\s._\-\(（\[【]*)(中)"
+                      r"(?=[\s._\-\)）\]】]|$|半|集|期|篇|部)", stem)
+    if match:
+        return match.group(1)
+    match = re.search(r"(?:^|[\s._\-\(（\[【])(上|中|下)(?:篇|半场|半集|半期)"
+                      r"(?=[\s._\-\)）\]】]|$)", stem)
+    if match:
+        return match.group(1)
+    match = re.search(
+        r"(?i)(?:^|[\s._\-\(（\[【])(part|pt|cd|disc|disk)[\s._\-]*([1-9]\d?|[a-d]|[ivx]+)"
+        r"(?=[\s._\-\)）\]】]|$)",
+        stem,
+    )
+    if match:
+        kind = match.group(1).lower()
+        norm = "part" if kind in ("part", "pt") else ("disc" if kind in ("disc", "disk") else kind)
+        return f"{norm}{match.group(2).lower()}"
+    return ""
 
 
 def _season_hint(relative: str) -> int | None:
@@ -117,9 +192,11 @@ def _season_hint(relative: str) -> int | None:
         match = re.search(r"(?i)(?:^|[\s._\-\[\(])(?:s|season)[\s._-]*(\d{1,2})(?=$|[\s._\-\]\)])", part)
         if match:
             return int(match.group(1))
-        match = re.search(r"第\s*(\d{1,2})\s*季", part)
+        match = re.search(r"第\s*(\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*季", part)
         if match:
-            return int(match.group(1))
+            parsed = parse_chinese_int(match.group(1))
+            if parsed:
+                return parsed
     return None
 
 

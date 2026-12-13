@@ -16,13 +16,17 @@ import core
 class ReportFixesBase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        core.DATA_DIR = Path(self.temp.name) / "data"
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
         core.DB_FILE = core.DATA_DIR / "test.db"
-        core.CONFIG_FILE = Path(self.temp.name) / "config.json"
+        core.CONFIG_FILE = core.HOME_DIR / "config.json"
         core.AUTH_FILE = core.DATA_DIR / "auth.json"
         core.db_connect().close()
 
     def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(core, k, v)
         gc.collect()
         self.temp.cleanup()
 

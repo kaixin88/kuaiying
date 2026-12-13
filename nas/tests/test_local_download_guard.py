@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import gc
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import core
@@ -16,16 +19,27 @@ class LocalDownloadGuardTests(unittest.TestCase):
     """本地模式是异步下载：一轮只许提交一条，否则 5 轮复检会把同一部剧下 5 遍。"""
 
     def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
+        core.DB_FILE = core.DATA_DIR / "test.db"
+        core.CONFIG_FILE = core.DATA_DIR / "config.json"
+        core.AUTH_FILE = core.DATA_DIR / "auth.json"
         self.sub_id = core.add_subscription("测试剧", ["2160p"], "quark")
         self.row = core.db_connect().execute(
             "SELECT * FROM subscriptions WHERE id=?", (self.sub_id,)).fetchone()
         self.cfg = core.load_config()
         self.cfg["verify_links"] = False
         self.cfg["subscription_save_mode"] = "local"
-        self.cfg["download_root"] = "/tmp/kuaiying-test-downloads"
+        self.cfg["download_root"] = str(core.HOME_DIR / "downloads")
 
     def tearDown(self):
         core.remove_subscription(self.sub_id)
+        for k, v in self._saved.items():
+            setattr(core, k, v)
+        gc.collect()
+        self.temp.cleanup()
 
     def _fake_start(self, started: list):
         def start(item, title, action, drive, cleanup, root, subscription_id=None):

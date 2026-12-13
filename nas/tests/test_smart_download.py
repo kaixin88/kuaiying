@@ -13,6 +13,22 @@ from drives.quark_cli import QuarkClient
 class SegmentTests(unittest.TestCase):
     """每文件 4–6 段，完全按用户设置，默认 4 段，不按大小自动加段。"""
 
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
+        core.DB_FILE = core.DATA_DIR / "test.db"
+        core.CONFIG_FILE = core.HOME_DIR / "config.json"
+        core.AUTH_FILE = core.DATA_DIR / "auth.json"
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(core, k, v)
+        self.temp.cleanup()
+
     def test_large_file_keeps_user_setting(self):
         self.assertEqual(QuarkClient.segments_for(3 << 30, 4), 4)
         self.assertEqual(QuarkClient.segments_for(3 << 30, 6), 6)
@@ -40,6 +56,26 @@ def _candidate(title: str = "排队测试") -> dict:
 
 class DownloadQueueTests(unittest.TestCase):
     """全局同时只下一个文件，按顺序排队。"""
+
+    def setUp(self):
+        import gc
+        import tempfile
+        from pathlib import Path
+        self._gc = gc
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
+        core.DB_FILE = core.DATA_DIR / "test.db"
+        core.CONFIG_FILE = core.DATA_DIR / "config.json"
+        core.AUTH_FILE = core.DATA_DIR / "auth.json"
+        core.db_connect().close()
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(core, k, v)
+        self._gc.collect()
+        self.temp.cleanup()
 
     def test_global_slot_never_overlaps(self):
         events: list[tuple] = []

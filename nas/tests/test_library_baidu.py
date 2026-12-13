@@ -39,8 +39,11 @@ def entry(name, size=0, isdir=0):
 
 class BaiduLibraryTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        core.DATA_DIR = Path(self.temp.name)
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
+        core.DATA_DIR.mkdir(parents=True, exist_ok=True)
         core.DB_FILE = core.DATA_DIR / "test.db"
         core.CONFIG_FILE = core.DATA_DIR / "config.json"
         core.AUTH_FILE = core.DATA_DIR / "auth.json"
@@ -48,9 +51,10 @@ class BaiduLibraryTests(unittest.TestCase):
         self.cfg = core.load_config()
         self.cfg["save_root"] = "/快影自动追剧"
         self.root = "/快影自动追剧/测试剧 1080p"
-        base = "/快影自动追剧"
 
     def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(core, k, v)
         gc.collect()
         self.temp.cleanup()
 

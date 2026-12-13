@@ -19,6 +19,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 import core
+import maintenance
 
 SOURCE = "kuaisou"
 SOURCE_LABEL = "快搜"
@@ -130,6 +131,22 @@ def _norm_title(text: str) -> str:
     return re.sub(r"[\s·・_-]+", "", str(text or "")).lower()
 
 
+def _season_number(value, default: int = 1) -> int:
+    """快搜偶尔把 season 写成字符串或中文，统一转成正整数。"""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value > 0 else default
+    text = str(value or "").strip()
+    match = re.fullmatch(r"第?\s*([0-9零〇一二两三四五六七八九十]{1,3})\s*季?", text)
+    if match:
+        text = match.group(1)
+    if text.isdigit():
+        number = int(text)
+        return number if number > 0 else default
+    return maintenance.parse_chinese_int(text) or default
+
+
 def _coverage(raw, title: str, episodes_count: int = 0) -> list[dict]:
     if isinstance(raw, list):
         out = []
@@ -139,14 +156,15 @@ def _coverage(raw, title: str, episodes_count: int = 0) -> list[dict]:
             end = int(part.get("end") or 0)
             if end <= 0:
                 continue
-            out.append({"season": int(part.get("season") or 1),
+            out.append({"season": _season_number(part.get("season")),
                         "start": int(part.get("start") or 1), "end": end})
         if out:
             return out
     if isinstance(raw, dict):
         end = int(raw.get("ep_max") or raw.get("ep_expected") or episodes_count or 0)
         if end > 0:
-            return [{"season": 1, "start": 1, "end": end}]
+            season = _season_number(raw.get("season"), 0) or maintenance._season_hint(title) or 1
+            return [{"season": season, "start": 1, "end": end}]
     return core.coverage_of(title)
 
 

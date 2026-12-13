@@ -44,6 +44,18 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(fresh.exists())
 
+    def test_partial_marker_inside_media_name_is_not_removed(self):
+        movie = self._blob("Movie.Part.1.mkv", 1024)
+        episode = self._blob("Series.S01E01.Part.2.mp4", 1024)
+        old_time = time.time() - 48 * 3600
+        os.utime(movie, (old_time, old_time))
+        os.utime(episode, (old_time, old_time))
+        self.assertEqual(maintenance.scan(self.root, 24)["partial_count"], 0)
+        result = maintenance.clean(self.root, "partials", confirm=True, min_age_hours=24)
+        self.assertEqual(result["removed"], 0)
+        self.assertTrue(movie.exists())
+        self.assertTrue(episode.exists())
+
     def test_duplicate_keeps_largest_and_ignores_close_sizes(self):
         large = self._blob("Show/01.mkv", 10 * 1024 * 1024)
         small = self._blob("Show (2)/01.mkv", 5 * 1024 * 1024)

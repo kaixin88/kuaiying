@@ -527,6 +527,7 @@ def auth_verified_map() -> dict[str, bool | None]:
 def auth_env() -> dict:
     env = os.environ.copy()
     auth = load_auth()
+    env["KUAIYING_DATA_DIR"] = str(DATA_DIR)
     env["KUAIYING_AUTH_FILE"] = str(AUTH_FILE)
     if (auth.get("quark") or {}).get("cookie"):
         env["QUARK_COOKIE"] = auth["quark"]["cookie"]
@@ -1147,34 +1148,36 @@ def settle_job_rows(rows: list, cfg: dict | None = None, timeout: float = 2.0) -
     if not rows:
         return 0
     import jobs
-    cleaned = 0
-    for row in rows:
-        lock = None
-        acquired = False
-        try:
-            lock = jobs._job_lock(int(row["id"]))
-            acquired = lock.acquire(blocking=True, timeout=max(0.0, float(timeout)))
-            cleaned += _clean_job_partials_by_rows([row], cfg)
-        finally:
-            if acquired and lock:
-                lock.release()
-    return cleaned
+    # 固定按 id 加锁，避免取消追剧与全局重置同时持有一部分锁时互相等待。
+    ordered = sorted(rows, key=lambda row: int(row["id"]))
+    locks = [jobs._job_lock(int(row["id"])) for row in ordered]
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    acquired = []
+    try:
+        for lock in locks:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not lock.acquire(blocking=True, timeout=remaining):
+                raise TimeoutError("任务执行器仍在运行，已保留任务记录；请稍后重试取消或重置")
+            acquired.append(lock)
+        return _clean_job_partials_by_rows(ordered, cfg)
+    finally:
+        for lock in reversed(acquired):
+            lock.release()
 
 
 def cancel_subscription_jobs(sub_id: int) -> int:
     """只停止并移除还在排队/运行的任务；已完成和失败的记录保留给用户查看。"""
-    db = db_connect()
-    rows = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs WHERE subscription_id=?
-      AND status IN ('queued','transferring','downloading','cleaning')""", (int(sub_id),)).fetchall()
-    if rows:
-        db.execute("""UPDATE transfer_jobs SET cancel_requested=1 WHERE subscription_id=? AND status IN
-          ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
-        db.commit()
-        settle_job_rows(rows)
-    db.execute("""DELETE FROM transfer_jobs WHERE subscription_id=? AND status IN
-      ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
-    db.commit()
-    return len(rows)
+    with JOB_SUBMIT_LOCK:
+        with closing(db_connect()) as db:
+            rows = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs WHERE subscription_id=?
+              AND status IN ('queued','transferring','downloading','cleaning')""", (int(sub_id),)).fetchall()
+            if rows:
+                db.execute("""UPDATE transfer_jobs SET cancel_requested=1 WHERE subscription_id=? AND status IN
+                  ('queued','transferring','downloading','cleaning')""", (int(sub_id),))
+                settle_job_rows(rows)
+            deleted = db.execute("""DELETE FROM transfer_jobs WHERE subscription_id=? AND status IN
+              ('queued','transferring','downloading','cleaning')""", (int(sub_id),)).rowcount
+        return max(0, int(deleted or 0))
 
 
 def release_subscription_resource(subscription_id: int, share_url: str) -> None:
@@ -1251,8 +1254,10 @@ def title_variants(title: str) -> list[str]:
 
 def coverage_of(text: str) -> list[dict]:
     text = re.sub(r"https?://\S+", " ", text or "")
-    season_match = re.search(r"(?:第\s*(\d+)\s*季|s(\d{1,2})\b)", text, re.I)
-    season = int(season_match.group(1) or season_match.group(2)) if season_match else 1
+    season = maintenance._season_hint(text)
+    if not season:
+        season_match = re.search(r"(?:第\s*(\d+)\s*季|(?<![A-Za-z0-9])s(\d{1,2})\b)", text, re.I)
+        season = int(season_match.group(1) or season_match.group(2)) if season_match else 1
     full = re.search(r"全\s*(\d{1,3})\s*集|全集", text)
     if full:
         end = int(full.group(1)) if full.group(1) else 999
@@ -1342,9 +1347,10 @@ def coverage_label(coverage: list[dict] | None, title: str = "") -> str:
     ends = [int(x.get("end") or 0) for x in coverage or []]
     title = title or ""
     if not ends:
-        seasons = re.search(r"全\s*(\d{1,2})\s*季", title)
+        seasons = re.search(r"全\s*(\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*季", title)
         if seasons:
-            return f"全 {seasons.group(1)} 季"
+            parsed = maintenance.parse_chinese_int(seasons.group(1))
+            return f"全 {parsed or seasons.group(1)} 季"
     full = bool(re.search(r"全集|全\s*\d{1,3}\s*集", title)) or any(x >= 999 for x in ends)
     end = max([x for x in ends if x < 999] or [0])
     if full:

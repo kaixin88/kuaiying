@@ -14,12 +14,15 @@ from tests.test_library_baidu import FakeBaidu, entry
 
 class DeleteJobFilesTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        core.DATA_DIR = Path(self.temp.name)
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
+        core.DATA_DIR.mkdir(parents=True, exist_ok=True)
         core.DB_FILE = core.DATA_DIR / "test.db"
         core.CONFIG_FILE = core.DATA_DIR / "config.json"
         core.AUTH_FILE = core.DATA_DIR / "auth.json"
-        self.root = Path(self.temp.name) / "downloads"
+        self.root = core.HOME_DIR / "downloads"
         core.CONFIG_FILE.write_text(json.dumps({"download_root": str(self.root)}), encoding="utf-8")
         core.AUTH_FILE.write_text("{}", encoding="utf-8")
         self.candidate = {"title": "测试剧", "raw_title": "测试剧", "quality": "1080p", "pan_type": "baidu",
@@ -27,6 +30,8 @@ class DeleteJobFilesTests(unittest.TestCase):
         self.sub_id = core.add_subscription("测试剧", ["1080p"], "baidu")
 
     def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(core, k, v)
         gc.collect()
         self.temp.cleanup()
 

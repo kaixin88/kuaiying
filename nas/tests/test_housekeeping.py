@@ -18,6 +18,8 @@ class HousekeepingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.temp.name)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = self.root
         core.DATA_DIR = self.root / "data"
         core.DATA_DIR.mkdir(parents=True, exist_ok=True)
         core.DB_FILE = core.DATA_DIR / "test.db"
@@ -48,6 +50,8 @@ class HousekeepingTests(unittest.TestCase):
             self.db.close()
         except Exception:
             pass
+        for k, v in self._saved.items():
+            setattr(core, k, v)
         gc.collect()
         self.temp.cleanup()
 

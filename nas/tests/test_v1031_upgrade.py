@@ -96,9 +96,12 @@ class UpgradeAndVersionTests(V1030Base):
         self.assertTrue(row[0])
 
     def test_mcp_reports_current_version(self):
-        self.assertEqual(mcp_server.VERSION, "1.0.31")
+        manifest = (Path(__file__).resolve().parents[2] / "fnos" / "package" / "manifest").read_text(encoding="utf-8")
+        version = next(line.split("=", 1)[1].strip() for line in manifest.splitlines()
+                       if line.startswith("version ="))
+        self.assertEqual(mcp_server.VERSION, version)
         result = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-        self.assertEqual(result["result"]["serverInfo"]["version"], "1.0.31")
+        self.assertEqual(result["result"]["serverInfo"]["version"], version)
 
 
 if __name__ == "__main__":

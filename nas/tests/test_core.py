@@ -42,13 +42,18 @@ class SearchHandler(BaseHTTPRequestHandler):
 
 class CoreTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        core.DATA_DIR = Path(self.temp.name)
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
+        core.DATA_DIR.mkdir(parents=True, exist_ok=True)
         core.DB_FILE = core.DATA_DIR / "test.db"
         core.CONFIG_FILE = core.DATA_DIR / "config.json"
         core.AUTH_FILE = core.DATA_DIR / "auth.json"
 
     def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(core, k, v)
         gc.collect()
         self.temp.cleanup()
 
@@ -670,8 +675,25 @@ class DoubanSearchFilterTests(unittest.TestCase):
 
 
 class CloudFetchJobTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._saved = {k: getattr(core, k) for k in ("HOME_DIR", "DATA_DIR", "DB_FILE", "CONFIG_FILE", "AUTH_FILE")}
+        core.HOME_DIR = Path(self.temp.name)
+        core.DATA_DIR = core.HOME_DIR / "data"
+        core.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        core.DB_FILE = core.DATA_DIR / "test.db"
+        core.CONFIG_FILE = core.DATA_DIR / "config.json"
+        core.AUTH_FILE = core.DATA_DIR / "auth.json"
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(core, k, v)
+        gc.collect()
+        self.temp.cleanup()
+
     def test_fetch_uses_remote_path_without_transfer(self):
-        root = Path(tempfile.mkdtemp())
+        root = core.HOME_DIR / "downloads"
+        root.mkdir(parents=True, exist_ok=True)
         with mock.patch.object(jobs, "run_fetch"):
             job = jobs.start_fetch("quark", "/快影自动追剧/测试剧/01.mp4", "file", "测试剧", str(root))
         self.assertEqual(job["action"], "fetch")
@@ -712,7 +734,11 @@ class EpisodeNamingTests(unittest.TestCase):
 
     def test_season_and_episode_keeps_season(self):
         self.assertEqual(maintenance._episode("后会有期.S01E01.2160p.mkv"), (1, 1, True))
+        self.assertEqual(maintenance._episode("后会有期.第2季.01.mkv"), (2, 1, True))
+        self.assertEqual(maintenance._episode("后会有期 第二季 01.mkv"), (2, 1, True))
+        self.assertEqual(maintenance._episode("后会有期.第十季.03.mkv"), (10, 3, True))
         self.assertEqual(maintenance._season_hint("后会有期 S02/08.mkv"), 2)
+        self.assertEqual(maintenance._season_hint("后会有期 第二季/08.mkv"), 2)
 
 
 if __name__ == "__main__":

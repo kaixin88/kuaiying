@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -26,8 +27,38 @@ NODE_CANDIDATES = (
 )
 PROFILE = DATA_DIR / "auth" / "guangya-profile"
 STATE_ROOT = DATA_DIR / "auth" / "guangya-state"
+_DEFAULT_PROFILE = PROFILE
+_DEFAULT_STATE_ROOT = STATE_ROOT
 TERMINAL = ("SUCCEEDED", "PARTIAL", "FAILED", "STOPPED")
 _node_path = None
+
+
+def _data_dir() -> Path:
+    core_mod = sys.modules.get("core")
+    if core_mod is not None and getattr(core_mod, "DATA_DIR", None):
+        return Path(core_mod.DATA_DIR).expanduser()
+    env_data = os.environ.get("KUAIYING_DATA_DIR")
+    if env_data:
+        return Path(env_data).expanduser()
+    env_home = os.environ.get("KUAIYING_HOME")
+    if env_home:
+        return Path(env_home).expanduser() / "data"
+    return DATA_DIR
+
+
+def _profile_dir() -> Path:
+    if PROFILE != _DEFAULT_PROFILE:
+        return Path(PROFILE)
+    return _data_dir() / "auth" / "guangya-profile"
+
+
+def _state_root() -> Path:
+    if STATE_ROOT != _DEFAULT_STATE_ROOT:
+        return Path(STATE_ROOT)
+    env_state = os.environ.get("GUANGYAPAN_DRIVE_STATE_ROOT")
+    if env_state and "core" not in sys.modules:
+        return Path(env_state).expanduser()
+    return _data_dir() / "auth" / "guangya-state"
 
 
 def _node_candidates() -> list[str]:
@@ -86,8 +117,9 @@ def ensure_node() -> str:
 
 def has_credentials() -> bool:
     """只看本机是否存有光鸭令牌，不启动 Node，供页面状态轮询使用。"""
-    paths = list(STATE_ROOT.glob("agents/*/account/credentials.json"))
-    paths += list(STATE_ROOT.glob("agents/*/account/credentials.dpapi.json"))
+    state_root = _state_root()
+    paths = list(state_root.glob("agents/*/account/credentials.json"))
+    paths += list(state_root.glob("agents/*/account/credentials.dpapi.json"))
     for path in paths:
         try:
             if not path.is_file() or path.stat().st_size <= 0:
@@ -101,14 +133,14 @@ def has_credentials() -> bool:
 
 
 def clear_local_auth() -> None:
-    for path in (PROFILE, STATE_ROOT):
+    for path in (_profile_dir(), _state_root()):
         if path.exists():
             shutil.rmtree(path, ignore_errors=True)
 
 
 def _env(device_login: bool = False) -> dict:
     env = os.environ.copy()
-    env["GUANGYAPAN_DRIVE_STATE_ROOT"] = str(STATE_ROOT)
+    env["GUANGYAPAN_DRIVE_STATE_ROOT"] = str(_state_root())
     if device_login:
         env["GUANGYAPAN_DRIVE_LOGIN_MODE"] = "device"
     return env
@@ -116,9 +148,10 @@ def _env(device_login: bool = False) -> dict:
 
 def _run_raw(command: str, device_login: bool = False, timeout: int = 60) -> subprocess.CompletedProcess:
     node = ensure_node()
-    PROFILE.mkdir(parents=True, exist_ok=True)
+    profile = _profile_dir()
+    profile.mkdir(parents=True, exist_ok=True)
     return subprocess.run([node, str(CLI), command, "--agent-name", "KuaiYing",
-                           "--agent-profile-dir", str(PROFILE)], capture_output=True,
+                           "--agent-profile-dir", str(profile)], capture_output=True,
                           text=True, encoding="utf-8", errors="replace",
                           timeout=timeout, env=_env(device_login))
 
@@ -142,7 +175,7 @@ def base(command: str, prepared: dict | None = None) -> list[str]:
     p = prepared or prepare()
     d = p["data"]
     return [ensure_node(), d["cli_path"], command, "--skill-version", d["instructions_version"],
-            "--agent-name", "KuaiYing", "--agent-profile-dir", str(PROFILE)]
+            "--agent-name", "KuaiYing", "--agent-profile-dir", str(_profile_dir())]
 
 
 def run_command(command: str, device_login: bool = False, timeout: int = 60) -> dict:

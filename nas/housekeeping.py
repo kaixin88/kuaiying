@@ -203,10 +203,10 @@ def reset_records(phrase: str = "", confirm: bool = False) -> dict:
     """
     if not confirm or str(phrase or "").strip() != "清空":
         raise ValueError("这是不可撤销的重置：请在输入框里打「清空」再点确认")
-    # 提交与重置共用跨进程锁；不重置任何序列，旧执行器的 UUID 写栅栏立即失效。
-    # 锁要一直持有到分片清理完，避免重置刚放锁就有新任务写回 .part 被误删。
+    # 提交与重置共用跨进程锁；先请求停止并等待活动执行器释放锁，
+    # 等待成功后才删除任务和业务记录，避免留下仍在运行的孤儿执行器。
     with core.JOB_SUBMIT_LOCK:
-        with closing(core.db_connect()) as db, core.transaction(db):
+        with closing(core.db_connect()) as db:
             counts = {
                 "subscriptions": _count(db, "SELECT COUNT(*) FROM subscriptions"),
                 "files": _count(db, "SELECT COUNT(*) FROM subscription_files"),
@@ -216,11 +216,20 @@ def reset_records(phrase: str = "", confirm: bool = False) -> dict:
             }
             active_rows = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs
                 WHERE status IN ('queued','transferring','downloading','cleaning')""").fetchall()
-            db.execute("UPDATE transfer_jobs SET cancel_requested=1")
-            for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity", "runtime_flags"):
-                db.execute(f"DELETE FROM {table}")
+            db.execute("""UPDATE transfer_jobs SET cancel_requested=1 WHERE status IN
+                ('queued','transferring','downloading','cleaning')""")
+            db.commit()
         if active_rows:
             core.settle_job_rows(active_rows)
+        # 等待执行器期间部分任务可能已正常完成/失败；只收敛仍为活动态的任务。
+        with closing(core.db_connect()) as db:
+            remaining = db.execute("""SELECT id,job_uuid,local_path,download_root FROM transfer_jobs
+                WHERE status IN ('queued','transferring','downloading','cleaning')""").fetchall()
+        if remaining:
+            core.settle_job_rows(remaining)
+        with closing(core.db_connect()) as db, core.transaction(db):
+            for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity", "runtime_flags"):
+                db.execute(f"DELETE FROM {table}")
         partials = clean_owned_partials(core.load_config())
     counts["partials_removed"] = int(partials["removed"])
     counts["partials_bytes"] = int(partials["bytes"])

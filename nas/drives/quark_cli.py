@@ -667,8 +667,7 @@ class QuarkClient:
                 with requests.get(url, headers=headers, cookies=self.client.cookies,
                                   stream=True, allow_redirects=True, timeout=(30, 45)) as response:
                     if written and response.status_code != 206:
-                        written = 0  # 服务端不理 Range，只能从头来
-                        continue
+                        written = 0  # 服务端不理 Range，直接复用本次全量响应从头写
                     response.raise_for_status()
                     with open(save_path, "ab" if written else "wb") as f:
                         for chunk in response.iter_content(1 << 20):
