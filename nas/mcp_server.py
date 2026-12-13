@@ -14,7 +14,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.0.37"
+VERSION = "1.0.38"
 PROTOCOL = "2024-11-05"
 MAX_TITLE_LENGTH = 60
 
@@ -333,3 +333,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

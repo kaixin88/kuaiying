@@ -1533,7 +1533,7 @@ def _pending_episode_coverages(db: sqlite3.Connection, sub_id: int) -> dict[int,
     return result
 
 
-def _already_covered(item: dict, owned: dict[int, set[int]]) -> bool:
+def _already_covered(item: dict, owned: dict[int, set[int]], episode_total: int = 0) -> bool:
     """候选片源提到的每一集是否都已有实际文件；缺任何一集就允许再转存。"""
     coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
     if not coverage:
@@ -1545,7 +1545,10 @@ def _already_covered(item: dict, owned: dict[int, set[int]]) -> bool:
         start = int(part.get("start") or 1)
         end = int(part.get("end") or 0)
         if end >= 999:
-            return False
+            # “全集”常被标成 1-999；已知总集数时按总集数判断，否则无法判断覆盖。
+            if episode_total <= 0:
+                return False
+            end = episode_total
         have = owned.get(season, set())
         if any(number not in have for number in range(start, end + 1)):
             return False
@@ -2265,20 +2268,23 @@ MAX_FIRST_ROUNDS = 5
 MAX_CANDIDATES_PER_ROUND = 5
 # 一次搜索拿到这么多条就不再用更宽松的关键词补搜；少于这数才把「空格前的片名」当备选再查。
 MIN_RESULTS_PER_SEARCH = 5
-# 没有集数信息的片源（综艺日期命名等）无法判断是否重复，每轮最多再试两条，
-# 优先体积大的（通常是整期合集），避免一口气转一堆重复资源。
-MAX_UNLABELED_PER_ROUND = 2
+# 没有集数信息、或标成“全集/1-999”的片源无法判断重复，每轮最多提交一条；
+# 多条同时转存会生成“下载 15/16”这类重复任务。
+MAX_UNLABELED_PER_ROUND = 1
 # 同一轮里连续转存失败（最常见是网盘满）不要挨个把候选试一遍：
 # 连挂两条就停下，留一条日志，别在网盘里留一串空目录。
 MAX_CONSECUTIVE_FAILURES = 2
 
 
-def _merge_coverage(owned: dict[int, set[int]], item: dict) -> None:
+def _merge_coverage(owned: dict[int, set[int]], item: dict, episode_total: int = 0) -> None:
     """把一条片源声明的集数记进「已覆盖」，避免同一轮里重复提交相同范围。"""
     for part in item.get("coverage") or coverage_of(item.get("raw_title") or ""):
         season = int(part.get("season") or 1)
         start = int(part.get("start") or 1)
         end = int(part.get("end") or 0)
+        if end >= 999 and episode_total > 0:
+            # “全集”标记按实际总集数收口，不能真记 1-999；否则同一条全集每轮都重复提交。
+            end = episode_total
         if end >= start > 0:
             owned.setdefault(season, set()).update(range(start, end + 1))
 
@@ -2411,6 +2417,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     _merge_owned(owned, _pending_episode_coverages(db, sub_id))
     search_meta: dict = {}
     skipped_higher_quality = 0
+    unlabeled_count = 0  # 跨复检轮次累计：全集/无集数候选整轮只提交一条
     for attempt in range(max_rounds):
         if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
             break  # 用户中途删了这部剧，不再继续复检
@@ -2426,7 +2433,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
         active = enrich_candidate_sizes(active)
         _merge_owned(owned, _owned_episodes(db, sub_id, location))
-        all_uncovered = [r for r in active if not _already_covered(r, owned)]
+        all_uncovered = [r for r in active if not _already_covered(r, owned, episode_total)]
         skipped = len(active) - len(all_uncovered)
         # 严禁向用户未勾选的更高清晰度（如只选 1080p 时的 4K / Remux）回退。
         uncovered = [r for r in all_uncovered
@@ -2448,7 +2455,6 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
             pool.sort(key=lambda r: candidate_sort_key(r, is_movie, sub_cfg["qualities"]))
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
         checked = 0
-        unlabeled_count = 0
         consecutive_failures = 0
         for item in pool:
             # 每轮都要往后翻几条候选，不能只看排序第一的那条。
@@ -2480,11 +2486,13 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     }
                     if normalize_share_url(resource["share_url"]) in done_urls:
                         continue
-            if _already_covered(item, owned):
+            if _already_covered(item, owned, episode_total):
                 continue  # 这轮已经拿到同范围，或实际入库已覆盖
-            if not (item.get("coverage") or coverage_of(item.get("raw_title") or "")):
+            coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
+            open_ended = not coverage or any(int(part.get("end") or 0) >= 999 for part in coverage)
+            if open_ended:
                 if unlabeled_count >= MAX_UNLABELED_PER_ROUND:
-                    continue  # 没集数信息的候选不无限试，避免重复转存刷屏
+                    continue  # 没有集数/标成“全集”的候选每轮只提交一条，避免重复转存刷屏
                 unlabeled_count += 1
             checked += 1
             checked_total += 1
@@ -2506,7 +2514,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                     db.commit()
                     saved += 1
-                    _merge_coverage(owned, item)
+                    _merge_coverage(owned, item, episode_total)
                     record_activity(db, f"{title} {quality}：{note}已提交转存并下载到 NAS（任务 #{job['id']}）")
                     # 不同集数范围的分段片源允许立即并发完成云端秒存，本地拉取由下载队列按顺序串行执行，互不阻塞。
                     if is_movie:
@@ -2529,7 +2537,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     item, title, "transfer", sub_cfg["target_drive"], False,
                     subscription_id=sub_id)
                 record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
-                _merge_coverage(owned, item)  # 这条片源声明的范围已落网盘，本轮别再挑同范围的
+                _merge_coverage(owned, item, episode_total)  # 这条片源声明的范围已落网盘，本轮别再挑同范围的
                 cloud_count = 0
                 unit = "集"
                 try:

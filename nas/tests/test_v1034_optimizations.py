@@ -399,6 +399,45 @@ class IncrementalAndSafetyBugfixTests(V1034Base):
         self.assertIn("已清理临时网盘转存", canceled["message"])
 
 
+class DuplicatePreventionTests(V1034Base):
+    def test_open_ended_coverage_is_capped_to_episode_total(self):
+        item = {"coverage": [{"season": 1, "start": 1, "end": 999}]}
+        owned = {}
+        core._merge_coverage(owned, item, 22)
+        self.assertEqual(owned[1], set(range(1, 23)))
+        self.assertTrue(core._already_covered(item, owned, 22))
+        self.assertFalse(core._already_covered(item, owned))  # 不知道总集数时不能乱判覆盖
+
+    def test_run_subscription_only_submits_one_open_ended_candidate(self):
+        """线上复现：全集 999 + 两条无集数候选，不能一次生成下载 14/15/16 三条重复任务。"""
+        sub_id = core.add_subscription("蒸蒸日上", ["1080p"], "quark", episode_total=22, media_type="tv")
+        cfg = dict(core.load_config(), subscription_save_mode="local",
+                   download_root=str(self.root / "downloads"))
+        rows = [
+            {"signature": "quark:full", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/full",
+             "raw_title": "[蒸蒸日上]全集 完结", "quality": "1080p",
+             "coverage": [{"season": 1, "start": 1, "end": 999}]},
+            {"signature": "quark:plain1", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/plain1",
+             "raw_title": "[电视剧]蒸蒸日上", "quality": "1080p", "coverage": []},
+            {"signature": "quark:plain2", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/plain2",
+             "raw_title": "蒸蒸日上 全集", "quality": "1080p", "coverage": []},
+        ]
+        with closing(core.db_connect()) as db:
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        submitted = []
+
+        def fake_start(item, *args, **kwargs):
+            submitted.append(item["signature"])
+            return {"id": 900 + len(submitted)}
+
+        with mock.patch.object(core, "aggregate_search", return_value=(rows, {})), \
+             mock.patch.object(jobs, "start_job", side_effect=fake_start), \
+             mock.patch.object(core, "reconcile_local", create=True):
+            result = core.run_subscription(row, cfg)
+        self.assertEqual(submitted, ["quark:full"])
+        self.assertEqual(result["saved"], 1)
+
+
 class WebSearchStateDistinctionTests(V1034Base):
     def setUp(self):
         super().setUp()

@@ -575,8 +575,12 @@ function jobStatusText(j){
 }
 function renderJobs(){
   const jobs=appState.jobs||[],active=jobs.filter(x=>['queued','transferring','downloading','cleaning'].includes(x.status));
+  // “片源过大，已删除转存，继续找下一条”是自动换源的中间态，不是用户需要处理的失败；
+  // 默认列表隐藏，运行记录里仍有完整日志；点“失败”筛选仍可查看。
+  const autoRetryError=j=>j.status==='error'&&/片源过大/.test(`${j.message||''}${j.error||''}`)&&/(已删除转存|继续找下一条)/.test(`${j.message||''}${j.error||''}`);
   updateBadge();
   const items=jobs.filter(x=>{
+    if(taskFilter!=='failed'&&autoRetryError(x))return false;
     if(taskFilter==='all')return true;
     if(taskFilter==='active')return active.includes(x);
     if(taskFilter==='transferred')return !!x.transfer_done||(x.action==='transfer'&&x.status==='completed');
