@@ -26,7 +26,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.49"
+VERSION = "1.0.50"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -285,8 +285,37 @@ def validate_title(title: str) -> str:
     return value
 
 
+LOG_ROTATE_BYTES = 5 * 1024 * 1024
+_LOG_CHECK_TS = [0.0]
+
+
+def maybe_rotate_log(path: "Path | None" = None) -> None:
+    """日志文件超过 5MB 时就地保留最后 256KB（1.0.50）。
+
+    服务日志（网页每次轮询一行 + 搜索源日志）只追加不轮转，NAS 上长期不重启会把系统盘写满。
+    原地打开 'wb' 不会换 inode，其它进程以 O_APPEND 打开的句柄仍能继续写。
+    """
+    now = time.monotonic()
+    if now - _LOG_CHECK_TS[0] < 60:
+        return
+    _LOG_CHECK_TS[0] = now
+    target = Path(path) if path else (HOME_DIR / "kuaiying.log")
+    try:
+        size = target.stat().st_size
+        if size <= LOG_ROTATE_BYTES:
+            return
+        with open(target, "rb") as reader:
+            reader.seek(max(0, size - 256 * 1024))
+            tail = reader.read()
+        with open(target, "wb") as writer:
+            writer.write(tail)
+    except OSError:
+        pass
+
+
 def log(message: str) -> None:
     print(time.strftime("[%Y-%m-%d %H:%M:%S] ") + str(message), flush=True)
+    maybe_rotate_log()
 
 
 def humanize_drive_error(text: str) -> str:
@@ -2276,16 +2305,18 @@ def _schedule_late_sync(sub_id: int, job_id: int, title: str = "") -> None:
         for wait in LATE_SYNC_WAITS:
             time.sleep(wait)
             try:
-                if not db_connect().execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
-                    return
+                with closing(db_connect()) as db:
+                    if not db.execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+                        return
                 import library
                 scanned = library.sync(sub_id, load_config(), prune=True)
                 count = int(scanned.get("cloud") or 0)
                 if count:
                     unit = str(scanned.get("unit") or "集")
                     update_transfer_job(job_id, message=f"转存完成：网盘端已入库 {count} {unit}")
-                    record_activity(db_connect(),
-                                    f"{title or scanned.get('title') or ''}：网盘索引已生效，已入库 {count} {unit}".lstrip("："))
+                    # 1.0.50：以前每次补扫成功都泄漏一个没关的 sqlite 连接，长期运行会攒下大量句柄。
+                    with closing(db_connect()) as db:
+                        record_activity(db, f"{title or scanned.get('title') or ''}：网盘索引已生效，已入库 {count} {unit}".lstrip("："))
                     return
             except Exception as exc:
                 log(f"补扫网盘目录失败：{exc}")
@@ -2478,6 +2509,7 @@ def http_json(url: str, method: str = "GET", body: dict | None = None,
     return json.loads(raw) if raw.strip() else {}
 
 
+_KUAISOU_ERR_TS: dict[str, float] = {}
 _SIZE_PROBE_CACHE: dict[str, tuple[float, dict]] = {}
 _SIZE_PROBE_LOCK = threading.Lock()
 _VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv", ".m4v")
@@ -2997,7 +3029,10 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
         except Exception as exc:
             kuaisou_error = str(exc)
             errors.append(f"搜片源: {exc}")
-            log(f"内置搜片源不可用，回退 Pansou：{exc}")
+            # 1.0.50：快搜不可达时每次搜索都刷一行日志太吵（NAS 上它常年不可达），每 30 分钟最多记一条。
+            if time.monotonic() - _KUAISOU_ERR_TS.get("ts", 0.0) > 1800:
+                _KUAISOU_ERR_TS["ts"] = time.monotonic()
+                log(f"内置搜片源不可用，回退 Pansou（30 分钟内不再重复提示）：{exc}")
     # 「片名 + 空格 + 类型」是常见写法：先用原串查，结果太少再用空格前的片名补搜。
     variants = title_variants(title)
     plain = variants[1] if len(variants) > 1 else title
@@ -3910,6 +3945,16 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                              f"本轮先跳过（避免重复转存同一范围，下一轮再试）")
     else:
         record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
+    # 1.0.50：云端模式本轮转存了但还没收齐、库里还有没试过的候选 → 90 秒后自动补跑一轮，
+    # 不用等下一个巡检周期（之前只有本地下载结束会触发补齐）。
+    if saved and not is_movie and not local_mode:
+        complete_now = _coverage_complete(_owned_episodes(db, sub_id, "cloud"), eff_total, sub_season)
+        untried = db.execute(
+            "SELECT 1 FROM resources WHERE subscription_id=? AND availability='active' "
+            "AND transferred_at IS NULL LIMIT 1", (sub_id,)).fetchone()
+        if should_gap_fill(sub_id, saved, complete_now, bool(untried)):
+            request_rerun_after()
+            record_activity(db, f"{title}：仍未收齐且还有没试过的片源，约 {GAP_FILL_DELAY_SECONDS} 秒后自动补跑一轮")
     db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))
     db.commit()
     return {"title": title, "found": len(candidates), "active": len(active), "saved": saved,
@@ -3965,6 +4010,66 @@ def _release_run_lock(handle) -> None:
             os.close(fd)
     else:
         _local_run_lock.release()
+
+
+def set_runtime_flag(name: str, value: str) -> None:
+    """写一条运行时标志（runtime_flags），失败不影响主流程。"""
+    try:
+        with closing(db_connect()) as db:
+            db.execute("INSERT INTO runtime_flags(name,value) VALUES (?,?) "
+                       "ON CONFLICT(name) DO UPDATE SET value=excluded.value", (str(name), str(value)))
+            db.commit()
+    except Exception as exc:
+        log(f"写运行时标志失败：{exc}")
+
+
+def get_runtime_flag(name: str, default: str = "") -> str:
+    try:
+        with closing(db_connect()) as db:
+            row = db.execute("SELECT value FROM runtime_flags WHERE name=?", (str(name),)).fetchone()
+            return str(row["value"]) if row else default
+    except Exception:
+        return default
+
+
+# 1.0.50：云端模式转存后仍有缺集时的自动补跑（避免等满一个巡检周期）。
+GAP_FILL_DELAY_SECONDS = 90
+_GAP_FILL_TS: dict[int, float] = {}
+
+
+def should_gap_fill(sub_id: int, saved: int, complete: bool, has_untried: bool,
+                    now: float | None = None) -> bool:
+    """本轮转存了但还没收齐、库里还有没试过的候选 → 过一会儿自动补跑一轮（同一部剧 90 秒冷却）。"""
+    if saved <= 0 or complete or not has_untried:
+        return False
+    moment = time.monotonic() if now is None else now
+    if moment - _GAP_FILL_TS.get(int(sub_id), 0.0) < GAP_FILL_DELAY_SECONDS:
+        return False
+    _GAP_FILL_TS[int(sub_id)] = moment
+    return True
+
+
+def request_rerun_after(delay: float | None = None) -> float:
+    """登记「到点补跑一轮」：只写 runtime_flags，由守护进程的分段休眠顺手兑现。
+
+    不用后台 Timer 线程：进程退出/测试环境里悬空线程容易在临时目录销毁后乱跑。
+    返回约定的执行时间戳（epoch 秒）。
+    """
+    wait = GAP_FILL_DELAY_SECONDS if delay is None else max(0.0, float(delay))
+    due = time.time() + wait
+    set_runtime_flag("rerun_at", str(int(due)))
+    return due
+
+
+def due_rerun(now: float | None = None) -> bool:
+    """守护进程调用：补跑时间到了就清掉标志并返回 True。"""
+    raw = get_runtime_flag("rerun_at", "").strip()
+    if not raw.isdigit():
+        return False
+    if (time.time() if now is None else now) < int(raw):
+        return False
+    set_runtime_flag("rerun_at", "")
+    return True
 
 
 def trigger_run_now() -> bool:

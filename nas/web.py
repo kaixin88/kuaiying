@@ -204,6 +204,9 @@ def state_payload() -> dict:
             "config": public_config(cfg), "resolved_download_root": download_root,
             "download_root_error": download_error,
             "patrol_running": core.is_patrol_active(),
+            # 1.0.50：告诉前端下一次自动巡检的时刻与排期说明，用户不用猜「什么时候会跑」。
+            "next_patrol_at": core.get_runtime_flag("next_patrol", ""),
+            "patrol_schedule": core.describe_patrol(cfg),
             "auth": auth_state,
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
             "jobs": core.list_display_jobs(),
@@ -920,6 +923,11 @@ class Handler(BaseHTTPRequestHandler):
                     f"残留清理：孤儿记录 {result['files'] + result['resources'] + result['shares']} 条、"
                     f"临时目录 {result['temp_dirs']} 个，回收 {result['freed_bytes'] / 1048576:.1f} MB")
                 self.json({"ok": True, "result": result})
+            elif route == "/api/patrol/run":
+                # 1.0.50：用户手动触发一轮巡检（不必等下次排期）；已在跑就登记补跑，不并发两份。
+                busy = core.is_patrol_active()
+                core.trigger_run_now()
+                self.json({"ok": True, "started": True, "already_running": bool(busy)})
             elif route == "/api/cleanup/reset":
                 clear_cloud = bool(data.get("clear_cloud"))
                 result = housekeeping.reset_records(str(data.get("phrase") or ""),
@@ -1123,6 +1131,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         message = re.sub(r"([?&]key=)[^&\s\"]+", r"\1[redacted]", fmt % args)
         print(f"[{self.log_date_time_string()}] {self.address_string()} {message}", flush=True)
+        core.maybe_rotate_log()
 
 
 def adopt_first_drive() -> None:

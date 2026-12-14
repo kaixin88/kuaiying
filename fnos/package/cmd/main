@@ -23,6 +23,14 @@ export PYTHONUNBUFFERED=1
 PYTHON_BIN=""
 
 mkdir -p "${DATA_ROOT}/data" "${TRIM_PKGTMP:-/tmp}"
+# 1.0.50：启动时把超过 5MB 的旧日志滚动成 kuaiying.log.1（只留一份），避免系统盘被日志写满。
+if [ -f "$LOG_FILE" ]; then
+    _log_size="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d '[:space:]')"
+    case "$_log_size" in
+        ''|*[!0-9]*) ;;
+        *) [ "$_log_size" -ge 5242880 ] && mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null ;;
+    esac
+fi
 touch "$LOG_FILE"
 
 log() {

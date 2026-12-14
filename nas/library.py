@@ -363,6 +363,12 @@ def _scan_local(sub: dict, cfg: dict) -> list[dict]:
                     continue
                 episode = maintenance._episode(name)
                 if not episode:
+                    # 1.0.50：综艺日期命名（20261212期.mp4）先收着，由 _assign_date_episodes 统一排期号；
+                    # 其它认不出集号的文件仍按老规矩跳过。
+                    if core._variety_dates(name):
+                        rows.append({"name": name, "path": str(path), "season": 1, "episode": 0,
+                                     "size": size, "location": "local", "drive": "nas",
+                                     "quality": "", "fid": ""})
                     continue
                 season, number, explicit = episode
                 if not explicit:
@@ -371,6 +377,31 @@ def _scan_local(sub: dict, cfg: dict) -> list[dict]:
                              "episode": number, "size": size, "location": "local",
                              "drive": "nas", "quality": "", "fid": ""})
     return rows
+
+
+def _assign_date_episodes(files: list[dict]) -> int:
+    """把综艺「按日期命名」的视频按日期从早到晚映射成「第 1、2、3…期」（1.0.50）。
+
+    以前这类文件 episode 恒为 0：已收期数永远算 0、完结判定失效、不同分享里的同一期也无法判重。
+    同一批文件排序后映射稳定（新日期只会追加到末尾）；同一天上下两段日期相同 → 同一期号，靠 _part() 区分。
+    返回映射的文件数。
+    """
+    dated: list[tuple[str, dict]] = []
+    for item in files:
+        if int(item.get("episode") or 0) > 0 or item.get("episode_source") == "ai":
+            continue
+        text = str(item.get("name") or "") + " " + str(item.get("path") or "")
+        dates = core._variety_dates(text)
+        if dates:
+            dated.append((min(dates), item))
+    if not dated:
+        return 0
+    order = {date: idx + 1 for idx, date in enumerate(sorted({d for d, _ in dated}))}
+    for date, item in dated:
+        item["season"] = 1
+        item["episode"] = order[date]
+        item["episode_source"] = "date"
+    return len(dated)
 
 
 def _store(sub_id: int, cloud: list[dict], local: list[dict], cloud_ok: bool) -> None:
@@ -528,6 +559,11 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
     cloud.extend(unknown)
     # 默认目录和历史任务路径可能指向同一目录，实际文件只登记一次。
     cloud = list({(item.get("drive"), item["path"]): item for item in cloud}.values())
+    local = _scan_local(sub, cfg)
+    # 1.0.50：综艺日期命名的文件在云端去重之前统一编期号，跨目录的同一期才能在 _dedupe 里判重。
+    dated = _assign_date_episodes(cloud + local)
+    if dated:
+        unknown = [x for x in unknown if int(x.get("episode") or 0) <= 0]
     duplicates = []
     if cloud:
         sub_qualities = []
@@ -552,7 +588,6 @@ def sync(sub_id: int, cfg: dict | None = None, prune: bool = False) -> dict:
         # 只有删除接口确认全部成功，才从实际文件索引中移除。
         if count == len(fids):
             cloud = [item for item in cloud if item not in duplicates]
-    local = _scan_local(sub, cfg)
     _store(sub_id, cloud, local, cloud_ok)
     db = core.db_connect()
     is_movie = core.is_movie_subscription(sub)

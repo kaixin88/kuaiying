@@ -320,3 +320,6 @@
 .time-range{display:flex;gap:12px}
 .time-range>div{flex:1;min-width:0}
 .time-range label{margin-top:12px}
+.title-actions{display:flex;gap:8px;flex-wrap:wrap}
+.patrol-schedule{margin:6px 0 14px;padding:9px 13px;border:1px solid var(--line);border-radius:10px;background:#f8f9fc;color:var(--muted);font-size:12.5px}
+.patrol-schedule.running{color:#5149d9;background:var(--soft);border-color:#dcd8ff}

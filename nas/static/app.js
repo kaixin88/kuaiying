@@ -193,7 +193,7 @@ function renderAll(){
     if($('betaGithubLink'))$('betaGithubLink').href=appState.issues_url;
     if($('footerFeedback'))$('footerFeedback').href=appState.issues_url;
   }
-  renderSetup();if(!settingsDirty)renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults();
+  renderSetup();if(!settingsDirty)renderSettings();renderAuth();renderSubs();renderJobs();renderPatrol();renderActivity();renderDouban();renderResults();
 }
 // 首次使用引导弹窗：只弹一次。未授权时页面本身已带到授权页，不再叠加弹窗。
 function showGuideOnce(){
@@ -737,6 +737,19 @@ document.querySelectorAll('[data-delete-scope]').forEach(b=>b.onclick=async()=>{
 let jobsRequestBusy=false;
 async function refreshJobs(){if(jobsRequestBusy)return;jobsRequestBusy=true;try{const d=await api('/api/jobs');appState.jobs=d.jobs||[];renderJobs()}catch(e){}finally{jobsRequestBusy=false}}
 $('refreshJobs').onclick=refreshJobs;
+function renderPatrol(){
+  const el=$('patrolSchedule');if(!el)return;
+  const next=appState.next_patrol_at,sched=appState.patrol_schedule||'';
+  if(appState.patrol_running){el.textContent='正在巡检中…';el.classList.add('running');return}
+  el.classList.remove('running');
+  el.textContent=(next?`下次自动巡检：${next}`:'下次自动巡检：启动后按排期执行')+(sched?` · ${sched}`:'')+' · 现在也可以点「立即巡检」';
+}
+if($('runPatrolBtn'))$('runPatrolBtn').onclick=async()=>{
+  const b=$('runPatrolBtn');b.disabled=true;const old=b.textContent;b.textContent='已提交…';
+  try{const r=await api('/api/patrol/run',{method:'POST',body:{}});toast(r.already_running?'已有一轮在跑，结束后会立刻再补一轮':'已开始巡检，稍后自动刷新进度');await loadState()}
+  catch(e){toast(e.message,true)}
+  finally{b.disabled=false;b.textContent=old}
+};
 $('taskFilters').querySelectorAll('button').forEach(b=>b.onclick=()=>{taskFilter=b.dataset.status;$('taskFilters').querySelectorAll('button').forEach(x=>x.classList.toggle('active',x===b));renderJobs()});
 let subDetail=null, subFileLocation='all';
 
@@ -921,6 +934,7 @@ async function cleanResidue(){
 $('cleanResidueBtn').onclick=cleanResidue;
 $('resetRecordsBtn').onclick=()=>{
   $('resetPhrase').value='';
+  if($('resetClearCloud'))$('resetClearCloud').checked=false;
   if($('resetCloudRoot'))$('resetCloudRoot').textContent=appState.config?.save_root||'/快影自动追剧';
   $('resetDialog').showModal();
   setTimeout(()=>$('resetPhrase').focus(),50);
@@ -928,12 +942,13 @@ $('resetRecordsBtn').onclick=()=>{
 $('resetConfirmBtn').onclick=async()=>{
   const b=$('resetConfirmBtn');b.disabled=true;b.textContent='清空中…';
   try{
-    const data=await api('/api/cleanup/reset',{method:'POST',body:{phrase:$('resetPhrase').value,confirm:true,clear_cloud:true}}),r=data.result;
+    const clearCloud=!!($('resetClearCloud')&&$('resetClearCloud').checked);
+    const data=await api('/api/cleanup/reset',{method:'POST',body:{phrase:$('resetPhrase').value,confirm:true,clear_cloud:clearCloud}}),r=data.result;
     $('resetDialog').close();
-    const cloudMsg=`清空快影网盘目录内容 ${r.cloud_deleted||0} 项`;
     const notes=(r.cloud_notes&&r.cloud_notes.length)?`（提示：${r.cloud_notes.join('；')}）`:'';
-    $('residueResult').textContent=`已彻底清空：${cloudMsg}，以及追剧 ${r.subscriptions}、片源 ${r.resources}、文件 ${r.files}、任务 ${r.jobs}、活动 ${r.activity} 条本机记录，清理未完成分片 ${r.partials_removed||0} 个；网盘授权保留。${notes}`;
-    toast(`已清空记录与快影网盘目录（云端清理 ${r.cloud_deleted||0} 项）`);loadState();
+    const cloudMsg=clearCloud?`并清空快影网盘目录内容 ${r.cloud_deleted||0} 项`:'（网盘文件未改动）';
+    $('residueResult').textContent=`已清空：追剧 ${r.subscriptions}、片源 ${r.resources}、文件 ${r.files}、任务 ${r.jobs}、活动 ${r.activity} 条本机记录，清理未完成分片 ${r.partials_removed||0} 个，${cloudMsg}；网盘授权与设置保留。${notes}`;
+    toast(clearCloud?`已清空记录与快影网盘目录（云端清理 ${r.cloud_deleted||0} 项）`:'已清空本机记录（网盘文件保留）');loadState();
   }catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='确认清空'}
 };
 if($('checkUpdateBtn'))$('checkUpdateBtn').onclick=async()=>{

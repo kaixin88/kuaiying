@@ -31,25 +31,46 @@ def cmd_run(args):
             # 1.0.48：不再「启动就跑一轮、然后纯 sleep 间隔」。
             # 先看现在是不是夜间免打扰（默认 0–7 点）：是的话连启动这一轮也不抓，直接等到免打扰结束后的第一格；
             # 不是的话立刻巡检一轮，之后每次巡检时刻都按 core.next_patrol_at 排（随机分钟 + 免打扰）。
+            def _run_round() -> None:
+                # 1.0.50：单轮异常不能把守护进程带崩（以前 run_once 抛错守护进程就退出，追剧从此静默停更）。
+                try:
+                    run_once()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} 本轮巡检异常（守护进程继续）：{exc}", flush=True)
+                    try:
+                        core.log_activity(f"本轮巡检异常：{exc}")
+                    except Exception:
+                        pass
+
+            def _publish(next_at: datetime) -> None:
+                # 把「下次自动巡检」写进 runtime_flags，网页「我的追剧」直接显示，不用猜。
+                core.set_runtime_flag("next_patrol", next_at.strftime("%Y-%m-%d %H:%M"))
+
             base = datetime.now()
             cfg = load_config()
             if core.in_quiet_hours(base, cfg):
                 # next_patrol_at 已把免打扰时段顺延掉：拿到的是免打扰结束后的第一格
                 nxt = core.next_patrol_at(base, cfg)
+                _publish(nxt)
                 print(f"夜间免打扰中，首轮巡检顺延到 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
             else:
-                run_once()
+                _run_round()
                 base = datetime.now()
                 cfg = load_config()
                 nxt = core.next_patrol_at(base, cfg)
+                _publish(nxt)
                 print(f"本轮结束，下次巡检 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
             while True:
                 now = datetime.now()
+                # 1.0.50：缺集补跑的约定时间到了就立刻跑一轮（run_subscription 写 rerun_at，这里兑现）。
+                if core.due_rerun():
+                    nxt = now
                 if now >= nxt:
-                    run_once()
+                    _run_round()
                     base = datetime.now()
                     cfg = load_config()
                     nxt = core.next_patrol_at(base, cfg)
+                    _publish(nxt)
                     print(f"本轮结束，下次巡检 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
                     continue
                 # 分段睡：休眠中用户改了设置（免打扰/随机分钟/间隔）能立刻按新设置重排下一次。
@@ -58,6 +79,7 @@ def cmd_run(args):
                 fresh = core.next_patrol_at(base, cfg)
                 if fresh != nxt:
                     nxt = fresh
+                    _publish(nxt)
                     print(f"设置已生效，下次巡检改排到 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
         else:
             results = run_once()
