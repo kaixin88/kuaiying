@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=1.0.47">
+<link rel="stylesheet" href="static/style.css?v=1.0.49">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -125,6 +125,15 @@
           <section class="settings-card"><div class="card-title"><span>↻</span><div><h2>自动追剧</h2><p>后台检查频率、资源有效性抽查与保存方式。</p></div></div>
             <label>巡检间隔（分钟）</label><input id="settingInterval" type="number" min="20" value="60">
             <small class="field-help">最低 20 分钟。间隔太短会频繁请求网盘，容易触发风控。</small>
+            <label class="switch-line"><span><b>夜间免打扰（默认 0–7 点不自动巡检）</b><small>凌晨基本没有更新，频繁请求网盘和搜索源也容易触发风控；关闭后可全天自动巡检</small></span><input id="settingQuiet" type="checkbox" role="switch"></label>
+            <div class="time-range">
+              <div><label>开始（时）</label><input id="settingQuietStart" type="number" min="0" max="23" value="0"></div>
+              <div><label>结束（时）</label><input id="settingQuietEnd" type="number" min="0" max="23" value="7"></div>
+            </div>
+            <small class="field-help">结束小时不含在内：0–7 表示 00:00–06:59 不自动巡检，07 点后按正常节拍继续；也支持跨零点（如 23–7）。刚添加追剧时的立即检查不受影响。</small>
+            <label class="switch-line"><span><b>随机分钟巡检（不整点，默认开启）</b><small>每个用户在 0–59 里固定抽一个分钟数，巡检落在该分钟，避免所有 NAS 整点同时搜索、爬取造成压力</small></span><input id="settingRandomMinute" type="checkbox" role="switch"></label>
+            <label>巡检分钟（0–59，留空 = 自动随机抽取）</label><input id="settingMinute" type="number" min="0" max="59" placeholder="自动抽取">
+            <small class="field-help">同一个分钟会一直沿用（例如固定在每小时第 37 分）；改了分钟或清空后保存会重新排期，下一轮巡检起生效。</small>
             <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
             <div class="notice compact"><b>自动追剧按「搜索与下载 → 自动追剧默认保存位置」执行。</b><br>选云端：只转存到网盘；选本地：转存后再自动下载到「NAS 下载目录」。手动「下载到 NAS」不受影响。</div>
           </section>
@@ -186,7 +195,7 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.47</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.49</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
@@ -265,7 +274,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=1.0.47"></script>
+<script src="static/app.js?v=1.0.49"></script>
 </body></html>
 
 

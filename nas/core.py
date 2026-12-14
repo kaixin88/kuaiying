@@ -6,6 +6,7 @@ import json
 import hashlib
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -18,13 +19,14 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.47"
+VERSION = "1.0.49"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -192,6 +194,15 @@ DEFAULT_CONFIG = {
     "kuaisou_max_items": 3,
     "save_root": "/快影自动追剧",
     "interval_minutes": 60,
+    # 1.0.48：自动巡检的节流设置（都默认开启，可在 设置 → 自动追剧 关闭或调整）
+    # 夜间免打扰：这段时间内不自动巡检（凌晨基本不更新，频繁请求也容易触发风控）
+    "quiet_hours_enabled": True,
+    "quiet_hours_start": 0,
+    "quiet_hours_end": 7,
+    # 随机分钟：每个用户在 0-59 里固定抽一个分钟，巡检落在 :MM 而不是整点，
+    # 避免所有 NAS 同一分钟一起搜索/爬取。random_minute=-1 表示还没抽，首次用到时自动生成。
+    "random_minute_enabled": True,
+    "random_minute": -1,
     "request_timeout": 25,
     "verify_links": True,
     "verify_sample": 40,
@@ -421,6 +432,11 @@ def load_config() -> dict:
     qualities = cfg.get("qualities") or ["1080p"]
     cfg["qualities"] = [q for q in qualities if q in QUALITY_RANK] or ["1080p"]
     cfg["interval_minutes"] = max(MIN_INTERVAL_MINUTES, int(cfg.get("interval_minutes") or 60))
+    cfg["quiet_hours_enabled"] = bool(cfg.get("quiet_hours_enabled", True))
+    cfg["quiet_hours_start"] = _hour_or(cfg.get("quiet_hours_start"), 0)
+    cfg["quiet_hours_end"] = _hour_or(cfg.get("quiet_hours_end"), 7)
+    cfg["random_minute_enabled"] = bool(cfg.get("random_minute_enabled", True))
+    cfg["random_minute"] = _minute_or_auto(cfg.get("random_minute"))
     try:
         threads = int(cfg.get("download_threads") or 4)
     except (TypeError, ValueError):
@@ -456,6 +472,123 @@ def save_config(cfg: dict) -> None:
         existing.update(clean)
         existing.pop("internal_search_services", None)
         atomic_json(CONFIG_FILE, existing, private=True)
+
+
+# ---------------------------------------------------------------------------
+# 自动巡检节流（1.0.48）：夜间免打扰 + 每用户随机分钟
+# ---------------------------------------------------------------------------
+
+def _hour_or(value, default: int) -> int:
+    try:
+        hour = int(value)
+    except (TypeError, ValueError):
+        return int(default)
+    return hour if 0 <= hour <= 23 else int(default)
+
+
+def _minute_or_auto(value) -> int:
+    """0–59 是用户固定下来的分钟；其它（含 -1、空、越界）一律当「还没抽」。"""
+    if value in (None, "", -1, "-1"):
+        return -1
+    try:
+        minute = int(value)
+    except (TypeError, ValueError):
+        return -1
+    return minute if 0 <= minute <= 59 else -1
+
+
+def in_quiet_hours(moment: datetime, cfg: dict) -> bool:
+    """moment 是否落在「夜间不自动巡检」时段（[start, end)，跨零点也支持）。"""
+    if not cfg.get("quiet_hours_enabled", True):
+        return False
+    start = _hour_or(cfg.get("quiet_hours_start"), 0)
+    end = _hour_or(cfg.get("quiet_hours_end"), 7)
+    if start == end:
+        return False
+    hour = int(moment.hour)
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+def patrol_minute(cfg: dict, persist: bool = True) -> int:
+    """每个用户固定一个 0–59 的巡检分钟；关闭随机分钟返回 -1。
+
+    第一次用到时随机抽一个并写回 config.json，之后每次都用同一个分钟——
+    既让同一台 NAS 的巡检时间稳定可预期，又让不同用户的整点压力被摊到 60 个分钟上。
+    """
+    if not cfg.get("random_minute_enabled", True):
+        return -1
+    minute = _minute_or_auto(cfg.get("random_minute"))
+    if minute >= 0:
+        return minute
+    minute = secrets.randbelow(60)
+    if persist:
+        try:
+            fresh = load_config()
+            fresh["random_minute"] = minute
+            save_config(fresh)
+            cfg["random_minute"] = minute
+        except Exception as exc:  # 写盘失败也不影响本次调度，下次再抽
+            log(f"随机巡检分钟保存失败：{exc}")
+    return minute
+
+
+def next_patrol_at(now: datetime, cfg: dict, minute: int | None = None) -> datetime:
+    """下一次自动巡检时刻。
+
+    - 随机分钟开启：以「当天 00:MM」为锚点，每 interval_minutes 一格，取严格大于 now 的第一个格点。
+      间隔 60 分钟就是「每小时第 MM 分」，不再整点；间隔 30/20 分钟依然保持原节拍（:MM / :MM+30 …）。
+    - 随机分钟关闭：退回旧行为「本轮结束后 interval_minutes 分钟」。
+    - 结果落在夜间免打扰时段时，按间隔往后顺延到第一个允许的格点（默认 0–7 点不跑）。
+    """
+    interval = max(MIN_INTERVAL_MINUTES, int(cfg.get("interval_minutes") or 60))
+    if minute is None:
+        minute = patrol_minute(cfg)
+    if minute is None or int(minute) < 0:
+        nxt = now + timedelta(minutes=interval)
+    else:
+        offset = int(minute) % 60
+        anchor = now.replace(hour=0, minute=offset, second=0, microsecond=0)
+        if anchor > now:
+            nxt = anchor
+        else:
+            idx = int((now - anchor).total_seconds() // (interval * 60)) + 1
+            nxt = anchor + timedelta(minutes=interval * idx)
+    guard = 0
+    while in_quiet_hours(nxt, cfg) and guard < 200:
+        nxt += timedelta(minutes=interval)
+        guard += 1
+    return nxt
+
+
+def describe_patrol(cfg: dict) -> str:
+    """一句人话说明自动巡检怎么排：给启动日志和页面提示用。"""
+    interval = max(MIN_INTERVAL_MINUTES, int(cfg.get("interval_minutes") or 60))
+    if interval % 1440 == 0:
+        freq = f"{interval // 1440} 天"
+    elif interval % 60 == 0:
+        freq = f"{interval // 60} 小时"
+    elif interval > 60:
+        freq = f"{interval // 60} 小时 {interval % 60} 分钟"
+    else:
+        freq = f"{interval} 分钟"
+    minute = _minute_or_auto(cfg.get("random_minute"))
+    if cfg.get("random_minute_enabled", True):
+        if minute >= 0 and interval == 60:
+            when = f"每小时第 {minute:02d} 分巡检一次"
+        elif minute >= 0:
+            when = f"每 {freq}巡检一次，锚点 :{minute:02d} 分"
+        else:
+            when = f"每 {freq}巡检一次，随机分钟待抽取"
+    else:
+        when = f"每 {freq}巡检一次（不随机分钟）"
+    if cfg.get("quiet_hours_enabled", True):
+        start = _hour_or(cfg.get("quiet_hours_start"), 0)
+        end = _hour_or(cfg.get("quiet_hours_end"), 7)
+        if start != end:
+            when += f"，{start}–{end} 点不自动巡检"
+    return when
 
 
 def _safe_resolve(path: Path) -> Path:

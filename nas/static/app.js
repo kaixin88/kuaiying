@@ -74,7 +74,19 @@ function updateFollowTip(cfg){
   const freq=mins%1440===0?`${mins/1440} 天`:mins%60===0?`${mins/60} 小时`:`${mins} 分钟`;
   const saveMode=cfg.subscription_save_mode||'cloud';
   const action=saveMode==='local'?'有新集就更新并下载到 NAS':'有新集就转存到网盘；选「NAS 本地」会自动下载';
-  tip.textContent=`点击「＋追剧」后，后台会每 ${freq} 巡检一次，${action}。频率可在「设置 → 自动追剧」调整${mins<1440?'，也可以改为每日巡检。':''}`;
+  const rmOn=cfg.random_minute_enabled!==false;
+  const minute=Number(cfg.random_minute);
+  let when=`每 ${freq}`;
+  if(rmOn){
+    if(Number.isInteger(minute)&&minute>=0&&minute<=59){
+      when=mins===60?`每小时第 ${String(minute).padStart(2,'0')} 分`:`每 ${freq}（落在每小时第 ${String(minute).padStart(2,'0')} 分）`;
+    }else{
+      when=`每 ${freq}（随机分钟，首次巡检前自动抽取）`;
+    }
+  }
+  const qs=Number(cfg.quiet_hours_start??0),qe=Number(cfg.quiet_hours_end??7);
+  const quiet=(cfg.quiet_hours_enabled!==false&&qs!==qe)?`；${qs}–${qe} 点不自动巡检`:``;
+  tip.textContent=`点击「＋追剧」后，后台会${when}巡检一次${quiet}，${action}。频率、免打扰与随机分钟可在「设置 → 自动追剧」调整。`;
 }
 function renderSetup(){
   const hint=$('setupHint'),cfg=appState.config||{};
@@ -95,6 +107,10 @@ function renderSettings(){
   $('settingDownloadRoot').value=c.download_root||'downloads';$('resolvedDownloadRoot').textContent='实际保存到：'+(appState.resolved_download_root||'');
   $('settingThreads').value=String(c.download_threads||4);
   $('settingCleanup').checked=!!c.cleanup_after_download;$('settingInterval').value=c.interval_minutes||60;$('settingVerify').value=c.verify_sample||40;
+  $('settingQuiet').checked=c.quiet_hours_enabled!==false;$('settingQuietStart').value=c.quiet_hours_start??0;$('settingQuietEnd').value=c.quiet_hours_end??7;
+  $('settingRandomMinute').checked=c.random_minute_enabled!==false;
+  $('settingMinute').value=(Number.isInteger(Number(c.random_minute))&&Number(c.random_minute)>=0&&Number(c.random_minute)<=59)?Number(c.random_minute):'';
+  $('settingMinute').placeholder=(c.random_minute_enabled!==false&&$('settingMinute').value==='')?'自动抽取（保存后固定）':'0–59，留空自动抽取';
   $('settingAutoClean').checked=c.auto_clean_partials!==false;$('settingPartialAge').value=c.partial_min_age_hours||24;
   $('settingAiEnabled').checked=!!c.ai_clean_enabled;$('settingAiBase').value=c.ai_base_url||'';$('settingAiModel').value=c.ai_model||'';
   $('settingAiKey').value='';$('settingAiKey').placeholder=c.ai_api_key_set?'已保存，留空不修改':'未保存';
@@ -827,7 +843,7 @@ $('cleanSubBtn').onclick=async()=>{
 };
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,download_threads:$('settingThreads').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,download_threads:$('settingThreads').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,quiet_hours_enabled:$('settingQuiet').checked,quiet_hours_start:$('settingQuietStart').value,quiet_hours_end:$('settingQuietEnd').value,random_minute_enabled:$('settingRandomMinute').checked,random_minute:$('settingMinute').value===''?'auto':$('settingMinute').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
   try{await api('/api/settings',{method:'POST',body});settingsDirty=false;$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));

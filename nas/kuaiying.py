@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from datetime import datetime
 
 import auth
 import core
@@ -27,11 +28,37 @@ def cmd_run(args):
         jobs.recover_interrupted(grace_seconds=10)
         jobs.start_recovery_service()
         if args.daemon:
-            while True:
+            # 1.0.48：不再「启动就跑一轮、然后纯 sleep 间隔」。
+            # 先看现在是不是夜间免打扰（默认 0–7 点）：是的话连启动这一轮也不抓，直接等到免打扰结束后的第一格；
+            # 不是的话立刻巡检一轮，之后每次巡检时刻都按 core.next_patrol_at 排（随机分钟 + 免打扰）。
+            base = datetime.now()
+            cfg = load_config()
+            if core.in_quiet_hours(base, cfg):
+                # next_patrol_at 已把免打扰时段顺延掉：拿到的是免打扰结束后的第一格
+                nxt = core.next_patrol_at(base, cfg)
+                print(f"夜间免打扰中，首轮巡检顺延到 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
+            else:
                 run_once()
-                minutes = load_config()["interval_minutes"]
-                print(f"本轮结束，{minutes} 分钟后继续", flush=True)
-                time.sleep(minutes * 60)
+                base = datetime.now()
+                cfg = load_config()
+                nxt = core.next_patrol_at(base, cfg)
+                print(f"本轮结束，下次巡检 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
+            while True:
+                now = datetime.now()
+                if now >= nxt:
+                    run_once()
+                    base = datetime.now()
+                    cfg = load_config()
+                    nxt = core.next_patrol_at(base, cfg)
+                    print(f"本轮结束，下次巡检 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
+                    continue
+                # 分段睡：休眠中用户改了设置（免打扰/随机分钟/间隔）能立刻按新设置重排下一次。
+                time.sleep(min(20.0, max(1.0, (nxt - now).total_seconds())))
+                cfg = load_config()
+                fresh = core.next_patrol_at(base, cfg)
+                if fresh != nxt:
+                    nxt = fresh
+                    print(f"设置已生效，下次巡检改排到 {nxt:%m-%d %H:%M}（{core.describe_patrol(cfg)}）", flush=True)
         else:
             results = run_once()
             print(json.dumps(results, ensure_ascii=False, indent=2))

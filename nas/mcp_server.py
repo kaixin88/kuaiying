@@ -14,7 +14,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.0.47"
+VERSION = "1.0.49"
 PROTOCOL = "2024-11-05"
 MAX_TITLE_LENGTH = 60
 
@@ -126,7 +126,9 @@ def tool_update_settings(settings: dict) -> dict:
     if not isinstance(settings, dict) or not settings:
         raise ValueError("settings 不能为空；先调用 get_settings 查看当前配置")
     allowed = {"target_drive", "save_root", "download_root", "subscription_save_mode",
-               "qualities", "cleanup_after_download", "interval_minutes", "verify_sample"}
+               "qualities", "cleanup_after_download", "interval_minutes", "verify_sample",
+               "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
+               "random_minute_enabled", "random_minute"}
     unknown = sorted(set(settings) - allowed)
     if unknown:
         raise ValueError("不支持的设置项：" + ", ".join(unknown))
@@ -200,7 +202,7 @@ TOOLS = [
     },
     {
         "name": "update_settings",
-        "description": "修改快影设置。download_root 只能从 list_storage 返回的可写目录里选；interval_minutes 最小 20；下载目录为空或越界会直接报错，不会静默改写。执行前先调用 get_settings 并向用户确认。",
+        "description": "修改快影设置。download_root 只能从 list_storage 返回的可写目录里选；interval_minutes 最小 20；quiet_hours_* 是夜间不自动巡检时段（默认 0-7 点），random_minute* 是避开整点的随机巡检分钟（默认开启）；下载目录为空或越界会直接报错，不会静默改写。执行前先调用 get_settings 并向用户确认。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -216,6 +218,11 @@ TOOLS = [
                         "cleanup_after_download": {"type": "boolean"},
                         "interval_minutes": {"type": "integer", "minimum": 20},
                         "verify_sample": {"type": "integer", "minimum": 1},
+                        "quiet_hours_enabled": {"type": "boolean", "description": "夜间免打扰：默认开启，该时段不自动巡检"},
+                        "quiet_hours_start": {"type": "integer", "minimum": 0, "maximum": 23, "description": "免打扰开始小时，默认 0"},
+                        "quiet_hours_end": {"type": "integer", "minimum": 0, "maximum": 23, "description": "免打扰结束小时（不含），默认 7"},
+                        "random_minute_enabled": {"type": "boolean", "description": "随机分钟巡检：默认开启，避开整点"},
+                        "random_minute": {"type": "integer", "minimum": -1, "maximum": 59, "description": "固定的巡检分钟 0-59；-1 表示自动随机抽取"},
                     },
                     "additionalProperties": False,
                 },

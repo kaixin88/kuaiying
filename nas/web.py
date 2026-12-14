@@ -1020,6 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
         allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
                    "download_root", "download_threads", "cleanup_after_download", "subscription_save_mode",
                    "interval_minutes", "verify_sample", "auto_clean_partials", "partial_min_age_hours",
+                   "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
+                   "random_minute_enabled", "random_minute",
                    "ai_base_url", "ai_model", "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
         for key in allowed:
             if key not in data:
@@ -1030,8 +1032,27 @@ class Handler(BaseHTTPRequestHandler):
             elif key == "search_services":
                 value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
                 value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
-            elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled"):
+            elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled",
+                         "quiet_hours_enabled", "random_minute_enabled"):
                 value = bool(value)
+            elif key in ("quiet_hours_start", "quiet_hours_end"):
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    raise ValueError("免打扰起止时间必须是 0–23 的整数小时")
+                if not 0 <= value <= 23:
+                    raise ValueError("免打扰起止时间必须在 0–23 点之间")
+            elif key == "random_minute":
+                # 空 / -1 / "auto" = 交给程序随机抽一个并固定下来
+                if value in (None, "", "auto", -1, "-1"):
+                    value = -1
+                else:
+                    try:
+                        value = int(value)
+                    except (TypeError, ValueError):
+                        raise ValueError("随机巡检分钟必须是 0–59 的整数（留空则自动抽取）")
+                    if not 0 <= value <= 59:
+                        raise ValueError("随机巡检分钟必须在 0–59 之间（留空则自动抽取）")
             elif key == "download_threads":
                 try:
                     value = int(value)
@@ -1092,6 +1113,9 @@ class Handler(BaseHTTPRequestHandler):
                 root.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise ValueError(f"下载目录无法使用：{root}。请确认这个目录存在，且允许本应用写入（{exc.strerror or exc}）")
+        # 刚开启随机分钟但还没抽过号：保存时就抽好并写进配置，页面马上能显示具体分钟。
+        if cfg.get("random_minute_enabled", True) and core._minute_or_auto(cfg.get("random_minute")) < 0:
+            cfg["random_minute"] = core.patrol_minute(dict(cfg), persist=False)
         core.save_config(cfg)
         clear_search_state()
         self.json({"ok": True, "resolved_download_root": str(core.download_root_path(cfg))})

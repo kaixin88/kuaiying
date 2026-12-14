@@ -317,3 +317,6 @@
 .footer-btn{font-size:12px;padding:2px 5px}
 .footer-link{color:var(--primary);text-decoration:none;font-weight:600}
 .footer-link:hover{text-decoration:underline}
+.time-range{display:flex;gap:12px}
+.time-range>div{flex:1;min-width:0}
+.time-range label{margin-top:12px}
