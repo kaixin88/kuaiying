@@ -223,6 +223,64 @@ def create_share(client, fids, title):
             "passcode": value.get("passcode") or ""}, None
 
 
+QUARK_SAVE_BATCH = 10
+
+
+def _is_real_capacity_error(text: str) -> bool:
+    raw = str(text or "")
+    low = raw.lower()
+    return ("空间不足" in raw or "容量不足" in raw
+            or "capacity limit" in low or "capacity exceed" in low
+            or "insufficient storage" in low or "not enough space" in low)
+
+
+def _save_entries_chunked(client, share_id, stoken, folder, needed, dir_cache=None):
+    dir_cache = dir_cache if dir_cache is not None else {}
+    fid = ensure_dir(client, folder, dir_cache)
+    groups = {}
+    for item in needed:
+        if item.get("fid"):
+            groups.setdefault((item["pdir_fid"], item["rel_dir"]), []).append(item)
+    saved_count = 0
+    flattened = []
+    for (share_pdir_fid, rel_dir), group in groups.items():
+        rel_parts = [p for p in rel_dir.split("/") if p]
+        dest_fid, used_parts, flat_parts = ensure_share_subdir(
+            client, folder, fid, rel_parts, dir_cache)
+        if flat_parts:
+            # 子目录建不出来：文件直接放到上一级目录，集数照常识别，不让整次转存失败。
+            flattened.extend(flat_parts)
+        existing = {
+            (x.get("file_name"), int(x.get("size") or 0))
+            for x in all_files(client, dest_fid)
+            if x.get("file_type") not in (0, "0") and not x.get("dir")
+        }
+        todo = [x for x in group if (x["name"], x["size"]) not in existing]
+        for start in range(0, len(todo), QUARK_SAVE_BATCH):
+            chunk = todo[start:start + QUARK_SAVE_BATCH]
+            save = client._request(
+                "POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
+                json_data={
+                    "fid_list": [x["fid"] for x in chunk],
+                    "fid_token_list": [x["share_fid_token"] for x in chunk],
+                    "to_pdir_fid": dest_fid,
+                    "pwd_id": share_id,
+                    "stoken": stoken,
+                    "pdir_fid": share_pdir_fid,
+                    "pdir_save_all": False,
+                    "exclude_fids": [],
+                    "scene": "link",
+                },
+            )
+            if save.get("status") != 200:
+                raise RuntimeError(f"夸克分批转存失败：{json.dumps(save, ensure_ascii=False)[:300]}")
+            task_id = (save.get("data") or {}).get("task_id")
+            if task_id and not wait_save_task(client, task_id):
+                raise RuntimeError("夸克差量转存任务未完成，请稍后重试")
+            saved_count += len(chunk)
+    return saved_count, flattened, fid
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="")
@@ -258,89 +316,71 @@ def main():
         from core import filter_share_entries, safe_filename
         name = safe_filename(args.title or raw_title or share_id)
         folder = f"{args.folder.rstrip('/')}/{name}"
+        real_coverage = []
+        all_share_files = None
         if args.filter_json and args.no_share:
             filter_spec = json.loads(args.filter_json)
             all_share_files = collect_share_files(client, share_id, stoken)
             if all_share_files:
                 needed, meta = filter_share_entries(all_share_files, filter_spec)
+                real_coverage = meta.get("real_coverage") or []
+                if meta.get("no_valid_episodes"):
+                    print(json.dumps({"ok": True, "skipped_all_owned": True, "no_valid_episodes": True,
+                                      "title": name, "folder": "", "files": 0,
+                                      "real_coverage": []},
+                                     ensure_ascii=False))
+                    return
                 if meta.get("all_owned"):
                     print(json.dumps({"ok": True, "skipped_all_owned": True, "title": name,
                                       "folder": "", "files": 0,
-                                      "real_coverage": meta.get("real_coverage") or []},
+                                      "real_coverage": real_coverage},
                                      ensure_ascii=False))
                     return
-                if len(needed) < len(all_share_files):
+                if len(needed) < len(all_share_files) or len(all_share_files) > QUARK_SAVE_BATCH:
                     dir_cache = {}
-                    fid = ensure_dir(client, folder, dir_cache)
-                    groups = {}
-                    for item in needed:
-                        if item.get("fid"):
-                            groups.setdefault((item["pdir_fid"], item["rel_dir"]), []).append(item)
-                    saved_count = 0
-                    flattened = []
-                    for (share_pdir_fid, rel_dir), group in groups.items():
-                        rel_parts = [p for p in rel_dir.split("/") if p]
-                        dest_fid, used_parts, flat_parts = ensure_share_subdir(
-                            client, folder, fid, rel_parts, dir_cache)
-                        if flat_parts:
-                            # 子目录建不出来：文件直接放到上一级目录，集数照常识别，不让整次转存失败。
-                            flattened.extend(flat_parts)
-                        clean_rel = "/".join(used_parts)
-                        dest_path = f"{folder}/{clean_rel}" if clean_rel else folder
-                        existing = {
-                            (x.get("file_name"), int(x.get("size") or 0))
-                            for x in all_files(client, dest_fid)
-                            if x.get("file_type") not in (0, "0") and not x.get("dir")
-                        }
-                        todo = [x for x in group if (x["name"], x["size"]) not in existing]
-                        for start in range(0, len(todo), 100):
-                            chunk = todo[start:start + 100]
-                            save = client._request(
-                                "POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
-                                json_data={
-                                    "fid_list": [x["fid"] for x in chunk],
-                                    "fid_token_list": [x["share_fid_token"] for x in chunk],
-                                    "to_pdir_fid": dest_fid,
-                                    "pwd_id": share_id,
-                                    "stoken": stoken,
-                                    "pdir_fid": share_pdir_fid,
-                                    "pdir_save_all": False,
-                                    "exclude_fids": [],
-                                    "scene": "link",
-                                },
-                            )
-                            if save.get("status") != 200:
-                                print(json.dumps({"ok": False, "error": "save failed", "resp": save},
-                                                 ensure_ascii=False))
-                                return
-                            task_id = (save.get("data") or {}).get("task_id")
-                            if task_id and not wait_save_task(client, task_id):
-                                raise RuntimeError("夸克差量转存任务未完成，请稍后重试")
-                            saved_count += len(chunk)
+                    saved_count, flattened, _ = _save_entries_chunked(
+                        client, share_id, stoken, folder, needed, dir_cache)
                     if saved_count == 0:
                         print(json.dumps({"ok": True, "skipped_all_owned": True, "title": name,
                                           "folder": folder, "files": 0,
-                                          "real_coverage": meta.get("real_coverage") or []},
+                                          "real_coverage": real_coverage},
                                          ensure_ascii=False))
                         return
                     print(json.dumps({"ok": True, "title": name, "folder": folder,
-                                      "files": saved_count, "selective": True,
+                                      "files": saved_count, "selective": len(needed) < len(all_share_files),
                                       "flattened": flattened,
-                                      "real_coverage": meta.get("real_coverage") or []},
+                                      "real_coverage": real_coverage},
                                      ensure_ascii=False))
                     return
-        fid = ensure_dir(client, folder)
-        save = client._request("POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
-                               json_data={"fid_list": [], "fid_token_list": [], "to_pdir_fid": fid,
-                                          "pwd_id": share_id, "stoken": stoken, "pdir_fid": "0",
-                                          "pdir_save_all": True, "exclude_fids": [], "scene": "link"})
-        if save.get("status") != 200:
-            print(json.dumps({"ok": False, "error": "save failed", "resp": save}, ensure_ascii=False))
-            return
-        task_id = (save.get("data") or {}).get("task_id")
-        if task_id:
-            if not wait_save_task(client, task_id):
+        dir_cache = {}
+        fid = ensure_dir(client, folder, dir_cache)
+        try:
+            save = client._request("POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
+                                   json_data={"fid_list": [], "fid_token_list": [], "to_pdir_fid": fid,
+                                              "pwd_id": share_id, "stoken": stoken, "pdir_fid": "0",
+                                              "pdir_save_all": True, "exclude_fids": [], "scene": "link"})
+            if save.get("status") != 200:
+                raise RuntimeError("save failed: " + json.dumps(save, ensure_ascii=False)[:300])
+            task_id = (save.get("data") or {}).get("task_id")
+            if task_id and not wait_save_task(client, task_id):
                 raise RuntimeError("夸克转存任务未完成，请稍后重试")
+        except Exception as whole_exc:
+            # 非会员账号整包转存多集目录常因单次文件数限制报错：自动降级为 10 个一批分片转存。
+            if not args.no_share or _is_real_capacity_error(whole_exc):
+                raise
+            if all_share_files is None:
+                all_share_files = collect_share_files(client, share_id, stoken)
+            if not all_share_files:
+                raise whole_exc
+            saved_count, flattened, _ = _save_entries_chunked(
+                client, share_id, stoken, folder, all_share_files, dir_cache)
+            if saved_count <= 0:
+                raise whole_exc
+            print(json.dumps({"ok": True, "title": name, "folder": folder,
+                              "files": saved_count, "flattened": flattened,
+                              "real_coverage": real_coverage},
+                             ensure_ascii=False))
+            return
         items = []
         for _ in range(24):
             items = all_files(client, fid)
@@ -351,8 +391,10 @@ def main():
             print(json.dumps({"ok": False, "error": "saved but empty", "folder": folder}, ensure_ascii=False))
             return
         if args.no_share:
-            print(json.dumps({"ok": True, "title": name, "folder": folder, "files": len(items)},
-                             ensure_ascii=False))
+            out = {"ok": True, "title": name, "folder": folder, "files": len(items)}
+            if real_coverage:
+                out["real_coverage"] = real_coverage
+            print(json.dumps(out, ensure_ascii=False))
             return
         # 分享整个目标文件夹，保留分享根目录下的子目录，避免只传第一层文件。
         share, error = create_share(client, [fid], name)

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=20261214a">
+<link rel="stylesheet" href="static/style.css?v=1.0.42">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -170,9 +170,9 @@
             <div class="cleanup-actions"><button id="scanResidueBtn" type="button" class="soft">检查残留</button><button id="cleanResidueBtn" type="button" class="soft">一键清残留</button></div>
             <div id="residueResult" class="cleanup-result">还没检查。清理会删孤儿记录、断开指向已删订阅的任务、清 24 小时没动的临时下载目录，并压缩数据库。</div>
           </section>
-          <section class="settings-card danger"><div class="card-title"><span>⚠</span><div><h2>重置业务数据</h2><p>清空全部追剧、片源、任务、活动记录，<b>只保留网盘授权和设置</b>；NAS 上的文件不删。</p></div></div>
-            <div class="cleanup-actions"><button id="resetRecordsBtn" type="button" class="primary danger">清空全部记录</button></div>
-            <div class="notice compact">不可撤销。要连文件一起清，先在上面的「下载目录清理」做去重/清分片，再回来重置记录。</div>
+          <section class="settings-card danger"><div class="card-title"><span>⚠</span><div><h2>清空全部记录与网盘目录</h2><p>清空全部追剧、片源、任务、活动记录，<b>并把已授权网盘中快影目录（默认 /快影自动追剧）里的所有文件全部清空</b>。</p></div></div>
+            <div class="cleanup-actions"><button id="resetRecordsBtn" type="button" class="primary danger">清空记录与网盘目录</button></div>
+            <div class="notice compact">高危操作，不可撤销！执行后会清空网盘快影专属文件夹内的全部转存影视与子目录；<b>网盘账号授权、系统设置及 NAS 本地已下载视频保留</b>（如需清理 NAS 本地文件请先使用上方「下载目录清理」）。</div>
           </section>
         </div>
         <div class="save-bar"><span id="settingsSaved"></span><button id="saveSettingsBtn" class="primary" type="submit">保存设置</button></div>
@@ -186,14 +186,21 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 · 数据与下载均在你的 NAS 本机</footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.42</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
   <button type="button" class="modal-close" data-close="resetDialog">×</button>
-  <h2>清空全部记录</h2>
-  <p class="muted">将删除所有追剧、片源、任务和活动记录，网盘授权与设置保留；NAS 上的视频文件不会被删。</p>
-  <label>在下面输入「清空」两个字确认</label>
+  <h2>确认清空全部记录与快影网盘目录？</h2>
+  <div class="reset-warning-box">
+    <b>⚠ 此操作不可撤销，确认后将立即执行：</b>
+    <ul>
+      <li><b>清空网盘文件夹：</b>把已授权网盘中 <code id="resetCloudRoot">/快影自动追剧</code> 目录内的<b>所有影视文件与子文件夹彻底清空</b>（不影响网盘内其它个人目录）。</li>
+      <li><b>清空本机记录：</b>删除所有追剧清单、片源缓存、下载/转存任务及运行日志。</li>
+      <li><b>保留内容：</b>网盘登录授权、系统设置及 NAS 本地硬盘已下载完成的视频不会删除。</li>
+    </ul>
+  </div>
+  <label>请在下方输入「清空」两个字以确认执行</label>
   <input id="resetPhrase" placeholder="清空" autocomplete="off">
   <div class="modal-actions"><button class="soft" type="button" data-close="resetDialog">取消</button><button id="resetConfirmBtn" class="primary danger" type="button">确认清空</button></div>
 </dialog>
@@ -232,6 +239,23 @@
  <p class="muted">只有想自己挑片源时，才看右侧的资源列表，点「转存」或「下载到 NAS」。</p>
  <div class="modal-actions"><button id="guideAuth" class="soft hidden" type="button">去授权</button><button id="guideDone" class="primary" type="button">知道了</button></div>
 </dialog>
+<dialog id="betaDialog" class="modal beta-modal">
+ <button type="button" class="modal-close" data-close="betaDialog">×</button>
+ <div class="beta-badge">上线初期测试说明</div>
+ <h2>网盘已就绪，开始搜剧吧！</h2>
+ <div class="beta-points">
+   <div class="guide-step"><i>!</i><div><b>目前处于上线初期测试阶段</b><p>快影刚刚上线，部分片源识别、选集或网盘交互可能还存在 Bug 与体验不足之处，敬请包涵。</p></div></div>
+   <div class="guide-step"><i>✉</i><div><b>欢迎前往 GitHub 反馈提问</b><p>使用中遇到任何 Bug、缺集情况或改进建议，欢迎随时到 GitHub 提交反馈。</p></div></div>
+   <div class="guide-step"><i>↻</i><div><b>保持每日更新迭代</b><p>项目现阶段坚持<b>每日更新</b>，收到反馈后会快速修复优化；可随时在页面底部点击「检查更新」。</p></div></div>
+ </div>
+ <div class="modal-actions"><a id="betaGithubLink" class="soft link-btn" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">去 GitHub 反馈提问 ↗</a><button id="betaDone" class="primary" type="button">我知道了，开始体验</button></div>
+</dialog>
+<dialog id="updateDialog" class="modal">
+ <button type="button" class="modal-close" data-close="updateDialog">×</button>
+ <h2 id="updateDialogTitle">版本与更新检查</h2>
+ <div id="updateDialogBody" class="job-detail"></div>
+ <div class="modal-actions"><a id="updateReleaseLink" class="soft link-btn" href="https://github.com/kaixin88/kuaiying/releases" target="_blank" rel="noopener noreferrer">前往 GitHub 查看更新 ↗</a><button class="primary" type="button" data-close="updateDialog">关闭</button></div>
+</dialog>
 <dialog id="deleteJobDialog" class="modal">
  <button type="button" class="modal-close" data-close="deleteJobDialog">×</button>
  <h2>删除这个任务的文件</h2>
@@ -241,7 +265,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=20261214a"></script>
+<script src="static/app.js?v=1.0.42"></script>
 </body></html>
 
 

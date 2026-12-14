@@ -120,6 +120,9 @@ def start_recovery_service():
     threading.Thread(target=service, name="job-recovery", daemon=True).start()
 
 
+_gap_fill_ts: dict[int, float] = {}
+
+
 def _sync_library(job, cfg, prune_cloud: bool = False):
     if not job.get("subscription_id"):
         return
@@ -129,6 +132,7 @@ def _sync_library(job, cfg, prune_cloud: bool = False):
     try:
         library.sync(sub_id, cfg, prune=prune_cloud)
         core.update_transfer_job(job["id"], sync_pending=0)
+        need_gap_fill = False
         with closing(core.db_connect()) as db:
             sub = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
             if sub:
@@ -143,13 +147,27 @@ def _sync_library(job, cfg, prune_cloud: bool = False):
                            AND action='download' AND status IN ('queued','transferring','downloading','cleaning')""",
                         (sub_id, int(job["id"])),
                     ).fetchone()["n"]
-                    done = (core._coverage_complete(core._owned_episodes(db, sub_id, loc),
-                                                    eff_total, core.subscription_season(sub["title"]))
+                    owned_map = core._owned_episodes(db, sub_id, loc)
+                    done = (core._coverage_complete(owned_map, eff_total, core.subscription_season(sub["title"]))
                             and int(other_pending or 0) == 0)
+                    # 本批全部下载结束后若中间仍有缺集（例如片源实际缺了 8-11 集），且库里还有未试过的可用候选，立即触发补齐。
+                    if (local_mode and not done and int(other_pending or 0) == 0
+                            and int(sub["enabled"] or 0) == 1 and str(job.get("action") or "") == "download"):
+                        has_untried = db.execute(
+                            """SELECT 1 FROM resources WHERE subscription_id=? AND availability='active'
+                               AND transferred_at IS NULL LIMIT 1""",
+                            (sub_id,),
+                        ).fetchone()
+                        now = time.monotonic()
+                        if has_untried and now - _gap_fill_ts.get(sub_id, 0.0) > 90:
+                            _gap_fill_ts[sub_id] = now
+                            need_gap_fill = True
                 if done:
                     db.execute("UPDATE subscriptions SET completed_at=CASE WHEN completed_at='' "
                                "THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE id=?", (sub_id,))
                     db.commit()
+        if need_gap_fill:
+            core.trigger_run_now()
     except Exception as exc:
         core.log(f"下载已完成，入库扫描将重试：{exc}")
 
@@ -398,21 +416,37 @@ def run_job(job_id: int) -> None:
                 _finalize_canceled_job(job_id, job, cfg)
                 return
             if transfer.get("skipped_all_owned"):
-                if job.get("subscription_id") and transfer.get("real_coverage"):
+                if job.get("subscription_id") and (transfer.get("real_coverage") or transfer.get("no_valid_episodes")):
                     import json
                     with closing(core.db_connect()) as db:
-                        ver = core.content_version({"coverage": transfer["real_coverage"], "file_count": 0})
+                        rcov = transfer.get("real_coverage") or []
+                        ver = core.content_version({"coverage": rcov, "file_count": 0})
                         sig = core.signature(job["source_pan"], job["source_url"])
                         db.execute("UPDATE resources SET coverage_json=?,content_version=?,transferred_at=CURRENT_TIMESTAMP "
                                    "WHERE subscription_id=? AND signature=?",
-                                   (json.dumps(transfer["real_coverage"], ensure_ascii=False), ver,
+                                   (json.dumps(rcov, ensure_ascii=False), ver,
                                     int(job["subscription_id"]), sig))
                         db.commit()
-                msg = "经核对分享目录内剧集本地均已拥有，已跳过重复转存与下载"
+                msg = ("分享内无有效正片剧集（如纯片头片尾或非所选清晰度），已自动跳过"
+                       if transfer.get("no_valid_episodes")
+                       else "经核对分享目录内剧集本地均已拥有，已跳过重复转存与下载")
                 core.update_transfer_job(job_id, status="completed", progress=100, cleanup_status="not_requested",
                                          message=msg)
                 core.log_activity(f"{job['title']}：{msg}")
+                if transfer.get("no_valid_episodes") and job.get("subscription_id"):
+                    core.trigger_run_now()
                 return
+            if job.get("subscription_id") and transfer.get("real_coverage"):
+                import json
+                with closing(core.db_connect()) as db:
+                    rcov = transfer["real_coverage"]
+                    ver = core.content_version({"coverage": rcov, "file_count": 0})
+                    sig = core.signature(job["source_pan"], job["source_url"])
+                    db.execute("UPDATE resources SET coverage_json=?,content_version=? "
+                               "WHERE subscription_id=? AND signature=?",
+                               (json.dumps(rcov, ensure_ascii=False), ver,
+                                int(job["subscription_id"]), sig))
+                    db.commit()
             transfer_note = ""
             if transfer.get("flattened"):
                 transfer_note = f"（网盘未能建子目录 {'、'.join(transfer['flattened'])}，文件已平铺到任务目录）"
@@ -754,6 +788,55 @@ def retry_job(job_id: int) -> dict:
             return requeued
     return start_job(_candidate(job), job["title"], job["action"], job["target_drive"],
                      bool(job["cleanup_requested"]), job["download_root"], job.get("subscription_id"))
+
+
+def cancel_subscription_group(job_id: int) -> dict:
+    """合并追剧任务卡片取消：一次性取消该追剧下所有排队/运行中的子任务。"""
+    job = core.get_transfer_job(int(job_id))
+    if not job:
+        raise ValueError("任务不存在")
+    sub_id = int(job.get("subscription_id") or 0)
+    if not sub_id:
+        return cancel_job(int(job_id))
+    with closing(core.db_connect()) as db:
+        rows = db.execute(
+            """SELECT id FROM transfer_jobs WHERE subscription_id=?
+               AND status IN ('queued','transferring','downloading','cleaning') ORDER BY id ASC""",
+            (sub_id,),
+        ).fetchall()
+    if not rows:
+        raise ValueError("任务已结束，无需取消")
+    last = job
+    for r in rows:
+        try:
+            last = cancel_job(int(r["id"]))
+        except Exception:
+            continue
+    return last
+
+
+def retry_subscription_group(job_id: int) -> dict:
+    """合并追剧任务卡片重试：一次性重试该追剧下所有失败的子任务。"""
+    job = core.get_transfer_job(int(job_id))
+    if not job:
+        raise ValueError("任务不存在")
+    sub_id = int(job.get("subscription_id") or 0)
+    if not sub_id:
+        return retry_job(int(job_id))
+    with closing(core.db_connect()) as db:
+        rows = db.execute(
+            """SELECT id,error,message FROM transfer_jobs WHERE subscription_id=?
+               AND status='error' ORDER BY id ASC""",
+            (sub_id,),
+        ).fetchall()
+    targets = [int(r["id"]) for r in rows
+               if not ("片源过大" in f"{r['message'] or ''}{r['error'] or ''}")]
+    if not targets:
+        return retry_job(int(job_id))
+    last = job
+    for tid in targets:
+        last = retry_job(tid)
+    return last
 
 
 def retry_cleanup(job_id: int) -> dict:

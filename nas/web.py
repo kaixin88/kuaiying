@@ -111,6 +111,73 @@ def public_config(cfg: dict) -> dict:
     return value
 
 
+GITHUB_REPO_URL = "https://github.com/kaixin88/kuaiying"
+GITHUB_ISSUES_URL = "https://github.com/kaixin88/kuaiying/issues"
+
+
+def _ver_tuple(text: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(text or ""))[:4]]
+    return tuple(nums or [0])
+
+
+def check_app_update() -> dict:
+    """按需检查 GitHub 最新版本（仅在用户主动点『检查更新』时请求，后台绝不静默联网轮询）。"""
+    import urllib.request
+    current = core.VERSION
+    latest = ""
+    changelog = ""
+    release_url = f"{GITHUB_REPO_URL}/releases"
+    headers = {"User-Agent": f"kuaiying-nas/{current}", "Accept": "application/vnd.github+json"}
+    try:
+        req = urllib.request.Request("https://api.github.com/repos/kaixin88/kuaiying/releases/latest", headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            rel = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        latest = str(rel.get("tag_name") or rel.get("name") or "").lstrip("vV").strip()
+        changelog = str(rel.get("body") or "").strip()[:800]
+        if rel.get("html_url"):
+            release_url = str(rel["html_url"])
+    except Exception:
+        pass
+    if not latest:
+        try:
+            req = urllib.request.Request(
+                "https://raw.githubusercontent.com/kaixin88/kuaiying/main/fnos/package/manifest",
+                headers={"User-Agent": f"kuaiying-nas/{current}"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                raw_manifest = resp.read().decode("utf-8", "replace")
+            for line in raw_manifest.splitlines():
+                if line.strip().startswith("version"):
+                    latest = line.split("=", 1)[1].strip()
+                elif line.strip().startswith("changelog"):
+                    changelog = line.split("=", 1)[1].strip()[:800]
+        except Exception as exc:
+            raise RuntimeError(f"暂时连不上 GitHub 检查更新（可稍后再试或直接访问 {GITHUB_REPO_URL}）：{exc}") from exc
+    if not latest:
+        raise RuntimeError(f"暂未获取到远端版本号，请直接访问 {GITHUB_REPO_URL} 查看最新更新")
+    has_update = _ver_tuple(latest) > _ver_tuple(current)
+    if os.environ.get("TRIM_APPDEST"):
+        runtime = "fnos"
+        hint = "飞牛 fnOS：请前往 GitHub Releases 下载最新 KuaiyingAuto.fpk，在「应用中心 → 手动安装」上传覆盖升级（配置与追剧数据自动保留）。"
+    elif Path("/.dockerenv").exists():
+        runtime = "docker"
+        hint = "Docker 部署：在宿主机项目目录执行 git pull && docker compose up -d --build 即可平滑升级（data 与 downloads 数据保留）。"
+    else:
+        runtime = "native"
+        hint = "原生部署：在项目目录执行 ./install.sh native 即可自动拉取最新代码并重启服务。"
+    return {
+        "ok": True,
+        "current_version": current,
+        "latest_version": latest,
+        "has_update": has_update,
+        "changelog": changelog,
+        "release_url": release_url,
+        "issues_url": GITHUB_ISSUES_URL,
+        "runtime": runtime,
+        "upgrade_hint": hint,
+    }
+
+
 def state_payload() -> dict:
     cfg = core.load_config()
     download_error = ""
@@ -133,18 +200,20 @@ def state_payload() -> dict:
         if drive in verified:
             entry["verified"] = verified[drive]
         auth_state[drive] = entry
-    return {"config": public_config(cfg), "resolved_download_root": download_root,
+    return {"version": core.VERSION, "github_url": GITHUB_REPO_URL, "issues_url": GITHUB_ISSUES_URL,
+            "config": public_config(cfg), "resolved_download_root": download_root,
             "download_root_error": download_error,
             "patrol_running": core.is_patrol_active(),
             "auth": auth_state,
             "subscriptions": core.list_subscriptions(), "resources": core.list_resources(),
-            "jobs": core.list_transfer_jobs(),
+            "jobs": core.list_display_jobs(),
             "activity": core.list_activity()}
 
 
 def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
                       progress_key: str = "", timeout: float | None = None,
-                      preferred_qualities: list[str] | None = None) -> list[dict]:
+                      preferred_qualities: list[str] | None = None,
+                      preferred_drive: str = "") -> list[dict]:
     """并发验活；失效或无法确认的片源直接不展示。结果短期缓存，避免重复请求网盘。
 
     timeout 到了不再等剩下的检测，先把已确认的返回；未完成的按「待确认」一并展示，
@@ -216,7 +285,8 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
     for item in pending:
         item["unverified"] = True
         kept.append(item)
-    kept.sort(key=lambda x: core.candidate_sort_key(x, preferred_qualities=preferred_qualities))
+    kept.sort(key=lambda x: core.candidate_sort_key(
+        x, preferred_qualities=preferred_qualities, preferred_drive=preferred_drive))
     return kept
 
 
@@ -225,6 +295,7 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
                          limit: int = 80) -> list[dict]:
     """过滤清晰度、验活，并把可操作片源放进短期缓存。"""
     wanted = list(cfg.get("qualities") or ["1080p"])
+    preferred_drive = str(cfg.get("target_drive") or "")
     if filter_quality:
         items = [
             x for x in items
@@ -233,7 +304,8 @@ def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
         ]
     if verify and cfg.get("verify_links", True):
         items = verify_candidates(items, progress_key=progress_key, timeout=6,
-                                  preferred_qualities=wanted if filter_quality else None)
+                                  preferred_qualities=wanted if filter_quality else None,
+                                  preferred_drive=preferred_drive if filter_quality else "")
     else:
         items = items[:limit]
     result = []
@@ -321,12 +393,14 @@ def pool_store(title: str, rows: list[dict], verify: bool, cfg: dict | None = No
             and core.detect_pan(x.get("share_url") or "") == x.get("pan_type")]
     if verify:
         wanted = list(eff_cfg.get("qualities") or ["1080p"])
+        preferred_drive = str(eff_cfg.get("target_drive") or "")
         rows = [
             x for x in rows
             if not core.is_higher_unselected_quality(x.get("quality"), wanted, str(x.get("raw_title") or ""))
             and (not x.get("quality") or x.get("quality") in wanted)
         ]
-        rows.sort(key=lambda r: core.candidate_sort_key(r, preferred_qualities=wanted))
+        rows.sort(key=lambda r: core.candidate_sort_key(
+            r, preferred_qualities=wanted, preferred_drive=preferred_drive))
     rows = rows[:POOL_MAX_ROWS]
     now = time.time()
     with POOL_LOCK:
@@ -566,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
                     progress = {"checked": entry[0], "total": entry[1], "done": entry[2]} if entry else None
                 self.json({"progress": progress})
             elif route == "/api/jobs":
-                self.json({"jobs": core.list_transfer_jobs()})
+                self.json({"jobs": core.list_display_jobs()})
             elif route == "/api/storage":
                 self.json(storage_overview())
             elif route == "/api/mcp/config":
@@ -801,14 +875,21 @@ class Handler(BaseHTTPRequestHandler):
                 job_id = _job_id(route)
                 self.json({"ok": True, "job": jobs.retry_cleanup(job_id)})
             elif route.startswith("/api/jobs/") and route.endswith("/cancel"):
-                self.json({"ok": True, "job": jobs.cancel_job(_job_id(route))})
+                jid = _job_id(route)
+                job_res = jobs.cancel_subscription_group(jid) if data.get("merged") else jobs.cancel_job(jid)
+                self.json({"ok": True, "job": job_res})
             elif route.startswith("/api/jobs/") and route.endswith("/retry"):
-                self.json({"ok": True, "job": jobs.retry_job(_job_id(route))})
+                jid = _job_id(route)
+                job_res = jobs.retry_subscription_group(jid) if data.get("merged") else jobs.retry_job(jid)
+                self.json({"ok": True, "job": job_res})
             elif route.startswith("/api/jobs/") and route.endswith("/delete"):
                 job_id = _job_id(route)
                 if not data.get("confirm"):
                     raise ValueError("请选择删除范围后再确认")
-                self.json({"ok": True, "result": library.delete_job_files(job_id, str(data.get("scope") or "all"))})
+                scope = str(data.get("scope") or "all")
+                del_res = (library.delete_subscription_job_group(job_id, scope)
+                           if data.get("merged") else library.delete_job_files(job_id, scope))
+                self.json({"ok": True, "result": del_res})
             elif route == "/api/cleanup/scan":
                 cfg = core.load_config()
                 root = core.download_root_path(cfg)
@@ -841,10 +922,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok": True, "result": result})
             elif route == "/api/cleanup/reset":
                 result = housekeeping.reset_records(str(data.get("phrase") or ""),
-                                                    bool(data.get("confirm")))
-                core.log_activity("已重置业务数据：追剧/片源/任务/活动记录全清，网盘授权保留")
+                                                    bool(data.get("confirm")),
+                                                    clear_cloud=bool(data.get("clear_cloud")))
+                core.log_activity(
+                    f"已重置业务数据并清空快影网盘目录（云端清理 {result.get('cloud_deleted', 0)} 项，网盘授权保留）")
                 core.checkpoint_db()
                 self.json({"ok": True, "result": result})
+            elif route == "/api/update/check":
+                self.json(check_app_update())
             elif route == "/api/ai/test":
                 cfg = core.load_config()
                 if not ai.configured(cfg):
@@ -904,6 +989,7 @@ class Handler(BaseHTTPRequestHandler):
                 core.save_drive_cookie(pan, cookie)
                 core.mark_auth_verified(pan, True)
                 account.forget(pan)
+                auth.trigger_auth_test_save(pan)
                 clear_search_state()
                 self.json({"ok": True, "verified": True})
             elif route == "/api/auth/qr/start":

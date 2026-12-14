@@ -24,6 +24,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
+VERSION = "1.0.42"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -131,20 +132,22 @@ def preferred_quality_rank(item: dict, qualities: list[str] | None) -> tuple[int
 
 
 def candidate_sort_key(item: dict, is_movie: bool | None = None,
-                       preferred_qualities: list[str] | None = None) -> tuple:
+                       preferred_qualities: list[str] | None = None,
+                       preferred_drive: str = "") -> tuple:
+    drive_penalty = 0 if (not preferred_drive or item.get("pan_type") == preferred_drive) else 1
     if preferred_qualities is not None:
         q_tier, q_order = preferred_quality_rank(item, preferred_qualities)
-        # 未勾选的高码率永远排最后；其余仍先看体积，再看用户选的清晰度顺序。
+        # 未勾选的高码率永远排最后；设了首选接收盘时同档优先排首选网盘。
         unselected_penalty = 1 if q_tier == 3 else 0
         dual_penalty = 1 if is_dual_quality(str(item.get("raw_title") or "")) else 0
-        return (unselected_penalty, candidate_rank_size_tier(item, is_movie), q_tier, dual_penalty,
-                q_order, source_priority(item), -coverage_end(item),
+        return (unselected_penalty, drive_penalty, candidate_rank_size_tier(item, is_movie), q_tier, dual_penalty,
+                q_order, source_priority(item), -coverage_end(item), -coverage_count(item),
                 -int(item.get("file_count") or 0), -(item.get("size_bytes") or 0))
     quality = QUALITY_RANK.get(item.get("quality") or "", 9)
     # 先保证体积正常，再看清晰度/来源/覆盖：4K 单集 2GB 会让位给 1080p 单集 1GB；
     # 只有全是超大盘时才回退到超大盘。
-    return (candidate_rank_size_tier(item, is_movie), quality, source_priority(item),
-            -coverage_end(item), -int(item.get("file_count") or 0),
+    return (drive_penalty, candidate_rank_size_tier(item, is_movie), quality, source_priority(item),
+            -coverage_end(item), -coverage_count(item), -int(item.get("file_count") or 0),
             -(item.get("size_bytes") or 0))
 
 
@@ -213,7 +216,37 @@ PAN_HOSTS = {
     "115.com": "115", "cloud.189.cn": "tianyi", "caiyun.139.com": "mobile",
     "123pan.com": "123", "pan.xunlei.com": "xunlei", "drive.uc.cn": "uc",
 }
-BAD_WORDS = ("预告", "花絮", "样片", "特辑", "解说", "原声带")
+BAD_WORDS = ("预告", "花絮", "样片", "特辑", "解说", "原声带", "片头曲", "片尾曲", "主题曲", "插曲", "纯享版")
+_EXTRA_OP_ED_RE = re.compile(r"(?<![无去跳过含带])(?:片头|片尾)")
+_EXTRA_FILE_RE = re.compile(
+    r"(?:预告|花絮|样片|特辑|彩蛋|片头曲|片尾曲|主题曲|插曲|原声带|纯享|"
+    r"(?<![无去跳过含带])(?:片头|片尾)|"
+    r"(?<![A-Za-z0-9])(?:op|ed|ost|pv|cm|mv|ncop|nced)(?![A-Za-z0-9]))",
+    re.I,
+)
+
+
+def is_extra_title(text: str) -> bool:
+    """识别纯片头片尾、预告、花絮、OST 等非正片分享标题（保留『无片头片尾/去片头』正片）。"""
+    low = str(text or "").lower()
+    if any(word in low for word in BAD_WORDS):
+        return True
+    if _EXTRA_OP_ED_RE.search(low) and not coverage_of(text):
+        return True
+    return False
+
+
+def is_extra_media_file(name: str) -> bool:
+    """识别分享目录内混入的片头、片尾、预告、花絮等非正片单文件。"""
+    stem = Path(str(name or "")).stem
+    if not stem:
+        return False
+    if _EXTRA_FILE_RE.search(stem):
+        # 标题写「S01E01 无片头版」是正片；纯「片头.mp4」「第1季片尾.mkv」「OP.mp4」才是花絮附件。
+        ep = maintenance._episode(name)
+        if not ep or re.search(r"(?<![无去跳过含带])(?:片头|片尾)|预告|花絮|特辑|片头曲|片尾曲|主题曲|插曲", stem):
+            return True
+    return False
 # 搜索框里常混进类型词和清晰度（「逆徒 漫剧」「某某 短剧 4K」），整串去做标题匹配必然 0 条。
 TITLE_HINTS = ("漫剧", "短剧", "微短剧", "国漫", "日漫", "动漫", "动画片", "动画", "电视剧",
                "连续剧", "电影", "综艺", "纪录片", "剧场版", "合集", "全集", "完结", "未删减",
@@ -248,8 +281,18 @@ def humanize_drive_error(text: str) -> str:
     low = raw.lower()
     if "23008" in raw or "同名冲突" in raw or "doloading" in low:
         return "网盘提示同名目录冲突（目录刚创建、尚未同步完成），请稍后重试"
-    if "capacity" in low or "space" in low or "quota" in low or "空间不足" in raw:
+    # 只在确认为真实存储空间不足时提示容量不足；严禁把接口正常字段 use_capacity / free_space / quota 误判为满盘！
+    if ("空间不足" in raw or "容量不足" in raw
+            or "capacity limit" in low or "capacity exceed" in low or "exceed capacity" in low
+            or "insufficient storage" in low or "not enough space" in low or "no space left" in low
+            or "disk full" in low or "storage full" in low or "over quota" in low
+            or re.search(r'["\']?errno["\']?\s*[:=]\s*-32\b', low)):
         return "网盘容量不足，请清理空间或换个接收盘后再试"
+    if ("41023" in raw or "41027" in raw or "转存文件数" in raw or "数量超出" in raw
+            or "file count limit" in low or re.search(r'["\']?errno["\']?\s*[:=]\s*120\b', low)):
+        return "单次转存文件数量超出普通账号限制，系统将优先按小批次转存，请稍后重试"
+    if re.search(r'["\']?errno["\']?\s*[:=]\s*(?:105|-9|-12)\b', low):
+        return "分享链接已失效或提取码不正确"
     if "401" in raw or "403" in raw or "login" in low or "cookie" in low or "auth" in low:
         return "网盘授权失效，请到「网盘授权」重新登录后再试"
     if "timed out" in low or "timeout" in low:
@@ -1198,7 +1241,13 @@ def _enrich_job(item: dict) -> dict:
         (action == "transfer" and status == "completed")
         or (action == "download" and remote_folder and not cleanup_done and not oversize_deleted)
     )
+    cloud_stage_done = bool(
+        (action == "transfer" and status == "completed")
+        or (action == "download" and (remote_folder or cleanup_done) and not oversize_deleted)
+    )
     item["transfer_done"] = transfer_done
+    item["cloud_done"] = cloud_stage_done
+    item["cloud_badge"] = "✓ 云端已完成" if cloud_stage_done else ""
     if status == "transferring":
         label = "转存中"
     elif status == "completed":
@@ -1230,6 +1279,242 @@ def list_transfer_jobs(limit: int = 60) -> list[dict]:
     db = db_connect()
     rows = [dict(r) for r in db.execute("SELECT * FROM transfer_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
     return [_enrich_job(item) for item in rows]
+
+
+def _compress_ep_set(nums: set[int] | list[int], max_parts: int = 6) -> str:
+    ordered = sorted({int(x) for x in nums if int(x) > 0})
+    if not ordered:
+        return ""
+    parts, start, prev = [], ordered[0], ordered[0]
+    for n in ordered[1:] + [None]:
+        if n is not None and n == prev + 1:
+            prev = n
+            continue
+        parts.append(str(start) if start == prev else f"{start}-{prev}")
+        if n is not None:
+            start = prev = n
+    if len(parts) > max_parts:
+        return "、".join(parts[:max_parts]) + f" 等 {len(ordered)} 集"
+    return "、".join(parts)
+
+
+def _is_oversize_retry_job(item: dict) -> bool:
+    text = f"{item.get('message') or ''}{item.get('error') or ''}"
+    return item.get("status") == "error" and "片源过大" in text and ("已删除转存" in text or "继续找下一条" in text)
+
+
+def list_display_jobs(limit: int = 60) -> list[dict]:
+    """网页『下载与转存』展示列表：同一部追剧的云端转存与多片源分段下载合并为单条任务卡片展示。"""
+    db = db_connect()
+    raw_rows = [dict(r) for r in db.execute(
+        "SELECT * FROM transfer_jobs ORDER BY id DESC LIMIT ?", (max(limit * 4, 200),)
+    ).fetchall()]
+    if not raw_rows:
+        return []
+    enriched = [_enrich_job(r) for r in raw_rows]
+    subs_by_id: dict[int, dict] = {}
+    subs_by_title: dict[str, int] = {}
+    for s in db.execute("SELECT * FROM subscriptions").fetchall():
+        sd = dict(s)
+        sid = int(sd["id"])
+        subs_by_id[sid] = sd
+        subs_by_title[str(sd["title"])] = sid
+
+    grouped: dict[int, list[dict]] = {}
+    manual_items: list[dict] = []
+    for item in enriched:
+        sid = int(item.get("subscription_id") or 0)
+        # 兼容历史 _ensure_auto_job 生成的同名无 subscription_id 云端汇总记录，并入同一追剧卡片。
+        if not sid and item.get("action") == "transfer" and not str(item.get("source_url") or "").strip():
+            sid = subs_by_title.get(str(item.get("title") or ""), 0)
+        if sid and sid in subs_by_id:
+            grouped.setdefault(sid, []).append(item)
+        else:
+            manual_items.append(item)
+
+    merged_list: list[dict] = []
+    for sid, group in grouped.items():
+        sub = subs_by_id[sid]
+        visible = [g for g in group if not _is_oversize_retry_job(g)] or group
+        is_movie = is_movie_subscription(sub)
+        unit = "部" if is_movie else _owned_unit(db, sid)
+        cloud_eps: set[int] = set()
+        local_eps: set[int] = set()
+        cloud_files = local_files = 0
+        for f in db.execute("SELECT location,episode FROM subscription_files WHERE subscription_id=?", (sid,)):
+            loc = f["location"]
+            ep = int(f["episode"] or 0)
+            if loc == "cloud":
+                cloud_files += 1
+                if ep > 0:
+                    cloud_eps.add(ep)
+            elif loc == "local":
+                local_files += 1
+                if ep > 0:
+                    local_eps.add(ep)
+        cloud_count = cloud_files if is_movie else len(cloud_eps)
+        local_count = local_files if is_movie else len(local_eps)
+        eff_total = int(sub.get("episode_total") or 0) or _explicit_full_total(db, sid)
+
+        active_states = ("downloading", "transferring", "cleaning", "queued")
+        active = [g for g in visible if g.get("status") in active_states]
+        errors = [g for g in visible if g.get("status") == "error"]
+        completed = [g for g in visible if g.get("status") == "completed"]
+        has_local_action = any(g.get("action") in ("download", "fetch") for g in visible)
+
+        # 挑选代表行：正在下载/转存优先，其次排队，最后最新一条。
+        rank_map = {"downloading": 0, "cleaning": 1, "transferring": 2, "queued": 3, "error": 4, "completed": 5}
+        primary = sorted(visible, key=lambda g: (rank_map.get(str(g.get("status") or ""), 9), -int(g["id"])))[0]
+        rep = dict(primary)
+        rep["merged_subscription"] = True
+        rep["subscription_id"] = sid
+        rep["sub_job_ids"] = [int(g["id"]) for g in group]
+        distinct_urls = {normalize_share_url(g.get("source_url") or "") for g in visible if str(g.get("source_url") or "").strip()}
+        rep["source_count"] = max(1, len(distinct_urls)) if visible else 1
+        rep["action"] = "download" if has_local_action else str(primary.get("action") or "transfer")
+
+        cloud_done = bool(any(g.get("cloud_done") or g.get("transfer_done") for g in visible) or cloud_count > 0)
+        cloud_retained = bool(any(g.get("transfer_done") for g in visible) or cloud_count > 0)
+        rep["cloud_done"] = cloud_done
+        rep["transfer_done"] = cloud_retained or (rep["action"] == "transfer" and cloud_done)
+        if cloud_done:
+            if not is_movie and cloud_count > 0:
+                rep["cloud_badge"] = f"✓ 云端已完成 · {cloud_count}{unit}"
+            else:
+                rep["cloud_badge"] = "✓ 云端已完成"
+        else:
+            rep["cloud_badge"] = ""
+
+        # 汇总字节与进度
+        dl_jobs = [g for g in visible if g.get("action") in ("download", "fetch")]
+        total_bytes = sum(int(g.get("total_bytes") or 0) for g in dl_jobs)
+        done_bytes = sum(
+            int(g.get("total_bytes") or g.get("downloaded_bytes") or 0) if g.get("status") == "completed"
+            else int(g.get("downloaded_bytes") or 0)
+            for g in dl_jobs
+        )
+        rep["downloaded_bytes"] = done_bytes
+        rep["total_bytes"] = total_bytes
+
+        if active:
+            top_state = active[0]["status"]
+            rep["status"] = top_state
+            if total_bytes > 0:
+                pct = min(99, max(10 if cloud_done else 2, round(done_bytes * 100 / total_bytes)))
+            else:
+                pct = round(sum(int(g.get("progress") or 0) for g in visible) / max(1, len(visible)))
+                pct = min(99, max(10 if cloud_done else 2, pct))
+            rep["progress"] = pct
+            if top_state == "transferring":
+                rep["status_label"] = "云端转存中"
+            elif top_state == "downloading":
+                rep["status_label"] = "云端已完成 · 下载中" if cloud_done else "下载中"
+            elif top_state == "cleaning":
+                rep["status_label"] = "下载完成 · 清理中"
+            else:
+                rep["status_label"] = "云端已完成 · 等待下载" if cloud_done else "排队中"
+            rep["error"] = errors[0].get("error") or "" if (errors and not active) else ""
+        elif errors and not completed:
+            rep["status"] = "error"
+            rep["progress"] = int(primary.get("progress") or 0)
+            if all(g.get("cancel_requested") for g in errors):
+                rep["status_label"] = "已取消（云端已完成）" if cloud_retained else "已取消"
+            else:
+                rep["status_label"] = "下载失败（云端已完成）" if cloud_retained else "失败"
+        else:
+            rep["status"] = "completed"
+            rep["progress"] = 100
+            rep["status_label"] = "下载完成" if has_local_action else "转存完成"
+            rep["error"] = errors[0].get("error") or "" if errors else ""
+
+        # 取最新的本地目录与网盘目录
+        latest_local = next((g["local_path"] for g in visible if str(g.get("local_path") or "").strip()), "")
+        latest_remote = next((g["remote_folder"] for g in visible
+                              if str(g.get("remote_folder") or "").strip() and g.get("cleanup_status") != "done"), "")
+        rep["local_path"] = latest_local
+        rep["remote_folder"] = latest_remote
+        if not is_movie:
+            owned_target = local_eps if has_local_action else cloud_eps
+            if owned_target:
+                compact = _compress_ep_set(owned_target, max_parts=4)
+                rep["episode_label"] = f"已收 {len(owned_target)}/{eff_total} {unit}" if eff_total else f"第 {compact} {unit}"
+
+        # 构造清晰可读的分行进度说明（显示在单条任务卡片下方）
+        drive_name = DRIVE_NAMES.get(str(rep.get("target_drive") or ""), str(rep.get("target_drive") or ""))
+        summary_lines: list[str] = []
+        src_note = f"（已自动合并 {rep['source_count']} 个片源）" if rep["source_count"] > 1 else ""
+        if cloud_done:
+            if not is_movie and cloud_count > 0:
+                cloud_range = _compress_ep_set(cloud_eps, max_parts=5)
+                summary_lines.append(f"☁ 云端已完成：{drive_name}网盘已就绪 {cloud_count} {unit}" + (f"（第 {cloud_range} {unit}）" if cloud_range else "") + src_note)
+            elif cloud_retained:
+                summary_lines.append(f"☁ 云端已完成：已存入{drive_name}网盘{src_note}")
+            else:
+                summary_lines.append(f"☁ 云端已完成：临时中转已完成并自动清理{src_note}")
+        elif active and active[0]["status"] == "transferring":
+            summary_lines.append(f"☁ 云端进度：正在转存到{drive_name}网盘…{src_note}")
+
+        if has_local_action:
+            if not is_movie and local_eps:
+                local_range = _compress_ep_set(local_eps, max_parts=5)
+                line2 = f"⬇ 本地已下：共 {len(local_eps)} {unit}（第 {local_range} {unit}）"
+                if active:
+                    line2 += f" · 剩余 {len(active)} 个分段正在下载/排队"
+                elif eff_total and len(local_eps) < eff_total:
+                    miss = missing_episodes_text({1: local_eps}, eff_total, None, max_parts=4)
+                    if miss:
+                        line2 += f" · 暂缺第 {miss} {unit}（后续巡检自动补齐）"
+                summary_lines.append(line2)
+            elif active:
+                done_cnt = len(completed)
+                summary_lines.append(
+                    f"⬇ 本地进度：已完成 {done_cnt}/{len(dl_jobs)} 个分段，当前{active[0].get('message') or active[0]['status_label']}"
+                    if len(dl_jobs) > 1 else f"⬇ 本地进度：{active[0].get('message') or active[0]['status_label']}"
+                )
+        if errors and completed:
+            summary_lines.append(f"⚠ 其中 {len(errors)} 个候选片源异常已跳过：{errors[0].get('error') or errors[0].get('message') or '失败'}")
+
+        rep["summary_lines"] = summary_lines
+        if not active and has_local_action and rep["status"] == "completed":
+            if is_movie:
+                rep["message"] = f"云端与本地均已完成（电影正片已下载到 NAS）{src_note}"
+            elif local_count:
+                rep["message"] = f"下载完成：本地已入库 {local_count} {unit}{src_note}"
+        elif not active and not has_local_action and rep["status"] == "completed":
+            if not is_movie and cloud_count:
+                rep["message"] = f"转存完成：{drive_name}网盘已入库 {cloud_count} {unit}{src_note}"
+
+        rep["sub_tasks"] = [
+            {
+                "id": g["id"],
+                "action": g["action"],
+                "episode_label": g.get("episode_label") or "",
+                "raw_title": g.get("raw_title") or g.get("title") or "",
+                "status": g["status"],
+                "status_label": g.get("status_label") or g["status"],
+                "message": g.get("message") or "",
+                "error": g.get("error") or "",
+                "remote_folder": g.get("remote_folder") or "",
+                "local_path": g.get("local_path") or "",
+            }
+            for g in sorted(visible, key=lambda x: int(x["id"]))
+        ]
+        rep["_sort_id"] = max(int(g["id"]) for g in visible)
+        merged_list.append(rep)
+
+    for m in manual_items:
+        m["merged_subscription"] = False
+        m["sub_job_ids"] = [int(m["id"])]
+        m["source_count"] = 1
+        m["summary_lines"] = []
+        m["sub_tasks"] = []
+        m["_sort_id"] = int(m["id"])
+        merged_list.append(m)
+
+    merged_list.sort(key=lambda x: -int(x.get("_sort_id") or x.get("id") or 0))
+    for x in merged_list:
+        x.pop("_sort_id", None)
+    return merged_list[:limit]
 
 
 def remove_subscription(sub_id: int) -> None:
@@ -1593,30 +1878,59 @@ def collapsed_episode_ranges(triples: list[tuple[int, int, str]]) -> list[dict]:
 
 def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -> tuple[list[dict], dict]:
     """对远端分享或转存目录的文件清单做差量过滤：
-    1) 剔除 .url/.lnk 等推广文件；
+    1) 剔除 .url/.lnk 等推广文件，以及电视剧目录里的纯片头/片尾/预告/花絮附件；
     2) 剔除用户未勾选的高码率/4K 子目录；
     3) 剔除目标位置已拥有的 (season, episode, part) 视频及对应集字幕、增量轮次的重复海报杂项。
     """
     if not entries:
-        return [], {"all_owned": False, "skipped_media": 0, "real_coverage": [], "media_count": 0}
+        return [], {"all_owned": False, "no_valid_episodes": False, "skipped_media": 0,
+                    "real_coverage": [], "media_count": 0}
     spec = filter_spec or {}
+    is_movie = bool(spec.get("is_movie"))
     non_junk = [
         x for x in entries
         if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() not in {".url", ".lnk"}
     ]
     working = non_junk if non_junk else list(entries)
+    orig_media = [
+        x for x in working
+        if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
+    ]
+    if not is_movie and orig_media:
+        # 剔除片头、片尾、预告、花絮等非正片视频，防止把「片头片尾」分享当成正片转存下载。
+        non_extra = [
+            x for x in working
+            if not (Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
+                    and is_extra_media_file(str(x.get("name") or Path(x["relative"]).name)))
+        ]
+        non_extra_media = [
+            x for x in non_extra
+            if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
+        ]
+        if not non_extra_media:
+            return [], {"all_owned": False, "no_valid_episodes": True, "skipped_media": 0,
+                        "real_coverage": [], "media_count": 0}
+        working = non_extra
+
     qualities = list(spec.get("qualities") or [])
     if qualities:
         allowed_q = [
             x for x in working
             if not is_higher_unselected_quality(quality_of(str(x.get("relative") or "")), qualities)
         ]
-        if any(Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
-               for x in allowed_q):
+        allowed_q_media = [
+            x for x in allowed_q
+            if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
+        ]
+        if allowed_q_media:
             working = allowed_q
+        elif orig_media:
+            # 整包都是未勾选的高码率（如标题没写 4K、目录内全是 4K 视频）：直接判定无可用正片，绝不偷下 4K。
+            return [], {"all_owned": False, "no_valid_episodes": True, "skipped_media": 0,
+                        "real_coverage": [], "media_count": 0}
+
     sub_season = spec.get("sub_season")
     sub_season = int(sub_season) if sub_season else None
-    is_movie = bool(spec.get("is_movie"))
     real_triples: list[tuple[int, int, str]] = []
     total_media = 0
     for item in working:
@@ -1630,17 +1944,31 @@ def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -
                 if ep:
                     s = ep[0] if ep[2] else (maintenance._season_hint(rel) or sub_season or ep[0])
                     real_triples.append((int(s), int(ep[1]), maintenance._part(name)))
+    # 当同一分享里已经有明确集号的正片时，过滤掉混在里面的无集号视频杂项（如未标集数的宣传短片）。
+    if not is_movie and real_triples:
+        cleaned_working: list[dict] = []
+        total_media = 0
+        for item in working:
+            rel = str(item.get("relative") or "")
+            name = str(item.get("name") or Path(rel).name)
+            ext = Path(name).suffix.lower()
+            if ext in maintenance.MEDIA_EXTS:
+                if not maintenance._episode(name) and not _variety_dates(name):
+                    continue
+                total_media += 1
+            cleaned_working.append(item)
+        working = cleaned_working
     real_coverage = [] if is_movie else collapsed_episode_ranges(real_triples)
     raw_owned = spec.get("owned") or []
     if not raw_owned or is_movie:
-        return working, {"all_owned": False, "skipped_media": 0,
+        return working, {"all_owned": False, "no_valid_episodes": False, "skipped_media": 0,
                          "real_coverage": real_coverage, "media_count": total_media}
     owned_set: set[tuple[int, int, str]] = set()
     for row in raw_owned:
         if isinstance(row, (list, tuple)) and len(row) >= 2:
             owned_set.add((int(row[0] or 1), int(row[1]), str(row[2] if len(row) > 2 else "")))
     if not owned_set:
-        return working, {"all_owned": False, "skipped_media": 0,
+        return working, {"all_owned": False, "no_valid_episodes": False, "skipped_media": 0,
                          "real_coverage": real_coverage, "media_count": total_media}
     eff_owned_seasons = {s for s, _, _ in owned_set}
     default_season = sub_season or (next(iter(eff_owned_seasons)) if len(eff_owned_seasons) == 1 else None)
@@ -1670,10 +1998,10 @@ def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -
         if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
     ]
     if not needed_media and skipped_media > 0:
-        return [], {"all_owned": True, "skipped_media": skipped_media,
+        return [], {"all_owned": True, "no_valid_episodes": False, "skipped_media": skipped_media,
                     "real_coverage": real_coverage, "media_count": total_media}
     return (needed if needed_media else working), {
-        "all_owned": False, "skipped_media": skipped_media,
+        "all_owned": False, "no_valid_episodes": False, "skipped_media": skipped_media,
         "real_coverage": real_coverage, "media_count": len(needed_media),
     }
 
@@ -1846,7 +2174,7 @@ def candidates_from_response(data: dict, title: str, loose: bool = False) -> lis
         note = clean_note(item.get("note") or item.get("title") or item.get("name") or "")
         pan = detect_pan(str(link))
         normalized = re.sub(r"[\s·・_-]+", "", note).lower()
-        if pan not in DRIVES or any(x in note.lower() for x in BAD_WORDS):
+        if pan not in DRIVES or is_extra_title(note):
             continue
         if wanted and not loose and wanted not in normalized:
             continue
@@ -1891,9 +2219,11 @@ _VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv", ".m4v"
 
 
 def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
-                      include_episodes: bool = False, sub_season: int | None = None) -> dict:
+                      include_episodes: bool = False, sub_season: int | None = None,
+                      qualities: list[str] | None = None, is_movie: bool = False) -> dict:
     """递归读夸克分享目录，返回真实总大小和文件数（可选附带真实集数覆盖）；读不到返回空字典。"""
-    key = str(url or "")
+    q_key = ",".join(qualities or [])
+    key = f"{url or ''}|q={q_key}|m={int(bool(is_movie))}" if qualities or is_movie else str(url or "")
     now = time.time()
     with _SIZE_PROBE_LOCK:
         hit = _SIZE_PROBE_CACHE.get(key)
@@ -1902,7 +2232,7 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
             if not include_episodes:
                 return {"size_bytes": cached["size_bytes"], "file_count": cached["file_count"]}
             return cached
-    match = re.search(r"/s/([A-Za-z0-9]+)", key)
+    match = re.search(r"/s/([A-Za-z0-9_-]+)", str(url or ""))
     cookie = str((load_auth().get("quark") or {}).get("cookie") or "")
     if not match or not cookie:
         return {}
@@ -1945,12 +2275,17 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
                 if len(rows) < 200:
                     break
         walk("0", 0)
-        _, filter_meta = filter_share_entries(entries, {"sub_season": sub_season})
+        if not entries:
+            return {}
+        _, filter_meta = filter_share_entries(
+            entries, {"sub_season": sub_season, "qualities": qualities or [], "is_movie": is_movie})
         full_result = {
+            "probed": True,
             "size_bytes": total,
             "file_count": files,
             "real_coverage": filter_meta.get("real_coverage") or [],
             "media_count": int(filter_meta.get("media_count") or 0),
+            "no_valid_episodes": bool(filter_meta.get("no_valid_episodes")),
         }
         with _SIZE_PROBE_LOCK:
             _SIZE_PROBE_CACHE[key] = (now, dict(full_result))
@@ -1962,9 +2297,11 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
 
 
 def probe_baidu_share(url: str, passcode: str = "", ttl: int = 1800,
-                      include_episodes: bool = False, sub_season: int | None = None) -> dict:
+                      include_episodes: bool = False, sub_season: int | None = None,
+                      qualities: list[str] | None = None, is_movie: bool = False) -> dict:
     """递归读百度分享目录，用于连载固定链接原地更新探测与虚标集数拦截。"""
-    key = "baidu:" + str(url or "")
+    q_key = ",".join(qualities or [])
+    key = f"baidu:{url or ''}|q={q_key}|m={int(bool(is_movie))}" if qualities or is_movie else "baidu:" + str(url or "")
     now = time.time()
     with _SIZE_PROBE_LOCK:
         hit = _SIZE_PROBE_CACHE.get(key)
@@ -1980,16 +2317,21 @@ def probe_baidu_share(url: str, passcode: str = "", ttl: int = 1800,
         import baidu_share
         surl, pwd = baidu_share.parse_share(str(url or ""), passcode or "")
         client = baidu_share.Baidu(cookie)
-        shareid, share_uk, _ = baidu_share.resolve(client, surl, pwd)
-        entries = baidu_share.collect_share_files(client, shareid, share_uk, max_depth=3)
+        shareid, share_uk, sekey = baidu_share.resolve(client, surl, pwd)
+        entries = baidu_share.collect_share_files(client, shareid, share_uk, max_depth=3, sekey=sekey)
+        if not entries:
+            return {}
         total = sum(int(x.get("size") or 0) for x in entries)
         files = len(entries)
-        _, filter_meta = filter_share_entries(entries, {"sub_season": sub_season})
+        _, filter_meta = filter_share_entries(
+            entries, {"sub_season": sub_season, "qualities": qualities or [], "is_movie": is_movie})
         full_result = {
+            "probed": True,
             "size_bytes": total,
             "file_count": files,
             "real_coverage": filter_meta.get("real_coverage") or [],
             "media_count": int(filter_meta.get("media_count") or 0),
+            "no_valid_episodes": bool(filter_meta.get("no_valid_episodes")),
         }
         with _SIZE_PROBE_LOCK:
             _SIZE_PROBE_CACHE[key] = (now, dict(full_result))
@@ -2002,38 +2344,56 @@ def probe_baidu_share(url: str, passcode: str = "", ttl: int = 1800,
 
 def enrich_candidate_sizes(items: list[dict], limit: int = 8,
                            include_episodes: bool = False, ttl: int = 1800,
-                           sub_season: int | None = None) -> list[dict]:
+                           sub_season: int | None = None,
+                           qualities: list[str] | None = None,
+                           is_movie: bool = False) -> list[dict]:
     """给最可能入选的夸克/百度片源补真实体积与真实目录集数。
 
     当 include_episodes=True（自动追剧巡检）时，即使候选已标过体积也会按短 TTL 探查前几条，
-    从而及时发现固定分享链接「原地加新集但标题没变」的增量更新，并识破虚标集数的假链接。
+    从而及时发现固定分享链接「原地加新集但标题没变」的增量更新，并识破虚标集数的假链接与片头片尾杂项包。
     """
     if include_episodes:
         targets = [x for x in items if x.get("pan_type") in ("quark", "baidu")]
+        # 探测前不因未标大小(size_bytes=0)把全集包排到后面，优先探测清晰度吻合、覆盖集数多、最大集号高的候选。
+        def _pre_probe_key(x: dict) -> tuple:
+            q_tier, q_order = preferred_quality_rank(x, qualities) if qualities else (0, QUALITY_RANK.get(x.get("quality") or "", 9))
+            return (1 if q_tier == 3 else 0, q_tier, q_order, source_priority(x),
+                    -coverage_count(x), -coverage_end(x), -int(x.get("file_count") or 0))
+        targets = sorted(targets, key=_pre_probe_key)[:max(0, limit)]
     else:
         targets = [x for x in items if x.get("pan_type") == "quark"
                    and int(x.get("size_bytes") or 0) <= 0]
-    targets = sorted(targets, key=candidate_sort_key)[:max(0, limit)]
+        targets = sorted(targets, key=candidate_sort_key)[:max(0, limit)]
     if not targets:
         return items
 
     def _probe(x: dict) -> dict:
         if x.get("pan_type") == "baidu":
             return probe_baidu_share(x.get("share_url") or "", x.get("passcode") or "",
-                                     ttl=ttl, include_episodes=include_episodes, sub_season=sub_season)
+                                     ttl=ttl, include_episodes=include_episodes,
+                                     sub_season=sub_season, qualities=qualities, is_movie=is_movie)
         return probe_quark_share(x.get("share_url") or "", x.get("passcode") or "",
-                                 ttl=ttl, include_episodes=include_episodes, sub_season=sub_season)
+                                 ttl=ttl, include_episodes=include_episodes,
+                                 sub_season=sub_season, qualities=qualities, is_movie=is_movie)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+    with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
         metas = list(pool.map(_probe, targets))
     for item, meta in zip(targets, metas):
         if not meta:
             continue
         item["size_bytes"] = int(meta.get("size_bytes") or item.get("size_bytes") or 0)
         item["file_count"] = int(meta.get("file_count") or item.get("file_count") or 0)
-        if include_episodes and meta.get("real_coverage"):
-            # 用分享目录内真实视频文件解析出的集数覆盖标题猜测，根治虚标集数与固定目录原地更新。
-            item["coverage"] = meta["real_coverage"]
+        if include_episodes and meta.get("probed"):
+            item["probed"] = True
+            if meta.get("no_valid_episodes"):
+                item["no_valid_episodes"] = True
+                item["coverage"] = []
+            elif meta.get("real_coverage"):
+                # 用分享目录内真实视频文件解析出的集数覆盖标题猜测，根治虚标集数与固定目录原地更新。
+                item["coverage"] = meta["real_coverage"]
+            elif not is_movie:
+                # 实探过目录但未认出任何集数（例如只有无集号文件或空目录）：不能再保留标题虚标的集数范围！
+                item["coverage"] = []
     return items
 
 
@@ -2338,8 +2698,9 @@ def fast_search(title: str, cfg: dict, douban_id: str = "") -> list[dict]:
             continue
         if not row.get("quality") or row.get("quality") in wanted:
             rows.append(row)
-    rows = dedupe_candidates(rows, str(cfg.get("target_drive") or ""), wanted)
-    rows.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted))
+    preferred_drive = str(cfg.get("target_drive") or "")
+    rows = dedupe_candidates(rows, preferred_drive, wanted)
+    rows.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted, preferred_drive=preferred_drive))
     return rows
 
 
@@ -2438,7 +2799,8 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                    "dropped": 0, "error": ""}}
     merged, ai_meta = ai.clean_candidates(plain or title, merged, cfg)
     meta["ai"] = ai_meta
-    merged.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted_qualities))
+    preferred_drive = str(cfg.get("target_drive") or "")
+    merged.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted_qualities, preferred_drive=preferred_drive))
     return (merged, meta) if with_meta else merged
 
 
@@ -2461,7 +2823,10 @@ def verify_link(pan: str, url: str, passcode: str = "") -> bool:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=12) as resp:
+            final_url = str(resp.geturl() or "")
             html = resp.read(30000).decode("utf-8", "replace")
+        if "/error/" in final_url or "share_nofound" in html:
+            return False
         return not any(x in html for x in ("分享已失效", "分享不存在", "取消分享", "页面不存在", "已过期"))
     except Exception:
         return False
@@ -2513,6 +2878,10 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     out = {"drive": drive, "share_url": "",
            "passcode": "",
            "folder": result.get("folder") or cfg.get("save_root") or ""}
+    if result.get("real_coverage") is not None:
+        out["real_coverage"] = result.get("real_coverage") or []
+    if result.get("no_valid_episodes"):
+        out["no_valid_episodes"] = True
     if result.get("skipped_all_owned"):
         out["skipped_all_owned"] = True
         out["folder"] = result.get("folder") or ""
@@ -2680,6 +3049,45 @@ def _explicit_full_total(db: sqlite3.Connection, sub_id: int) -> int:
         if n >= max_any_end:
             return n
     return 0
+
+
+def missing_episode_gain(item: dict, owned: dict[int, set[int]], episode_total: int = 0,
+                         sub_season: int | None = None) -> tuple[int, int]:
+    """返回 (该候选能新增补齐的缺失集数, 与已有集数的重叠集数)。
+
+    让候选按『当前最能补齐缺集』动态挑选：已有 1..7 与 12..15 时，含 8..11 的片源收益为 4，
+    必定排在只含 12..15（收益 0）或单集片源前面；收益相同时优先选重叠更少的分段包。
+    """
+    raw_title = str(item.get("raw_title") or "")
+    coverage = item.get("coverage") or coverage_of(raw_title)
+    if not coverage:
+        return 0, 0
+    explicit_s = maintenance._season_hint(raw_title)
+    target_default = _effective_season(owned, sub_season)
+    gain = overlap = 0
+    seen: set[tuple[int, int]] = set()
+    for part in coverage:
+        season = int(part.get("season") or 1)
+        if not explicit_s and season == 1 and target_default != 1:
+            season = target_default
+        start = int(part.get("start") or 1)
+        end = int(part.get("end") or 0)
+        if end >= 999:
+            if episode_total <= 0:
+                return 1, 0
+            end = episode_total
+        if end < start or start <= 0:
+            continue
+        have = owned.get(season, set())
+        for num in range(start, min(end, 500) + 1):
+            if (season, num) in seen:
+                continue
+            seen.add((season, num))
+            if num in have:
+                overlap += 1
+            else:
+                gain += 1
+    return gain, overlap
 
 
 def _merge_coverage(owned: dict[int, set[int]], item: dict, episode_total: int = 0,
@@ -2887,9 +3295,12 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         candidates = [item for item in candidates if item.get("pan_type") == sub_cfg["target_drive"]]
         # 先探查候选分享目录的真实文件数与真实集数，再写入 resources：
         # 1) 固定分享目录「原地加新集但没改标题」时，file_count / real_coverage 变化会自动清空 transferred_at 触发追更；
-        # 2) 引流链接「标题虚标更至12集、实际只有10集」时，直接修正为真实 1..10 并在下一步判已覆盖跳过。
-        candidates = enrich_candidate_sizes(candidates, limit=10, include_episodes=True, ttl=300,
-                                            sub_season=sub_season)
+        # 2) 引流链接「标题虚标更至15集、实际只有12-15集」时，直接修正为真实 12..15，绝不误标 8..11 已拥有；
+        # 3) 纯「片头和片尾」或整包未勾选 4K 的链接直接标记 no_valid_episodes 剔除。
+        candidates = enrich_candidate_sizes(
+            candidates, limit=20, include_episodes=True, ttl=300,
+            sub_season=sub_season, qualities=sub_cfg["qualities"], is_movie=is_movie)
+        candidates = [c for c in candidates if not c.get("no_valid_episodes")]
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
         eff_total = episode_total or _explicit_full_total(db, sub_id)
         _merge_owned(owned, _owned_episodes(db, sub_id, location))
@@ -2907,12 +3318,19 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         fallback = False
         if not pool and uncovered:
             # 一条都没命中设置清晰度时，只允许退回未标清晰度常规片源或更低档清晰度（如 720p），绝不向上选 4K。
-            pool = sorted(uncovered,
-                          key=lambda r: (quality_distance(r, sub_cfg["qualities"]),)
-                          + candidate_sort_key(r, is_movie, sub_cfg["qualities"]))
+            pool = list(uncovered)
             fallback = True
-        else:
-            pool.sort(key=lambda r: candidate_sort_key(r, is_movie, sub_cfg["qualities"]))
+
+        def _dynamic_rank(r: dict) -> tuple:
+            base = ((quality_distance(r, sub_cfg["qualities"]),) if fallback else ()) + candidate_sort_key(
+                r, is_movie, sub_cfg["qualities"])
+            if is_movie:
+                return base
+            gain, overlap = missing_episode_gain(r, owned, eff_total, sub_season)
+            # 在清晰度与体积档位合规的前提下，优先挑选能补齐最多缺失集数的片源；不再只看最大集号 end。
+            return base[:5] + (-gain, -coverage_end(r), overlap) + base[6:]
+
+        pool.sort(key=_dynamic_rank)
         note = "未命中设置清晰度，退回最接近片源，" if fallback else ""
         checked = 0
         consecutive_failures = 0
@@ -2933,10 +3351,27 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 pcov = []
             if not pcov or any(int(p.get("end") or 0) >= 999 for p in pcov):
                 prev_open_count += 1
-        for item in pool:
+        remaining_pool = list(pool)
+        while remaining_pool:
+            remaining_pool.sort(key=_dynamic_rank)
+            item = remaining_pool.pop(0)
             # 每轮都要往后翻几条候选，不能只看排序第一的那条。
             if checked >= MAX_CANDIDATES_PER_ROUND:
                 break
+            # 若候选尚未实探目录（例如排在第 20 名之后），提交前补探一次真实目录，杜绝虚标标题污染已拥有范围。
+            if not is_movie and not item.get("probed") and item.get("pan_type") in ("quark", "baidu"):
+                enrich_candidate_sizes([item], limit=1, include_episodes=True, ttl=300,
+                                       sub_season=sub_season, qualities=sub_cfg["qualities"], is_movie=is_movie)
+                if item.get("no_valid_episodes"):
+                    skipped += 1
+                    continue
+                if item.get("probed"):
+                    ver = content_version(item)
+                    db.execute("UPDATE resources SET coverage_json=?,file_count=?,content_version=? "
+                               "WHERE subscription_id=? AND signature=?",
+                               (json.dumps(item.get("coverage") or [], ensure_ascii=False),
+                                int(item.get("file_count") or 0), ver, sub_id, item["signature"]))
+                    db.commit()
             quality = item.get("quality") or ""
             resource = db.execute("SELECT * FROM resources WHERE subscription_id=? AND signature=?",
                                   (sub_id, item["signature"])).fetchone()
@@ -2965,7 +3400,15 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                         continue
             if _already_covered(item, owned, eff_total, sub_season):
                 continue  # 这轮已经拿到同范围，或实际入库已覆盖
-            coverage = item.get("coverage") or coverage_of(item.get("raw_title") or "")
+            coverage = item.get("coverage") if "coverage" in item else coverage_of(item.get("raw_title") or "")
+            if coverage is None:
+                coverage = []
+            if not coverage and not item.get("probed"):
+                coverage = coverage_of(item.get("raw_title") or "")
+            # 纯片头片尾/预告花絮标题兜底拦截
+            if not is_movie and not coverage and is_extra_title(item.get("raw_title") or ""):
+                skipped += 1
+                continue
             open_ended = not coverage or any(int(part.get("end") or 0) >= 999 for part in coverage)
             if open_ended:
                 if unlabeled_count >= MAX_UNLABELED_PER_ROUND:
@@ -3007,7 +3450,8 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                     db.commit()
                     saved += 1
-                    _merge_coverage(owned, item, eff_total, sub_season)
+                    if not item.get("probed") or item.get("coverage"):
+                        _merge_coverage(owned, item, eff_total, sub_season)
                     record_activity(db, f"{title} {quality}：{note}已提交转存并下载到 NAS（任务 #{job['id']}）")
                     if _coverage_complete(owned, eff_total, sub_season):
                         covered_all = True
@@ -3036,7 +3480,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     break
                 if transfer.get("skipped_all_owned"):
                     real_cov = transfer.get("real_coverage") or []
-                    if real_cov:
+                    if real_cov or transfer.get("no_valid_episodes"):
                         ver = content_version({"coverage": real_cov, "file_count": item.get("file_count") or 0})
                         db.execute("UPDATE resources SET coverage_json=?,content_version=?,transferred_at=CURRENT_TIMESTAMP WHERE id=?",
                                    (json.dumps(real_cov, ensure_ascii=False), ver, resource["id"]))
@@ -3045,17 +3489,33 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     db.commit()
                     skipped += 1
                     consecutive_failures = 0
-                    record_activity(db, f"{title} {quality}：分享目录内实测无新增剧集，已跳过重复转存")
+                    skip_note = "分享内无有效正片剧集，已跳过" if transfer.get("no_valid_episodes") else "分享目录内实测无新增剧集，已跳过重复转存"
+                    record_activity(db, f"{title} {quality}：{skip_note}")
                     continue
-                db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
+                real_cov = transfer.get("real_coverage")
+                if real_cov:
+                    item = dict(item, coverage=real_cov, probed=True)
+                    ver = content_version({"coverage": real_cov, "file_count": item.get("file_count") or 0})
+                    db.execute("UPDATE resources SET coverage_json=?,content_version=?,transferred_at=CURRENT_TIMESTAMP WHERE id=?",
+                               (json.dumps(real_cov, ensure_ascii=False), ver, resource["id"]))
+                else:
+                    db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                 db.commit()
                 saved += 1
                 consecutive_failures = 0
-                job_id = create_transfer_job(
-                    item, title, "transfer", sub_cfg["target_drive"], False,
-                    subscription_id=sub_id)
+                existing_tr_job = db.execute(
+                    "SELECT id FROM transfer_jobs WHERE subscription_id=? AND action='transfer' ORDER BY id DESC LIMIT 1",
+                    (sub_id,),
+                ).fetchone()
+                if existing_tr_job:
+                    job_id = int(existing_tr_job["id"])
+                else:
+                    job_id = create_transfer_job(
+                        item, title, "transfer", sub_cfg["target_drive"], False,
+                        subscription_id=sub_id)
                 record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
-                _merge_coverage(owned, item, eff_total, sub_season)  # 这条片源声明的范围已落网盘，本轮别再挑同范围的
+                if not item.get("probed") or item.get("coverage"):
+                    _merge_coverage(owned, item, eff_total, sub_season)  # 这条片源真实覆盖的范围已落网盘，本轮别再挑同范围的
                 cloud_count = 0
                 unit = "集"
                 try:

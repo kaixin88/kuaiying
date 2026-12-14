@@ -10,7 +10,7 @@ let doubanResults=[],doubanDone=false,doubanErrorNote='',searchResults=[],search
     authPan='quark',authMethod='qr',qrTimer=null,fsTarget=null,fsPath='',toastTimer=null,storageInfo=null,
     settingsTab=localStorage.getItem('kuaiying_settings_tab')||'auth';
 if(!['basic','follow','ai','aiControl','cleanup','auth'].includes(settingsTab))settingsTab='auth';
-let settingsDirty=false,authPrompted=false;
+let settingsDirty=false,authPrompted=false,authWasEmpty=false;
 // 进入应用后一个网盘都没授权：直接带到「设置 → 网盘授权」，只提示一次。
 function promptAuthorizeIfNeeded(){
   const authed=Object.keys(PAN).filter(authorized);
@@ -19,11 +19,23 @@ function promptAuthorizeIfNeeded(){
   switchTab('settings');switchSettingsTab('auth');
   toast('还没有授权网盘，先授权一个网盘才能搜索和转存资源',true);
 }
-// 第一次授权成功后直接回到搜剧页。
+// 首次引导完成且网盘已授权跳到搜索界面时，弹出上线初期测试与 GitHub 反馈说明（仅一次）。
+function showBetaNoticeOnce(){
+  const dialog=$('betaDialog');
+  if(!dialog||localStorage.getItem('kuaiying_beta_notice_done')||dialog.open)return;
+  if(!Object.keys(PAN).some(authorized)||activeTab!=='search')return;
+  if($('guideDialog')?.open)return;
+  dialog.showModal();
+}
+// 第一次授权成功后直接回到搜剧页，并衔接首次引导与上线初期测试提示弹窗。
 function afterAuthSuccess(){
-  const wasFirst=authPrompted;
-  authPrompted=true;
-  if(wasFirst)switchTab('search');
+  const wasFirst=authPrompted||authWasEmpty;
+  authPrompted=true;authWasEmpty=false;
+  if(wasFirst){
+    switchTab('search');
+    showGuideOnce();
+    showBetaNoticeOnce();
+  }
 }
 // 用户正在设置页填写时，后台轮询不能把没保存的内容冲掉。
 document.querySelectorAll('#settingsForm input,#settingsForm textarea,#settingsForm select').forEach(el=>{
@@ -159,7 +171,14 @@ async function unlinkAccount(pan){
   }catch(err){toast(err.message,true)}
 }
 function renderActivity(){$('activity').innerHTML=appState.activity?.length?appState.activity.map(x=>`<div class="activity-row"><time>${esc(timeText(x.created_at))}</time>${esc(x.message)}</div>`).join(''):'<div class="empty">还没有运行记录</div>'}
-function renderAll(){renderSetup();if(!settingsDirty)renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults()}
+function renderAll(){
+  if(appState.version&&$('appVersion'))$('appVersion').textContent='v'+appState.version;
+  if(appState.issues_url){
+    if($('betaGithubLink'))$('betaGithubLink').href=appState.issues_url;
+    if($('footerFeedback'))$('footerFeedback').href=appState.issues_url;
+  }
+  renderSetup();if(!settingsDirty)renderSettings();renderAuth();renderSubs();renderJobs();renderActivity();renderDouban();renderResults();
+}
 // 首次使用引导弹窗：只弹一次。未授权时页面本身已带到授权页，不再叠加弹窗。
 function showGuideOnce(){
   const dialog=$('guideDialog');
@@ -168,10 +187,16 @@ function showGuideOnce(){
   $('guideAuth').classList.add('hidden');
   dialog.showModal();
 }
-$('guideDialog').addEventListener('close',()=>localStorage.setItem('kuaiying_guide_done','1'));
+$('guideDialog').addEventListener('close',()=>{
+  localStorage.setItem('kuaiying_guide_done','1');
+  if(activeTab!=='search')switchTab('search');
+  showBetaNoticeOnce();
+});
 $('guideDone').onclick=()=>$('guideDialog').close();
+if($('betaDialog'))$('betaDialog').addEventListener('close',()=>localStorage.setItem('kuaiying_beta_notice_done','1'));
+if($('betaDone'))$('betaDone').onclick=()=>$('betaDialog').close();
 let stateRequest=null;
-async function loadState(){if(stateRequest)return stateRequest;stateRequest=(async()=>{const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll();promptAuthorizeIfNeeded();showGuideOnce()})();try{return await stateRequest}finally{stateRequest=null}}
+async function loadState(){if(stateRequest)return stateRequest;stateRequest=(async()=>{const data=await api('/api/state');appState=data;$('login').classList.add('hidden');renderAll();promptAuthorizeIfNeeded();showGuideOnce();showBetaNoticeOnce()})();try{return await stateRequest}finally{stateRequest=null}}
 $('loginForm').onsubmit=async e=>{e.preventDefault();KEY=$('loginKey').value.trim();localStorage.setItem('kuaiying_key',KEY);$('loginError').textContent='';try{await loadState()}catch(err){$('loginError').textContent=err.message}};
 
 let searchPhaseText='',searchStartedAt=0,searchTicker=null,verifyRequestBusy=false;
@@ -353,7 +378,9 @@ function mergeResourceResults(){
     const limit=eps>1?1.5*1024**3*eps:4*1024**3;
     return size<=limit?0:1;
   };
-  if(!allMode)out.sort((a,b)=>sizeTier(a)-sizeTier(b)||qRank(a.quality)-qRank(b.quality)||(a.source==='kuaisou'?0:1)-(b.source==='kuaisou'?0:1));
+  const preferredDrive=appState.config?.target_drive||'';
+  const driveTier=item=>(preferredDrive&&item.pan===preferredDrive)?0:1;
+  if(!allMode)out.sort((a,b)=>driveTier(a)-driveTier(b)||sizeTier(a)-sizeTier(b)||qRank(a.quality)-qRank(b.quality)||(a.source==='kuaisou'?0:1)-(b.source==='kuaisou'?0:1));
   return out;
 }
 function subscriptionOf(d){const subs=appState.subscriptions||[];if(d.id)return subs.find(s=>String(s.douban_id||'')===String(d.id));return subs.find(s=>s.title===d.title)}
@@ -584,7 +611,7 @@ function renderJobs(){
     if(taskFilter!=='failed'&&autoRetryError(x))return false;
     if(taskFilter==='all')return true;
     if(taskFilter==='active')return active.includes(x);
-    if(taskFilter==='transferred')return !!x.transfer_done||(x.action==='transfer'&&x.status==='completed');
+    if(taskFilter==='transferred')return !!(x.cloud_done||x.transfer_done)||(x.action==='transfer'&&x.status==='completed');
     return x.status===taskFilter;
   });
   $('jobs').innerHTML=items.length?items.map(j=>{
@@ -593,21 +620,24 @@ function renderJobs(){
     const flow=toLocal?`${PAN[j.target_drive]?.name||esc(j.target_drive)} → 本地`:`网盘端 · ${PAN[j.target_drive]?.name||esc(j.target_drive)}`;
     const kind=j.action==='fetch'?'从网盘下载':toLocal?'转存并下载到 NAS':'转存到网盘';
     const jobSrc=(j.source_label&&j.source_label!=='快搜')?j.source_label:'';
-    const meta=[j.action==='fetch'?null:j.quality,j.episode_label,jobSrc,flow,kind,timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
-    const transferChip=(j.action==='download'&&j.transfer_done)?`<span class="transfer-chip">✓ 网盘转存完成</span>`:'';
+    const mergeMeta=(j.merged_subscription&&Number(j.source_count||1)>1)?`合并 ${j.source_count} 个片源`:'';
+    const meta=[j.action==='fetch'?null:j.quality,j.episode_label,mergeMeta,jobSrc,flow,kind,timeText(j.status==='completed'?(j.updated_at||j.created_at):j.created_at)].filter(Boolean).join(' · ');
+    const cloudDone=!!(j.cloud_done||j.transfer_done);
+    const transferChip=cloudDone?`<span class="transfer-chip">${esc(j.cloud_badge||'✓ 云端已完成')}</span>`:'';
     const statusClass=j.action==='transfer'&&j.status==='completed'?'transferred':(running?'active':j.status);
+    const summaryHtml=(j.summary_lines&&j.summary_lines.length)?`<div class="job-summary-box">${j.summary_lines.map(line=>`<div class="job-summary-line">${esc(line)}</div>`).join('')}</div>`:'';
     const paths=[];
     if(j.remote_folder&&j.cleanup_status!=='done')paths.push(`<span>☁ 网盘目录：${esc(j.remote_folder)}</span>`);
     if(j.local_path)paths.push(`<span>⬇ 本地位置：${esc(j.local_path)}</span>`);
-    return `<article class="job-card" data-job-open="${j.id}"><div class="job-top"><div><div class="job-headline"><h3>${esc(j.title)}</h3><span class="place-badge ${toLocal?'local':'cloud'}">${toLocal?'⬇ 本地':'☁ 云端'}</span></div><div class="job-meta">${esc(meta)}</div></div><div class="job-badges">${transferChip}<span class="status ${statusClass}">${esc(jobStatusText(j))}</span></div></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-paths">${paths.join('')}</div><div class="job-actions">${j.cleanup_status==='failed'&&j.action!=='fetch'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}${running?`<button class="text-btn danger" data-cancel-job="${j.id}" ${j.cancel_requested?'disabled':''}>${j.cancel_requested?'取消中…':'取消任务'}</button>`:'<button class="text-btn danger" data-delete-job="'+j.id+'">删除</button>'}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>转存通常几十秒完成并在此显示「转存完成」；下载任务也会实时显示进度。</p></div>';
+    return `<article class="job-card" data-job-open="${j.id}"><div class="job-top"><div><div class="job-headline"><h3>${esc(j.title)}</h3><span class="place-badge ${toLocal?'local':'cloud'}">${toLocal?'⬇ 本地':'☁ 云端'}</span></div><div class="job-meta">${esc(meta)}</div></div><div class="job-badges">${transferChip}<span class="status ${statusClass}">${esc(jobStatusText(j))}</span></div></div><div class="progress-track"><i style="width:${progress}%"></i></div><div class="job-message">${esc(j.message||'等待处理')}${j.total_bytes?` · ${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`:''}</div>${summaryHtml}${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}<div class="job-bottom"><div class="job-paths">${paths.join('')}</div><div class="job-actions">${j.cleanup_status==='failed'&&j.action!=='fetch'?`<button class="text-btn" data-retry-cleanup="${j.id}">重试清理</button>`:''}${running?`<button class="text-btn danger" data-cancel-job="${j.id}" data-merged="${j.merged_subscription?'1':''}" ${j.cancel_requested?'disabled':''}>${j.cancel_requested?'取消中…':'取消任务'}</button>`:'<button class="text-btn danger" data-delete-job="'+j.id+'">删除</button>'}</div></div></article>`}).join(''):'<div class="empty"><b>这里还没有下载或转存任务</b><p>转存通常几十秒完成并在此显示「云端已完成」；同一部追剧的多片源转存与下载会自动归并在一条任务内展示。</p></div>';
   $('jobs').querySelectorAll('[data-job-open]').forEach(el=>el.onclick=e=>{if(e.target.closest('button'))return;openJob(el.dataset.jobOpen)});
-  $('jobs').querySelectorAll('[data-job-open]').forEach(el=>{const j=jobs.find(x=>String(x.id)===el.dataset.jobOpen);if(j?.status==='error'){const button=document.createElement('button');button.className='text-btn';button.textContent='重试任务';button.onclick=async e=>{e.stopPropagation();button.disabled=true;try{await api(`/api/jobs/${j.id}/retry`,{method:'POST',body:{}});toast('已重新提交任务');await refreshJobs()}catch(err){toast(err.message,true)}finally{button.disabled=false}};el.querySelector('.job-actions').prepend(button)}});
+  $('jobs').querySelectorAll('[data-job-open]').forEach(el=>{const j=jobs.find(x=>String(x.id)===el.dataset.jobOpen);if(j?.status==='error'){const button=document.createElement('button');button.className='text-btn';button.textContent='重试任务';button.onclick=async e=>{e.stopPropagation();button.disabled=true;try{await api(`/api/jobs/${j.id}/retry`,{method:'POST',body:{merged:!!j.merged_subscription}});toast('已重新提交任务');await refreshJobs()}catch(err){toast(err.message,true)}finally{button.disabled=false}};el.querySelector('.job-actions').prepend(button)}});
   $('jobs').querySelectorAll('[data-retry-cleanup]').forEach(b=>b.onclick=async e=>{e.stopPropagation();try{await api(`/api/jobs/${b.dataset.retryCleanup}/cleanup`,{method:'POST',body:{}});toast('已开始重试清理');refreshJobs()}catch(ex){toast(ex.message,true)}});
   $('jobs').querySelectorAll('[data-cancel-job]').forEach(b=>b.onclick=async e=>{
     e.stopPropagation();
     b.disabled=true;b.textContent='取消中…';
     try{
-      await api(`/api/jobs/${b.dataset.cancelJob}/cancel`,{method:'POST',body:{}});
+      await api(`/api/jobs/${b.dataset.cancelJob}/cancel`,{method:'POST',body:{merged:b.dataset.merged==='1'}});
       toast('已取消任务');
       await refreshJobs();await loadState();
     }catch(ex){toast(ex.message,true);b.disabled=false;b.textContent='取消任务'}
@@ -615,10 +645,10 @@ function renderJobs(){
   $('jobs').querySelectorAll('[data-delete-job]').forEach(b=>b.onclick=e=>{
     e.stopPropagation();
     const j=(appState.jobs||[]).find(x=>String(x.id)===b.dataset.deleteJob);if(!j)return;
-    deleteJobId=j.id;
+    deleteJobId=j.id;deleteJobMerged=!!j.merged_subscription;
     const targetInfo=[j.remote_folder?`网盘：${j.remote_folder}`:null,j.local_path?`本地：${j.local_path}`:null].filter(Boolean).join(' ｜ ');
-    $('deleteJobMeta').textContent=`${j.title} · ${j.action==='download'||j.action==='fetch'?'下载到 NAS':'转存到网盘'}`+(targetInfo?`（仅删除本任务路径：${targetInfo}）`:'');
-    $('deleteJobNote').textContent=j.subscription_id?'仅删除当前任务对应的文件，不影响其它任务。这部剧仍在追剧中，若删除导致缺集，下次巡检会自动补齐；不想补回请先在「我的追剧」移除。':'';
+    $('deleteJobMeta').textContent=`${j.title} · ${j.action==='download'||j.action==='fetch'?'下载到 NAS':'转存到网盘'}`+(targetInfo?`（${targetInfo}）`:'');
+    $('deleteJobNote').textContent=j.subscription_id?'将删除这部追剧任务对应的云端/本地文件与记录。这部剧仍在追剧中，若删除导致缺集，下次巡检会自动补齐；不想补回请先在「我的追剧」移除。':'';
     $('deleteJobDialog').showModal();
   });
 }
@@ -632,13 +662,15 @@ function openJob(id){
   $('jobDialogMeta').textContent=[kind,j.action==='fetch'?'':j.quality,timeText(j.created_at)].filter(Boolean).join(' · ');
   const jobSrc=(j.source_label&&j.source_label!=='快搜')?j.source_label:'';
   const rows=[['状态',jobStatusText(j)],
-    j.transfer_done?['网盘转存','✓ 转存完成（网盘内已可直接观看）']:null,
+    (j.cloud_done||j.transfer_done)?['云端状态',`${j.cloud_badge||'✓ 云端已完成'}（网盘端已就绪）`]:null,
     ['网盘',PAN[j.target_drive]?.name||j.target_drive||'-'],
+    j.merged_subscription&&j.source_count>1?['片源合并',`共合并处理 ${j.source_count} 个片源`]:null,
     jobSrc?['来源',jobSrc]:null,j.remote_folder&&j.cleanup_status!=='done'?['网盘目录',j.remote_folder]:null,
     j.local_path?['本地位置',j.local_path]:null,
     j.total_bytes?['大小',`${bytes(j.downloaded_bytes)} / ${bytes(j.total_bytes)}`]:null,
     j.message?['情况',j.message]:null,j.error?['错误',j.error]:null].filter(Boolean);
-  $('jobDialogBody').innerHTML=rows.map(([k,v])=>`<div class="job-detail-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
+  const subList=(j.sub_tasks&&j.sub_tasks.length>1)?`<div class="job-subtasks"><b>分片源明细（共 ${j.sub_tasks.length} 项）</b>${j.sub_tasks.map((st,idx)=>`<div class="job-subtask-item"><span>#${idx+1} ${esc(st.episode_label||st.raw_title||'片源')}</span><small>${esc(st.status_label)} · ${esc(st.message||'')}</small></div>`).join('')}</div>`:'';
+  $('jobDialogBody').innerHTML=rows.map(([k,v])=>`<div class="job-detail-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')+subList;
   const running=['queued','transferring','downloading','cleaning'].includes(j.status);
   $('jobDownloadBtn').classList.toggle('hidden',j.action==='fetch'||!j.remote_folder||j.cleanup_status==='done'||(j.action==='download'&&j.status==='completed'));
   if($('jobCancelBtn')){
@@ -652,7 +684,7 @@ if($('jobCancelBtn'))$('jobCancelBtn').onclick=async()=>{
   if(!jobDetail)return;
   const btn=$('jobCancelBtn');btn.disabled=true;btn.textContent='取消中…';
   try{
-    await api(`/api/jobs/${jobDetail.id}/cancel`,{method:'POST',body:{}});
+    await api(`/api/jobs/${jobDetail.id}/cancel`,{method:'POST',body:{merged:!!jobDetail.merged_subscription}});
     $('jobDialog').close();
     toast('已取消任务');
     await refreshJobs();await loadState();
@@ -670,12 +702,12 @@ $('jobDownloadBtn').onclick=async()=>{
   finally{btn.disabled=false;btn.textContent='下载到 NAS'}
 };
 // 删除范围由用户选；云端和本地都只是「尝试删除」，没有的就跳过。
-let deleteJobId=null;
+let deleteJobId=null,deleteJobMerged=false;
 document.querySelectorAll('[data-delete-scope]').forEach(b=>b.onclick=async()=>{
   const scope=b.dataset.deleteScope,buttons=[...document.querySelectorAll('[data-delete-scope]')];
   buttons.forEach(x=>x.disabled=true);
   try{
-    const data=await api(`/api/jobs/${deleteJobId}/delete`,{method:'POST',body:{scope,confirm:true}});
+    const data=await api(`/api/jobs/${deleteJobId}/delete`,{method:'POST',body:{scope,confirm:true,merged:deleteJobMerged}});
     const r=data.result||{},parts=[];
     if(scope!=='local')parts.push(r.cloud?`云端 ${r.cloud} 个文件`:'云端没有找到文件');
     if(scope!=='cloud')parts.push(r.local?`本地 ${r.local} 个文件`:'本地没有找到文件');
@@ -871,15 +903,39 @@ async function cleanResidue(){
   }catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='一键清残留'}
 }
 $('cleanResidueBtn').onclick=cleanResidue;
-$('resetRecordsBtn').onclick=()=>{$('resetPhrase').value='';$('resetDialog').showModal();setTimeout(()=>$('resetPhrase').focus(),50)};
+$('resetRecordsBtn').onclick=()=>{
+  $('resetPhrase').value='';
+  if($('resetCloudRoot'))$('resetCloudRoot').textContent=appState.config?.save_root||'/快影自动追剧';
+  $('resetDialog').showModal();
+  setTimeout(()=>$('resetPhrase').focus(),50);
+};
 $('resetConfirmBtn').onclick=async()=>{
-  const b=$('resetConfirmBtn');b.disabled=true;b.textContent='重置中…';
+  const b=$('resetConfirmBtn');b.disabled=true;b.textContent='清空中…';
   try{
-    const data=await api('/api/cleanup/reset',{method:'POST',body:{phrase:$('resetPhrase').value,confirm:true}}),r=data.result;
+    const data=await api('/api/cleanup/reset',{method:'POST',body:{phrase:$('resetPhrase').value,confirm:true,clear_cloud:true}}),r=data.result;
     $('resetDialog').close();
-    $('residueResult').textContent=`已重置：追剧 ${r.subscriptions}、片源 ${r.resources}、文件 ${r.files}、任务 ${r.jobs}、活动 ${r.activity} 条记录全部清空，清理未完成分片 ${r.partials_removed||0} 个，网盘授权保留。`;
-    toast('已清空全部记录');loadState();
+    const cloudMsg=`清空快影网盘目录内容 ${r.cloud_deleted||0} 项`;
+    const notes=(r.cloud_notes&&r.cloud_notes.length)?`（提示：${r.cloud_notes.join('；')}）`:'';
+    $('residueResult').textContent=`已彻底清空：${cloudMsg}，以及追剧 ${r.subscriptions}、片源 ${r.resources}、文件 ${r.files}、任务 ${r.jobs}、活动 ${r.activity} 条本机记录，清理未完成分片 ${r.partials_removed||0} 个；网盘授权保留。${notes}`;
+    toast(`已清空记录与快影网盘目录（云端清理 ${r.cloud_deleted||0} 项）`);loadState();
   }catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='确认清空'}
+};
+if($('checkUpdateBtn'))$('checkUpdateBtn').onclick=async()=>{
+  const b=$('checkUpdateBtn');b.disabled=true;const old=b.textContent;b.textContent='检查中…';
+  try{
+    const u=await api('/api/update/check',{method:'POST',body:{}});
+    $('updateDialogTitle').textContent=u.has_update?`发现新版本 v${u.latest_version}`:`当前已是最新版本 v${u.current_version}`;
+    const rows=[
+      ['当前版本','v'+u.current_version],
+      ['GitHub 最新','v'+u.latest_version+(u.has_update?'（可升级）':'（已最新）')],
+      u.changelog?['更新内容',u.changelog]:null,
+      ['升级方式',u.upgrade_hint||'前往 GitHub Releases 获取最新安装包'],
+    ].filter(Boolean);
+    $('updateDialogBody').innerHTML=rows.map(([k,v])=>`<div class="job-detail-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
+    if(u.release_url&&$('updateReleaseLink'))$('updateReleaseLink').href=u.release_url;
+    $('updateDialog').showModal();
+  }catch(e){toast(e.message,true)}
+  finally{b.disabled=false;b.textContent=old}
 };
 $('testAiBtn').onclick=async()=>{
   const b=$('testAiBtn'),msg=$('aiTestMsg');b.disabled=true;msg.textContent='正在测试已保存的配置…';
@@ -887,6 +943,7 @@ $('testAiBtn').onclick=async()=>{
   catch(e){msg.textContent=e.message}finally{b.disabled=false}
 };
 function openAuth(pan){
+  authWasEmpty=!Object.keys(PAN).some(authorized);
   authPan=pan;authMethod='qr';$('authTitle').textContent=PAN[pan].name+'网盘授权';
   const methods=pan==='guangya'?[['qr','官方扫码']]:[['qr','扫码'],['cookie','Cookie']];
   $('authMethods').innerHTML=methods.map(([m,n])=>`<button type="button" data-method="${m}">${n}</button>`).join('');$('authMethods').querySelectorAll('button').forEach(b=>b.onclick=()=>selectAuthMethod(b.dataset.method));

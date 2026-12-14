@@ -450,14 +450,17 @@ def reconcile_local(sub_id: int, cfg: dict):
 
 
 def _ensure_auto_job(sub: dict, cfg: dict, episodes: int) -> None:
-    """历史自动转存在任务页留一条汇总记录，新转存仍会逐条记录。"""
+    """仅当该追剧没有任何转存/下载任务记录时（兼容老库历史云端文件），补一条云端汇总记录；
+    绝不在已有本地下载任务时额外衍生出第二条『云端转存已完成』任务卡。
+    """
     if not episodes:
         return
     db = core.db_connect()
     is_movie = core.is_movie_subscription(sub)
     marker = "电影正片已入库" if is_movie else f"网盘端已入库 {episodes} 集"
-    exists = db.execute("""SELECT id FROM transfer_jobs WHERE title=? AND action='transfer'
-      LIMIT 1""", (sub["title"],)).fetchone()
+    exists = db.execute("""SELECT id FROM transfer_jobs
+      WHERE (subscription_id=? OR title=?) AND action IN ('transfer','download','fetch')
+      LIMIT 1""", (int(sub["id"]), sub["title"])).fetchone()
     if exists:
         return
     qualities = []
@@ -899,3 +902,33 @@ def delete_job_files(job_id: int, scope: str = "all") -> dict:
     else:
         core.log_activity(f"移除任务记录「{job['title']}」：没有找到可删除的文件")
     return result
+
+
+def delete_subscription_job_group(job_id: int, scope: str = "all") -> dict:
+    """合并追剧任务卡片删除：依次清理该追剧下全部已结束子任务对应的云端/本地文件与任务记录。"""
+    job = core.get_transfer_job(int(job_id))
+    if not job:
+        raise ValueError("任务不存在")
+    sub_id = int(job.get("subscription_id") or 0)
+    if not sub_id:
+        return delete_job_files(job_id, scope)
+    with closing(core.db_connect()) as db:
+        rows = db.execute("SELECT id,status FROM transfer_jobs WHERE subscription_id=? ORDER BY id ASC",
+                          (sub_id,)).fetchall()
+    if not rows:
+        raise ValueError("任务不存在")
+    if any(r["status"] in JOB_RUNNING for r in rows):
+        raise ValueError("这部剧还有任务进行中，结束后才能删除文件")
+    agg = {"cloud": 0, "local": 0, "notes": [], "record_retained": False}
+    seen_notes: set[str] = set()
+    for row in rows:
+        res = delete_job_files(int(row["id"]), scope)
+        agg["cloud"] += int(res.get("cloud") or 0)
+        agg["local"] += int(res.get("local") or 0)
+        if res.get("record_retained"):
+            agg["record_retained"] = True
+        for note in res.get("notes") or []:
+            if note not in seen_notes:
+                seen_notes.add(note)
+                agg["notes"].append(note)
+    return agg

@@ -182,6 +182,10 @@ stop_app() {
             [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
         fi
     done
+    if command -v pkill >/dev/null 2>&1 && [ -n "$CODE_DIR" ]; then
+        pkill -TERM -f "${CODE_DIR}/kuaiying.py" 2>/dev/null || true
+        pkill -TERM -f "${CODE_DIR}/gateway.py" 2>/dev/null || true
+    fi
     sleep 1
     for pidfile in "$PANSOU_PID" "$WEB_PID" "$GATEWAY_PID" "$AGENT_PID"; do
         if [ -f "$pidfile" ]; then
@@ -190,6 +194,10 @@ stop_app() {
         fi
         rm -f "$pidfile"
     done
+    if command -v pkill >/dev/null 2>&1 && [ -n "$CODE_DIR" ]; then
+        pkill -KILL -f "${CODE_DIR}/kuaiying.py" 2>/dev/null || true
+        pkill -KILL -f "${CODE_DIR}/gateway.py" 2>/dev/null || true
+    fi
     rm -f "$SOCKET_PATH"
 }
 

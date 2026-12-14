@@ -15,9 +15,77 @@ from pathlib import Path
 
 import account
 import baidu_auth
+import core
 import gy_share
 from core import (AUTH_FILE, BASE_DIR, DATA_DIR, DRIVE_NAMES, auth_env, clear_drive_auth,
-                  load_auth, remember_first_drive, save_drive_cookie)
+                  load_auth, log, log_activity, remember_first_drive, save_drive_cookie, save_to_drive)
+
+# 不同网盘授权完成后自动转存一份测试文件，验证转存链路连通并建好快影目录；测试文件保留不删除。
+AUTH_TEST_SHARES: dict[str, dict[str, str]] = {
+    "quark": {
+        "share_url": "https://pan.quark.cn/s/8709a1ef96f4",
+        "passcode": "",
+    },
+    "baidu": {
+        "share_url": "https://pan.baidu.com/s/19vWrCFOeXhG2LoagmZv-6w?pwd=s3ep",
+        "passcode": "s3ep",
+    },
+}
+
+
+def _auth_test_marker(drive: str) -> Path:
+    return DATA_DIR / f"auth_test_{drive}.done"
+
+
+def save_auth_test_file(drive: str, cfg: dict | None = None) -> dict:
+    """授权完成后保存对应网盘的连通性测试文件（不创建任务卡、不自动删除）。
+
+    每个网盘只在首次授权时转存一次（成功后写标记），之后重新授权/刷新 Cookie 不再重复写入用户网盘。
+    """
+    spec = AUTH_TEST_SHARES.get(str(drive or "").strip())
+    if not spec:
+        return {"ok": False, "skipped": True}
+    if not configured(drive):
+        return {"ok": False, "skipped": True, "reason": "not_authorized"}
+    eff_cfg = dict(cfg or core.load_config())
+    candidate = {
+        "pan_type": drive,
+        "share_url": spec["share_url"],
+        "passcode": spec.get("passcode") or "",
+        "quality": "",
+        "raw_title": "授权连通测试",
+    }
+    drive_label = DRIVE_NAMES.get(drive, drive)
+    try:
+        res = save_to_drive(drive, candidate, "授权连通测试", eff_cfg)
+        folder = res.get("folder") or eff_cfg.get("save_root") or "/快影自动追剧"
+        try:
+            _auth_test_marker(drive).write_text(str(int(time.time())), encoding="utf-8")
+        except OSError:
+            pass
+        log_activity(f"{drive_label}网盘授权验证：已自动转存测试文件至 {folder}")
+        return {"ok": True, "drive": drive, "folder": folder}
+    except Exception as exc:
+        log(f"{drive_label}网盘授权后测试文件保存未完成（不影响已保存授权）：{exc}")
+        return {"ok": False, "drive": drive, "error": str(exc)}
+
+
+def trigger_auth_test_save(drive: str) -> bool:
+    """后台异步执行授权后测试文件保存，不阻塞扫码或 Cookie 保存响应。"""
+    if drive not in AUTH_TEST_SHARES:
+        return False
+    if _auth_test_marker(drive).exists():
+        return False
+    expected_auth = core.AUTH_FILE
+    expected_db = core.DB_FILE
+
+    def _worker():
+        if core.AUTH_FILE != expected_auth or core.DB_FILE != expected_db or not expected_auth.exists():
+            return
+        save_auth_test_file(drive)
+
+    threading.Thread(target=_worker, name=f"auth-test-save-{drive}", daemon=True).start()
+    return True
 
 SESSIONS: dict[str, dict] = {}
 SESSION_LOCK = threading.Lock()
@@ -85,6 +153,7 @@ def start_quark_qr(session_id: str) -> None:
                     raise RuntimeError("扫码成功，但没有取得 Cookie")
                 save_drive_cookie("quark", cookie)
                 account.forget("quark")
+                trigger_auth_test_save("quark")
                 _set_session(session_id, state="success", message="夸克网盘授权成功", qr=None, payload=None)
                 return
             time.sleep(2)
@@ -123,6 +192,7 @@ def start_guangya_qr(session_id: str) -> None:
                 PRESENCE_CACHE["guangya"] = (time.time(), True)
                 account.forget("guangya")
                 remember_first_drive("guangya")
+                trigger_auth_test_save("guangya")
                 _set_session(session_id, state="success", message="光鸭网盘授权成功", qr=None)
                 return
             if status.get("code") == "LOGIN_DENIED" or value.get("state") == "CANCELLED":
@@ -159,6 +229,7 @@ def cookie_login(drive: str, cookie: str | None = None) -> None:
         raise ValueError("Cookie 验证失败，现有授权已保留")
     save_drive_cookie(drive, cookie)
     account.forget(drive)
+    trigger_auth_test_save(drive)
     print(f"{DRIVE_NAMES[drive]} Cookie 已保存到本机")
 
 

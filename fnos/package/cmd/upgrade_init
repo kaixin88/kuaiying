@@ -1,2 +1,20 @@
 #!/bin/bash
+# 覆盖升级前平稳停掉旧版主进程与内置搜片服务，避免旧实例残留占用端口导致新版启动报端口冲突。
+# 绝不触碰 ${TRIM_PKGVAR} 下的用户数据、网盘授权与配置文件。
+APP_DIR="${TRIM_APPDEST}"
+for pidfile in "${TRIM_PKGVAR}/pansou.pid" "${TRIM_PKGVAR}/web.pid" \
+               "${TRIM_PKGVAR}/gateway.pid" "${TRIM_PKGVAR}/agent.pid"; do
+    if [ -f "$pidfile" ]; then
+        pid="$(head -n 1 "$pidfile" | tr -d '[:space:]')"
+        [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+        rm -f "$pidfile"
+    fi
+done
+if command -v pkill >/dev/null 2>&1 && [ -n "$APP_DIR" ]; then
+    pkill -f "${APP_DIR}/pansou/pansou-linux" 2>/dev/null || true
+    pkill -f "${APP_DIR}/kuaiying/kuaiying.py" 2>/dev/null || true
+    pkill -f "${APP_DIR}/kuaiying/gateway.py" 2>/dev/null || true
+fi
+sleep 1
+rm -f "${APP_DIR}/app.sock" 2>/dev/null || true
 exit 0

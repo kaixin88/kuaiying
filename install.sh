@@ -22,6 +22,11 @@ if [[ ! -f "$ROOT/compose.yaml" ]]; then
     git clone --depth 1 https://github.com/kaixin88/kuaiying.git "$TARGET"
   fi
   exec bash "$TARGET/install.sh" "$@"
+elif [[ -d "$ROOT/.git" ]] && command -v git >/dev/null 2>&1 && [[ "${KUAIYING_SKIP_GIT_PULL:-0}" != "1" ]]; then
+  if git -C "$ROOT" diff --quiet --ignore-submodules HEAD -- 2>/dev/null; then
+    say "正在拉取最新每日更新代码..."
+    git -C "$ROOT" pull --ff-only || warn "拉取远端更新未成功，继续使用当前本地版本部署。"
+  fi
 fi
 
 case "$MODE" in
@@ -91,6 +96,7 @@ install_docker() {
   prepare_env
   mkdir -p data downloads
   say "构建并启动 Docker 服务（首次会下载镜像，可能需要几分钟）"
+  docker compose pull pansou 2>/dev/null || true
   docker compose up -d --build
   if wait_token "$ROOT/data/ui-token.txt"; then
     print_url "$ROOT/data/ui-token.txt"
@@ -121,27 +127,43 @@ choose_search_service() {
 
 set_native_search_service() {
   local url="$1"
+  [[ -n "$url" ]] || return 0
+  # 本机回环 Pansou 通过 systemd 环境变量注入；仅外部自定义地址才合并进 config.json，绝不清空用户已有配置。
+  if [[ "$url" == http://127.0.0.1* || "$url" == http://localhost* || "$url" == http://\[::1\]* ]]; then
+    return 0
+  fi
   (cd "$ROOT/nas" && PANSOU_URL_VALUE="$url" .venv/bin/python - <<'PY'
 import json, os
 from pathlib import Path
 path = Path("config.json")
 cfg = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 url = os.environ.get("PANSOU_URL_VALUE", "").strip()
-cfg["search_services"] = [url] if url else []
+existing = [x for x in (cfg.get("search_services") or []) if x]
+if url and url not in existing:
+    existing.append(url)
+cfg["search_services"] = existing
 path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
   )
 }
 
 install_native_services() {
+  local internal_url="${1:-}"
   command -v systemctl >/dev/null 2>&1 || return 1
   systemctl --user show-environment >/dev/null 2>&1 || return 1
   local unit_dir="$HOME/.config/systemd/user"
   mkdir -p "$unit_dir"
-  sed -e "s|/opt/kuaiying/nas|$ROOT/nas|g" -e "s|--port 8765|--port $PORT|g" \
-    "$ROOT/nas/systemd/kuaiying-ui.service" > "$unit_dir/kuaiying-ui.service"
-  sed -e "s|/opt/kuaiying/nas|$ROOT/nas|g" -e "s|--port 8765|--port $PORT|g" \
-    "$ROOT/nas/systemd/kuaiying-agent.service" > "$unit_dir/kuaiying-agent.service"
+  local env_line=""
+  if [[ -n "$internal_url" ]]; then
+    env_line="Environment=KUAIYING_INTERNAL_SEARCH_SERVICES=$internal_url"
+  fi
+  for svc in kuaiying-ui.service kuaiying-agent.service; do
+    sed -e "s|/opt/kuaiying/nas|$ROOT/nas|g" -e "s|--port 8765|--port $PORT|g" \
+      "$ROOT/nas/systemd/$svc" > "$unit_dir/$svc"
+    if [[ -n "$env_line" ]] && ! grep -q "KUAIYING_INTERNAL_SEARCH_SERVICES" "$unit_dir/$svc"; then
+      sed -i "/^\[Service\]/a $env_line" "$unit_dir/$svc"
+    fi
+  done
   systemctl --user daemon-reload
   systemctl --user enable kuaiying-ui.service kuaiying-agent.service
   systemctl --user restart kuaiying-ui.service kuaiying-agent.service
@@ -163,7 +185,7 @@ install_native() {
     printf '聚合搜索服务：%s\n' "$service"
   fi
 
-  if install_native_services; then
+  if install_native_services "$service"; then
     wait_token "$ROOT/nas/data/ui-token.txt" || true
     print_url "$ROOT/nas/data/ui-token.txt"
     printf '\n服务状态：systemctl --user status kuaiying-ui kuaiying-agent\n'

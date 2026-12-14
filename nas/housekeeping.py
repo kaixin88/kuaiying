@@ -196,13 +196,98 @@ def _db_total() -> int:
     return total
 
 
-def reset_records(phrase: str = "", confirm: bool = False) -> dict:
-    """清空全部追剧、片源、任务、活动记录，只保留网盘授权和设置。
+def clear_cloud_save_roots(cfg: dict | None = None) -> dict:
+    """清空已授权网盘里快影专属目录（如 /快影自动追剧）内的全部文件与子文件夹，保留目录壳本身，绝不触碰根目录。"""
+    cfg = cfg or core.load_config()
+    save_root = "/" + str(cfg.get("save_root") or "/快影自动追剧").strip().strip("/")
+    roots: list[str] = []
+    for candidate in (save_root, "/快影自动追剧/临时下载"):
+        norm = "/" + str(candidate or "").replace("\\", "/").strip("/")
+        parts = [p for p in norm.split("/") if p]
+        if not parts or ".." in parts:
+            continue
+        if any(norm == existing or norm.startswith(existing + "/") for existing in roots):
+            continue
+        roots.append(norm)
 
-    真正的媒体文件不动：这是「重置记录」，不是删片。想清下载目录请用下载目录清理。
+    import auth
+    import library
+    total_deleted = 0
+    by_drive: dict[str, int] = {}
+    notes: list[str] = []
+
+    if auth.configured("quark"):
+        cookie = str((core.load_auth().get("quark") or {}).get("cookie") or "").strip()
+        if cookie:
+            qclient = None
+            try:
+                from drives.quark_cli import QuarkClient
+                qclient = QuarkClient(cookie=cookie, timeout=12.0)
+                q_removed = 0
+                for folder in roots:
+                    fid = library._find_folder(qclient, folder)
+                    if not fid or fid == "0":
+                        continue
+                    children = library._children(qclient, fid)
+                    child_fids = [str(x["fid"]) for x in children if x.get("fid") and str(x["fid"]) != "0"]
+                    if child_fids:
+                        q_removed += library._delete_cloud(qclient, child_fids)[0]
+                by_drive["quark"] = q_removed
+                total_deleted += q_removed
+            except Exception as exc:
+                notes.append(f"夸克网盘目录清空未完成：{core.humanize_drive_error(str(exc))}")
+            finally:
+                if qclient is not None:
+                    try:
+                        qclient.client.close()
+                    except Exception:
+                        pass
+
+    if auth.configured("baidu"):
+        cookie = str((core.load_auth().get("baidu") or {}).get("cookie") or "").strip()
+        if cookie:
+            try:
+                from baidu_share import Baidu
+                bclient = Baidu(cookie)
+                b_removed = 0
+                for folder in roots:
+                    try:
+                        entries = bclient.list_own(folder)
+                    except FileNotFoundError:
+                        continue
+                    child_paths = []
+                    for item in entries or []:
+                        name = str(item.get("server_filename") or "").strip()
+                        full = str(item.get("path") or (folder.rstrip("/") + "/" + name)).strip()
+                        if full.startswith(folder.rstrip("/") + "/") and full != folder.rstrip("/"):
+                            child_paths.append(full)
+                    if child_paths:
+                        b_removed += library._baidu_delete(bclient, child_paths, folder)
+                by_drive["baidu"] = b_removed
+                total_deleted += b_removed
+            except Exception as exc:
+                notes.append(f"百度网盘目录清空未完成：{core.humanize_drive_error(str(exc))}")
+
+    if auth.configured("guangya"):
+        notes.append("光鸭网盘官方接口暂不支持删除文件，请到光鸭客户端手动清空快影目录")
+
+    return {
+        "cloud_deleted": total_deleted,
+        "cloud_roots": roots,
+        "cloud_by_drive": by_drive,
+        "cloud_notes": notes,
+    }
+
+
+def reset_records(phrase: str = "", confirm: bool = False, clear_cloud: bool = False) -> dict:
+    """清空全部追剧、片源、任务、活动记录；clear_cloud=True 时同时清空已授权网盘里快影保存目录内的内容。
+
+    网盘账号授权与设置保留；NAS 本地的完整下载视频默认保留（可在下载目录清理里单独处理）。
+    云端删除属于破坏性动作，必须由调用方显式传入 clear_cloud=True（网页端在用户输入「清空」并确认后传 true）。
     """
     if not confirm or str(phrase or "").strip() != "清空":
-        raise ValueError("这是不可撤销的重置：请在输入框里打「清空」再点确认")
+        raise ValueError("这是不可撤销的清空操作：请在输入框里打「清空」再点确认")
+    cfg = core.load_config()
     # 提交与重置共用跨进程锁；先请求停止并等待活动执行器释放锁，
     # 等待成功后才删除任务和业务记录，避免留下仍在运行的孤儿执行器。
     with core.JOB_SUBMIT_LOCK:
@@ -230,7 +315,11 @@ def reset_records(phrase: str = "", confirm: bool = False) -> dict:
         with closing(core.db_connect()) as db, core.transaction(db):
             for table in ("transfer_jobs", "own_shares", "resources", "subscription_files", "subscriptions", "activity", "runtime_flags"):
                 db.execute(f"DELETE FROM {table}")
-        partials = clean_owned_partials(core.load_config())
+        partials = clean_owned_partials(cfg)
+    cloud_info = clear_cloud_save_roots(cfg) if clear_cloud else {
+        "cloud_deleted": 0, "cloud_roots": [], "cloud_by_drive": {}, "cloud_notes": []
+    }
     counts["partials_removed"] = int(partials["removed"])
     counts["partials_bytes"] = int(partials["bytes"])
+    counts.update(cloud_info)
     return counts
