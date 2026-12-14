@@ -258,8 +258,17 @@ class QuarkClient:
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as e:
-            print(f"HTTP 错误: {e.response.status_code}")
-            raise
+            # httpx 默认的错误信息只有状态码和 URL，看不到夸克拒绝的原因；
+            # 把响应体（夸克的 code/message）并进异常文本，任务卡片和日志里才能看出到底为什么失败。
+            body = ""
+            try:
+                body = (e.response.text or "").strip()
+            except Exception:
+                body = ""
+            print(f"HTTP 错误: {e.response.status_code} {body[:300]}")
+            raise httpx.HTTPStatusError(
+                f"Client error '{e.response.status_code} {body[:300]}' for url '{e.response.url}'",
+                request=e.request, response=e.response) from None
         except Exception as e:
             print(f"请求失败: {e}")
             raise

@@ -5,6 +5,9 @@
 4. In-place share folder update detection & exaggerated title interception before transfer.
 5. Local NAS incremental download into a single show folder, subfolder all-owned guard, variety 上/下 part skip,
    non-retransferring resume of interrupted downloads, multi-season S02 completion, and quiet post-finale patrol.
+8. 1.0.41 fixes for the 1.0.40 VM test report: Quark sub-directory creation 400 resilience (relist / retry /
+   conservative name / flatten), local delete ownership proof (refuse whole-dir delete without proof),
+   missing-episode recovery log, and auto-retry pause after repeated download failures.
 """
 from __future__ import annotations
 
@@ -219,7 +222,7 @@ class CloudSelectiveTransferTests(LifecycleBase):
              mock.patch("sys.stdout", out_buf):
             qshare.main()
         result = json.loads(out_buf.getvalue().strip().splitlines()[-1])
-        self.assertTrue(result["ok"])
+        self.assertTrue(result["ok"], result)
         self.assertTrue(result.get("selective"))
         self.assertEqual(result["files"], 1)
         self.assertEqual(len(saved_payloads), 1)
@@ -301,6 +304,197 @@ class CloudSelectiveTransferTests(LifecycleBase):
             library._store_rows(db, sub_id, kept_cloud[:1], [], True)
             released = db.execute("SELECT transferred_at FROM resources WHERE signature='quark:r1'").fetchone()[0]
             self.assertIsNone(released)
+
+
+class QuarkSubdirCreateResilienceTests(LifecycleBase):
+    """BUG-140-02：差量转存在新任务目录里建分享子目录时夸克回 HTTP 400，任务卡在 2% 反复失败。"""
+
+    class TreeQuark:
+        """内存版夸克：分享根下有子目录「Y【运@初#灵】」，里面有 S01E01–S01E13。
+
+        rejections：这些目录名创建必回 400。
+        visible_after_fail：这些目录名第一次创建会报 400，但目录其实已建好（接口延迟可见）。
+        listing_lag：本次运行中新建的目录不会出现在 list_files 里，模拟夸克列表延迟同步。
+        conflict_on_duplicate：同一父目录下重复创建同名目录回 400（code 23008 同名冲突），和夸克一致。
+        """
+
+        CONFLICT = ("Client error '400 {\"status\":400,\"code\":23008,"
+                    "\"message\":\"file is doloading[同名冲突]\"}' for url 'https://drive-pc.quark.cn/1/clouddrive/file'")
+
+        def __init__(self, rejections=(), visible_after_fail=(), listing_lag=False, conflict_on_duplicate=False):
+            self.children = {
+                "0": [{"fid": "fid_root", "file_name": "快影自动追剧", "file_type": 0}],
+                "fid_root": [{"fid": "fid_nas", "file_name": "NAS下载", "file_type": 0}],
+            }
+            self.rejections = set(rejections)
+            self.visible_after_fail = set(visible_after_fail)
+            self.listing_lag = listing_lag
+            self.conflict_on_duplicate = conflict_on_duplicate
+            self.failed_once = set()
+            self.created_here = set()
+            self.created_names = set()
+            self.saved_payloads = []
+            self.created = []
+            self.conflicts = []
+            counter = [100]
+
+            def new_fid():
+                counter[0] += 1
+                return f"fid{counter[0]}"
+
+            self.new_fid = new_fid
+
+        def _request(self, method, domain, path, params=None, json_data=None):
+            if path.endswith("/token"):
+                return {"data": {"stoken": "stk"}}
+            if path.endswith("/detail"):
+                pdir = (params or {}).get("pdir_fid")
+                if pdir == "0":
+                    return {"data": {"share": {"title": "云初令"}, "list": [
+                        {"fid": "d_sub", "file_name": "Y【运@初#灵】", "dir": True}]}}
+                if pdir == "d_sub":
+                    return {"data": {"list": [
+                        {"fid": f"f_e{n:02d}", "file_name": f"S01E{n:02d}_4K_HDR_50fps.mkv", "dir": False,
+                         "size": 1500, "share_fid_token": f"t{n:02d}"} for n in range(1, 14)]}}
+                return {"data": {"list": []}}
+            if path.endswith("/save"):
+                self.saved_payloads.append(json_data)
+                return {"status": 200, "data": {"task_id": "task1"}}
+            if path.endswith("/task"):
+                return {"data": {"status": 2}}
+            return {"status": 200, "data": {"list": []}}
+
+        def list_files(self, fid, page=1, size=200):
+            rows = [dict(x, fid=x["fid"]) for x in self.children.get(fid, [])
+                    if not (self.listing_lag and x["fid"] in self.created_here)]
+            return {"status": 200, "data": {"list": rows}}
+
+        def _add(self, pdir, name):
+            fid = self.new_fid()
+            self.children.setdefault(pdir, []).append({"fid": fid, "file_name": name, "file_type": 0})
+            self.created_here.add(fid)
+            self.created_names.add((pdir, name))
+            return fid
+
+        def create_folder(self, name, pdir):
+            if self.conflict_on_duplicate and (pdir, name) in self.created_names:
+                self.conflicts.append((pdir, name))
+                raise RuntimeError(self.CONFLICT)
+            if name in self.rejections:
+                raise RuntimeError("Client error '400 ' for url 'https://drive-pc.quark.cn/1/clouddrive/file?pr=ucpro'")
+            if name in self.visible_after_fail and name not in self.failed_once:
+                # 第一次报 400 但目录其实已经建好（接口延迟可见），再列目录能看到。
+                self.failed_once.add(name)
+                self._add(pdir, name)
+                raise RuntimeError(self.CONFLICT)
+            fid = self._add(pdir, name)
+            self.created.append(name)
+            return {"status": 200, "code": 0, "data": {"fid": fid}}
+
+        def _find(self, parent, name):
+            return next((x["fid"] for x in self.children.get(parent, []) if x["file_name"] == name), None)
+
+    def _run(self, client, owned_upto=12):
+        spec = json.dumps({"owned": [[1, n, ""] for n in range(1, owned_upto + 1)],
+                           "qualities": ["2160p"], "sub_season": 1, "is_movie": False})
+        out = io.StringIO()
+        with mock.patch.object(qshare, "QuarkClient", return_value=client), \
+             mock.patch.object(qshare.time, "sleep"), \
+             mock.patch.object(sys, "argv", ["qshare.py", "--url", "https://pan.quark.cn/s/aa89cd412c88",
+                                             "--title", "云初令 · 下载 16 2160p", "--folder", "/快影自动追剧/NAS下载",
+                                             "--no-share", "--filter-json", spec]), \
+             mock.patch("sys.stdout", out):
+            qshare.main()
+        return json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_share_subdir_is_created_and_only_missing_episode_is_saved(self):
+        client = self.TreeQuark()
+        result = self._run(client)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["flattened"], [])
+        self.assertEqual(len(client.saved_payloads), 1)
+        payload = client.saved_payloads[0]
+        self.assertEqual(payload["fid_list"], ["f_e13"])
+        job_dir = client._find("0", "快影自动追剧")
+        nas = client._find(job_dir, "NAS下载")
+        title_dir = client._find(nas, "云初令 · 下载 16 2160p")
+        sub = client._find(title_dir, "Y【运@初#灵】")
+        self.assertTrue(sub, "分享子目录应在任务目录下建出来")
+        self.assertEqual(payload["to_pdir_fid"], sub)
+        # 同名目录只建一次，不产生副本
+        self.assertEqual(client.created.count("Y【运@初#灵】"), 1)
+
+    def test_transient_400_with_late_visible_folder_is_recovered_by_relisting(self):
+        client = self.TreeQuark(visible_after_fail={"Y【运@初#灵】"})
+        result = self._run(client)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["files"], 1)
+        title_dir = client._find(client._find(client._find("0", "快影自动追剧"), "NAS下载"),
+                                 "云初令 · 下载 16 2160p")
+        self.assertEqual(client.saved_payloads[0]["to_pdir_fid"], client._find(title_dir, "Y【运@初#灵】"))
+
+    def test_task_folder_is_created_once_when_listing_lags(self):
+        """根因复现（BUG-140-02，code 23008 同名冲突）：目录刚建好、列表还没同步时，
+        旧逻辑第二次解析子目录路径会从头重列父目录，看不到刚建的任务目录就再建一次，被夸克拒绝。
+        新逻辑在同一次转存里复用已解析的目录，任务目录和子目录各只创建一次，不触发同名冲突。
+        """
+        client = self.TreeQuark(listing_lag=True, conflict_on_duplicate=True)
+        result = self._run(client)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(client.created.count("云初令 · 下载 16 2160p"), 1)
+        self.assertEqual(client.created.count("Y【运@初#灵】"), 1)
+        self.assertEqual(client.conflicts, [])
+
+    def test_rejected_subdir_name_falls_back_to_conservative_name(self):
+        client = self.TreeQuark(rejections={"Y【运@初#灵】"})
+        result = self._run(client)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["flattened"], [])
+        title_dir = client._find(client._find(client._find("0", "快影自动追剧"), "NAS下载"),
+                                 "云初令 · 下载 16 2160p")
+        self.assertEqual(client.saved_payloads[0]["to_pdir_fid"], client._find(title_dir, "Y【运_初_灵】"))
+
+    def test_unbuildable_subdir_flattens_into_task_folder_instead_of_failing(self):
+        client = self.TreeQuark(rejections={"Y【运@初#灵】", "Y【运_初_灵】"})
+        result = self._run(client)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["flattened"], ["Y【运@初#灵】"])
+        title_dir = client._find(client._find("0", "快影自动追剧"), "NAS下载")
+        title_dir = client._find(title_dir, "云初令 · 下载 16 2160p")
+        self.assertEqual(client.saved_payloads[0]["to_pdir_fid"], title_dir)
+
+    def test_job_message_mentions_flattened_folders(self):
+        sub_id = core.add_subscription("平铺提示剧", ["2160p"], "quark", episode_total=13, media_type="tv")
+        jid = core.create_transfer_job(
+            {"pan_type": "quark", "share_url": "https://pan.quark.cn/s/aa89cd412c88", "quality": "2160p",
+             "raw_title": "平铺提示剧 更新至13集"},
+            "平铺提示剧", "download", "quark", False, str(core.download_root_path()), subscription_id=sub_id)
+        transfer = {"drive": "quark", "folder": "/快影自动追剧/NAS下载/平铺提示剧 · 下载 1 2160p",
+                    "share_url": "", "passcode": "", "flattened": ["Y【运@初#灵】"]}
+        with mock.patch.object(core, "save_to_drive", return_value=transfer), \
+             mock.patch.object(downloads, "inspect_remote", return_value={}), \
+             mock.patch.object(jobs, "_job_is_movie", return_value=False), \
+             mock.patch.object(jobs, "_wait_download_slot", return_value=False), \
+             mock.patch.object(library, "_client", return_value=None), \
+             mock.patch.object(core, "update_transfer_job", wraps=core.update_transfer_job) as update:
+            jobs.run_job(jid)
+        messages = [str(call.kwargs.get("message") or "") for call in update.call_args_list]
+        self.assertTrue(any("平铺" in m and "Y【运@初#灵】" in m for m in messages), messages)
+
+    def test_http_error_is_humanized_with_status(self):
+        text = core.humanize_drive_error(
+            "Client error '400 {\"status\":400,\"code\":41017,\"message\":\"目录名不合法\"}' for url 'https://x'")
+        self.assertIn("HTTP 400", text)
+        self.assertIn("目录名不合法", text)
+
+    def test_same_name_conflict_error_is_humanized(self):
+        text = core.humanize_drive_error(
+            "Client error '400 {\"status\":400,\"code\":23008,\"message\":\"file is doloading[同名冲突]\"}' for url 'https://x'")
+        self.assertIn("同名目录冲突", text)
 
 
 class InPlaceUpdateAndLocalLifecycleTests(LifecycleBase):
@@ -554,6 +748,161 @@ class InPlaceUpdateAndLocalLifecycleTests(LifecycleBase):
         self.assertEqual(removed, 0)
         self.assertTrue(target.exists())
         self.assertTrue(any("未删除" in x for x in notes))
+
+    def _shared_dir(self, name="归属校验剧"):
+        root = core.download_root_path(core.load_config())
+        shared = root / name
+        shared.mkdir(parents=True, exist_ok=True)
+        for ep in (1, 2, 3):
+            (shared / f"S01E0{ep}.mp4").write_bytes(b"x" * 8)
+        return shared
+
+    def _write_manifest(self, shared, entries):
+        core.atomic_json(shared / localfiles.MANIFEST, {"version": 1, "verified": True, "files": entries})
+
+    def _write_owner(self, shared, uuids):
+        core.atomic_json(shared / localfiles.OWNER, {
+            "app": "kuaiying", "kind": "download", "job_uuid": uuids[-1] if uuids else "",
+            "job_uuids": list(uuids), "subscription_id": 1,
+        })
+
+    def test_manifest_without_any_job_uuid_refuses_whole_dir_delete(self):
+        """L6 现场：清单里所有 job_uuid 被抹掉后，整目录删除必须被拒绝，而不是绕过守卫。
+
+        现场里目录由多次下载共用（归属文件里登记着多个任务），被删的任务并不独占它。
+        """
+        shared = self._shared_dir()
+        self._write_manifest(shared, [
+            {"id": str(i), "relative": f"S01E0{i}.mp4", "size": 8} for i in (1, 2, 3)])
+        self._write_owner(shared, ["job-a", "job-b"])
+        job = {"id": 10, "local_path": str(shared), "download_root": str(shared.parent),
+               "job_uuid": "job-c", "action": "download"}
+        removed, notes = library._delete_job_local(job, None, core.load_config())
+        self.assertEqual(removed, 0)
+        self.assertTrue((shared / "S01E01.mp4").exists())
+        self.assertTrue(any("其他下载任务" in x for x in notes))
+
+    def test_untagged_manifest_without_owner_file_is_refused(self):
+        """清单没打标又没有归属文件可以佐证：无法证明归属，拒绝整目录删除。"""
+        shared = self._shared_dir()
+        self._write_manifest(shared, [
+            {"id": str(i), "relative": f"S01E0{i}.mp4", "size": 8} for i in (1, 2, 3)])
+        job = {"id": 10, "local_path": str(shared), "download_root": str(shared.parent),
+               "job_uuid": "job-a", "action": "download"}
+        removed, notes = library._delete_job_local(job, None, core.load_config())
+        self.assertEqual(removed, 0)
+        self.assertTrue((shared / "S01E01.mp4").exists())
+        self.assertTrue(any("清单无法证明" in x for x in notes))
+
+    def test_manifest_without_job_uuid_but_sole_owner_deletes(self):
+        """老清单没打标，但归属文件证明目录只属于本任务且没有别的任务共用：允许删除。"""
+        shared = self._shared_dir()
+        self._write_manifest(shared, [
+            {"id": str(i), "relative": f"S01E0{i}.mp4", "size": 8} for i in (1, 2, 3)])
+        self._write_owner(shared, ["job-a"])
+        job = {"id": 10, "local_path": str(shared), "download_root": str(shared.parent),
+               "job_uuid": "job-a", "action": "download"}
+        removed, notes = library._delete_job_local(job, None, core.load_config())
+        self.assertEqual(removed, 3)
+        self.assertFalse(shared.exists())
+
+    def test_dir_shared_with_other_jobs_is_never_deleted_whole(self):
+        shared = self._shared_dir()
+        self._write_owner(shared, ["job-a", "job-b"])
+        job = {"id": 11, "local_path": str(shared), "download_root": str(shared.parent),
+               "job_uuid": "job-a", "action": "download"}
+        removed, notes = library._delete_job_local(job, None, core.load_config())
+        self.assertEqual(removed, 0)
+        self.assertTrue((shared / "S01E01.mp4").exists())
+        self.assertTrue(any("其他 1 个下载任务" in x for x in notes))
+
+    def test_tagged_manifest_deletes_only_own_entries_and_keeps_untracked_files(self):
+        """清单只登记了本任务的文件，但用户自己放进去的文件不能被整目录删除带走。"""
+        shared = self._shared_dir()
+        extra = shared / "我自己放的.mkv"
+        extra.write_bytes(b"keep")
+        self._write_manifest(shared, [
+            {"id": str(i), "relative": f"S01E0{i}.mp4", "size": 8, "job_uuid": "job-a"} for i in (1, 2, 3)])
+        self._write_owner(shared, ["job-a"])
+        job = {"id": 12, "local_path": str(shared), "download_root": str(shared.parent),
+               "job_uuid": "job-a", "action": "download"}
+        removed, notes = library._delete_job_local(job, None, core.load_config())
+        self.assertEqual(removed, 3)
+        self.assertTrue(extra.exists())
+        self.assertTrue(shared.exists())
+        self.assertEqual(localfiles.read_json(shared / localfiles.MANIFEST).get("files"), [])
+
+    def test_legacy_dir_shared_by_two_job_records_is_kept(self):
+        """没有清单的老目录如果被两条任务记录共用，任何一条都不能整目录删除。"""
+        shared = self._shared_dir("老版共用剧")
+        sub_id = core.add_subscription("老版共用剧", ["1080p"], "quark")
+        cand = {"pan_type": "quark", "share_url": "https://pan.quark.cn/s/legacy1", "quality": "1080p"}
+        first = core.create_transfer_job(cand, "老版共用剧", "download", "quark", False, str(shared.parent),
+                                        subscription_id=sub_id)
+        second = core.create_transfer_job(dict(cand, share_url="https://pan.quark.cn/s/legacy2"),
+                                          "老版共用剧", "download", "quark", False, str(shared.parent),
+                                          subscription_id=sub_id)
+        for jid in (first, second):
+            core.update_transfer_job(jid, status="completed", local_path=str(shared))
+        job = dict(core.get_transfer_job(first))
+        removed, notes = library._delete_job_local(job, None, core.load_config())
+        self.assertEqual(removed, 0)
+        self.assertTrue((shared / "S01E01.mp4").exists())
+        self.assertTrue(any("多个任务共用" in x for x in notes))
+
+    def test_completed_show_with_missing_episode_logs_recovery(self):
+        """D3：完结剧云端少了一集，日志要说明「发现缺集（缺第 N 集），已恢复追更」。"""
+        sub_id = core.add_subscription("恢复追更剧", ["1080p"], "quark", episode_total=3, media_type="tv")
+        with closing(core.db_connect()) as db:
+            for ep in (1, 3):
+                db.execute("""INSERT INTO subscription_files(subscription_id,location,drive,path,name,season,episode,size_bytes)
+                              VALUES (?,'cloud','quark',?,?,1,?,100)""",
+                           (sub_id, f"/快影自动追剧/S01E0{ep}.mkv", f"S01E0{ep}.mkv", ep))
+            db.execute("UPDATE subscriptions SET completed_at=CURRENT_TIMESTAMP, last_run_at=CURRENT_TIMESTAMP WHERE id=?",
+                       (sub_id,))
+            db.commit()
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        cfg = dict(core.load_config(), subscription_save_mode="cloud")
+        with mock.patch.object(library, "sync", return_value={"cloud": 2, "unit": "集"}), \
+             mock.patch.object(core, "aggregate_search", return_value=([], {})):
+            core.run_subscription(row, cfg)
+        with closing(core.db_connect()) as db:
+            activities = [r["message"] for r in db.execute("SELECT message FROM activity ORDER BY id DESC LIMIT 10").fetchall()]
+            completed = db.execute("SELECT completed_at FROM subscriptions WHERE id=?", (sub_id,)).fetchone()["completed_at"]
+        self.assertEqual(completed, "")
+        self.assertTrue(any("发现缺集（缺第 2 集）" in m and "恢复追更" in m for m in activities), activities)
+
+    def test_missing_episodes_text_compresses_ranges(self):
+        self.assertEqual(core.missing_episodes_text({1: {1, 2, 4, 7, 8, 10}}, 12), "3、5-6、9、11-12")
+        self.assertEqual(core.missing_episodes_text({1: set()}, 13), "1-13")
+        self.assertEqual(core.missing_episodes_text({1: {1}}, 0), "")
+        long_text = core.missing_episodes_text({1: {1, 3, 5, 7, 9, 11, 13}}, 20, max_parts=3)
+        self.assertTrue(long_text.endswith(" 等 13 集"), long_text)
+
+    def test_repeated_download_failures_pause_auto_resubmission(self):
+        """D10：同一条片源短时间连续失败后，巡检不再继续堆相同的失败任务。"""
+        sub_id = core.add_subscription("连续失败剧", ["1080p"], "quark", episode_total=2, media_type="tv")
+        cfg = dict(core.load_config(), subscription_save_mode="local")
+        cand = {"signature": "quark:fail1", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/fail1",
+                "passcode": "", "raw_title": "连续失败剧 1080P 1-2集", "quality": "1080p",
+                "coverage": [{"season": 1, "start": 1, "end": 2}]}
+        with closing(core.db_connect()) as db:
+            for _ in range(core.MAX_RECENT_DL_FAILURES):
+                jid = core.create_transfer_job(cand, "连续失败剧", "download", "quark", False,
+                                               str(core.download_root_path()), subscription_id=sub_id)
+                core.update_transfer_job(jid, status="error", error="网盘接口拒绝了本次请求（HTTP 400）")
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        with mock.patch.object(core, "aggregate_search", return_value=([dict(cand)], {})), \
+             mock.patch.object(core, "enrich_candidate_sizes", side_effect=lambda items, **k: items), \
+             mock.patch.object(core, "save_to_drive") as save_mock, \
+             mock.patch("jobs.start_job") as start_mock:
+            result = core.run_subscription(row, cfg)
+        start_mock.assert_not_called()
+        save_mock.assert_not_called()
+        self.assertEqual(result["saved"], 0)
+        with closing(core.db_connect()) as db:
+            activities = [r["message"] for r in db.execute("SELECT message FROM activity ORDER BY id DESC LIMIT 10").fetchall()]
+        self.assertTrue(any("先不自动重试" in m for m in activities), activities)
 
     def test_season_two_completion_and_fill_episode_totals_rotation(self):
         # 5 部无集数综艺不阻塞第 6 部新剧拉取豆瓣总集数

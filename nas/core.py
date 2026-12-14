@@ -246,6 +246,8 @@ def humanize_drive_error(text: str) -> str:
     """把网盘接口的原始 JSON 翻成人话，前端不再直接甩 600 字符的英文报错。"""
     raw = str(text or "")
     low = raw.lower()
+    if "23008" in raw or "同名冲突" in raw or "doloading" in low:
+        return "网盘提示同名目录冲突（目录刚创建、尚未同步完成），请稍后重试"
     if "capacity" in low or "space" in low or "quota" in low or "空间不足" in raw:
         return "网盘容量不足，请清理空间或换个接收盘后再试"
     if "401" in raw or "403" in raw or "login" in low or "cookie" in low or "auth" in low:
@@ -254,6 +256,12 @@ def humanize_drive_error(text: str) -> str:
         return "网盘响应超时，请稍后重试"
     if "not found" in low or "404" in raw:
         return "分享链接不存在或已失效"
+    status = re.search(r"Client error '(\d{3})([^']*)'", raw)
+    if status:
+        detail = status.group(2).strip()
+        if detail.startswith("for url"):
+            detail = ""
+        return f"网盘接口拒绝了本次请求（HTTP {status.group(1)}）" + (f"：{detail[:120]}" if detail else "，请稍后重试")
     return raw[:200] or "网盘接口返回未知错误"
 
 
@@ -2509,6 +2517,9 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
         out["skipped_all_owned"] = True
         out["folder"] = result.get("folder") or ""
         out["real_coverage"] = result.get("real_coverage") or []
+    if result.get("flattened"):
+        # 分享子目录在网盘建不出来，文件平铺到了上一级目录；任务卡上要说明，不能让用户以为丢了集。
+        out["flattened"] = [str(x) for x in result["flattened"]]
     return out
 
 
@@ -2597,6 +2608,44 @@ MAX_UNLABELED_PER_ROUND = 1
 # 同一轮里连续转存失败（最常见是网盘满）不要挨个把候选试一遍：
 # 连挂两条就停下，留一条日志，别在网盘里留一串空目录。
 MAX_CONSECUTIVE_FAILURES = 2
+# 本地模式下转存失败是在后台线程里发生的，巡检看不到失败原因；同一条链接 1 小时内失败这么多次
+# 就先别再自动提交了（实测一次接口 400 会连续生成 5 条相同的失败任务），等用户手动重试或下一周期。
+MAX_RECENT_DL_FAILURES = 3
+RECENT_DL_FAILURE_WINDOW_MINUTES = 60
+
+
+def _recent_download_failures(db: sqlite3.Connection, sub_id: int, share_url: str) -> int:
+    row = db.execute("""SELECT COUNT(*) n FROM transfer_jobs WHERE subscription_id=? AND action='download'
+      AND source_url=? AND status='error' AND cancel_requested=0 AND error NOT LIKE '%片源过大%'
+      AND error NOT LIKE '%执行已中断%' AND created_at >= datetime('now', ?)""",
+      (sub_id, share_url, f"-{RECENT_DL_FAILURE_WINDOW_MINUTES} minutes")).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
+def missing_episodes_text(owned: dict[int, set[int]], episode_total: int,
+                          sub_season: int | None = None, max_parts: int = 6) -> str:
+    """已知总集数时，把缺的集号压成「3-5、7」这样的人话；无法判断时返回空串。"""
+    if episode_total <= 0:
+        return ""
+    season = _effective_season(owned, sub_season)
+    have = owned.get(season, set()) or set()
+    missing = [n for n in range(1, int(episode_total) + 1) if n not in have]
+    if not missing:
+        return ""
+    if len(missing) >= int(episode_total):
+        return "1-" + str(episode_total)
+    parts, start, prev = [], missing[0], missing[0]
+    for number in missing[1:] + [None]:
+        if number is not None and number == prev + 1:
+            prev = number
+            continue
+        parts.append(str(start) if start == prev else f"{start}-{prev}")
+        if number is not None:
+            start = prev = number
+    if len(parts) > max_parts:
+        tail = f" 等 {len(missing)} 集" if len(missing) else ""
+        return "、".join(parts[:max_parts]) + tail
+    return "、".join(parts)
 
 
 _VARIETY_DATE_RE = re.compile(r"(?:20\d{2})[\s._/\-]?(?:0[1-9]|1[0-2])[\s._/\-]?(?:0[1-9]|[12]\d|3[01])")
@@ -2797,6 +2846,12 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 "rounds": 0, "owned": _owned_episode_count(db, sub_id, location),
                 "total": eff_total}
     if completed_at:
+        # 之前已标记完结，这轮对账却发现文件少了（用户在网盘/NAS 删了某集）：日志里要说清楚缺了哪些集。
+        missing_text = missing_episodes_text(actual_owned, eff_total, sub_season)
+        if missing_text:
+            record_activity(db, f"{title}：发现缺集（缺第 {missing_text} 集），已恢复追更")
+        else:
+            record_activity(db, f"{title}：已入库文件少于预期，已恢复追更")
         db.execute("UPDATE subscriptions SET completed_at='' WHERE id=?", (sub_id,))
         db.commit()
     if local_mode:
@@ -2938,6 +2993,13 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 continue
             if sub_cfg.get("subscription_save_mode") == "local":
                 try:
+                    recent_failures = _recent_download_failures(db, sub_id, item.get("share_url") or "")
+                    if recent_failures >= MAX_RECENT_DL_FAILURES:
+                        skipped += 1
+                        if recent_failures == MAX_RECENT_DL_FAILURES:
+                            record_activity(db, f"{title} {quality}：这条片源 {RECENT_DL_FAILURE_WINDOW_MINUTES} 分钟内已连续失败 "
+                                                 f"{recent_failures} 次，先不自动重试；可在任务页点「重试任务」，或等下一周期巡检")
+                        continue
                     import jobs
                     cleanup = bool(cfg.get("cleanup_after_download")) and sub_cfg["target_drive"] != "guangya"
                     job = jobs.start_job(item, title, "download", sub_cfg["target_drive"], cleanup,

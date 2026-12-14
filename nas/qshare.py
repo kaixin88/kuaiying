@@ -24,22 +24,108 @@ def all_files(client, fid):
         page += 1
 
 
-def ensure_dir(client, path):
-    fid = "0"
-    for part in [p for p in path.strip("/").split("/") if p]:
-        found = None
-        listing = all_files(client, fid)
-        for item in listing:
-            if item.get("file_name") == part and item.get("file_type") == 0:
-                found = item["fid"]
-                break
+def _find_child(client, parent_fid, name):
+    for item in all_files(client, parent_fid):
+        if item.get("file_name") == name and item.get("file_type") == 0:
+            return str(item["fid"])
+    return None
+
+
+def ensure_dir(client, path, cache=None):
+    """逐级定位（必要时创建）目录并返回 fid。
+
+    根因（1.0.40 测试报告 BUG-140-02）：夸克在「同名目录刚建好、列表还没同步出来」时，
+    对再次创建同名目录直接回 HTTP 400（body: code 23008 "file is doloading[同名冲突]"）。
+    1.0.40 的差量转存先后调用两次 ensure_dir（先建任务目录，再建分享子目录），
+    第二次从根目录逐级重列父目录时看不到刚建好的任务目录，于是重复创建同名目录被拒绝，
+    整个转存失败，任务卡在「正在转存 2%」反复失败。
+
+    现在：
+    1) 先列父目录找同名目录，找到了绝不重复创建；
+    2) cache 让同一次转存里的后续调用直接从已解析的目录往下走，不再重列、重建刚建好的目录（修根因）；
+    3) 创建失败后重新列一次父目录——目录可能已经建好只是列表延迟，能找到就直接用；
+    4) 仍找不到就间隔重试，最多 3 次；
+    5) 全部失败才抛错，并把接口状态码和响应体带出来，日志里能看到夸克的原话。
+    cache: 可选 dict，已解析过的「目录路径 -> fid」缓存，同一次转存里不反复列根目录。
+    """
+    cache = cache if cache is not None else {}
+    parts = [p for p in str(path or "").strip("/").split("/") if p]
+    fid, depth = "0", 0
+    # 从最长一段已缓存的上级目录开始往下走，根目录只列一次。
+    for index in range(len(parts), 0, -1):
+        cached = cache.get("/" + "/".join(parts[:index]))
+        if cached:
+            fid, depth = str(cached), index
+            break
+    while depth < len(parts):
+        part = parts[depth]
+        prefix = "/" + "/".join(parts[:depth + 1])
+        found = _find_child(client, fid, part)
         if not found:
-            result = client.create_folder(part, fid)
-            found = (result.get("data") or {}).get("fid")
-            if not found:
-                raise RuntimeError(f"建目录失败 {path}: {result}")
-        fid = found
+            found = _create_with_retry(client, part, fid, prefix)
+        cache[prefix] = found
+        fid, depth = found, depth + 1
     return fid
+
+
+def _create_with_retry(client, part, parent_fid, prefix):
+    last_error = None
+    for attempt in range(3):
+        try:
+            result = client.create_folder(part, parent_fid)
+        except Exception as exc:  # HTTP 4xx/5xx（含 23008 同名冲突）：先重列父目录再重试
+            result, last_error = None, exc
+        if result is not None:
+            created = (result.get("data") or {}).get("fid")
+            if created:
+                return str(created)
+            last_error = json.dumps(result, ensure_ascii=False)[:300]
+        time.sleep(0.5 * (attempt + 1))
+        # 刚建好的目录可能延迟出现在列表里；重列一次父目录，能找到就不重复建。
+        try:
+            found = _find_child(client, parent_fid, part)
+        except Exception as exc:
+            found, last_error = None, (last_error or exc)
+        if found:
+            return found
+    raise RuntimeError(f"建目录失败 {prefix}: {last_error}")
+
+
+def _subdir_name(name: str) -> str:
+    """分享子目录名的保守版本：只保留中文、字母数字和常见括号，其余字符换成下划线。"""
+    cleaned = re.sub(r"[^\w\s\u4e00-\u9fff（）()【】\[\]\-_.·]", "_", str(name or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or "子目录"
+
+
+def ensure_share_subdir(client, folder, fid, rel_parts, cache=None):
+    """在转存目标目录下按分享里的相对路径建子目录。
+
+    返回 (目标 fid, 实际使用的相对路径, 被平铺的目录名列表)。分享子目录名可能被夸克拒绝（特殊字符），
+    这时先用保守命名的目录；保守命名也建不出来就退回上一级目录平铺存放，
+    并把被平铺的目录名返回给调用方写进结果，任务日志里能看出来。
+    """
+    cache = cache if cache is not None else {}
+    from core import safe_filename
+    parts = [safe_filename(p) for p in rel_parts if p]
+    current, used = fid, []
+    for index, part in enumerate(parts):
+        try:
+            current = ensure_dir(client, folder + "/" + "/".join(used + [part]), cache)
+            used.append(part)
+            continue
+        except Exception:
+            pass
+        fallback = _subdir_name(part)
+        if fallback != part:
+            try:
+                current = ensure_dir(client, folder + "/" + "/".join(used + [fallback]), cache)
+                used.append(fallback)
+                continue
+            except Exception:
+                pass
+        return current, used, parts[index:]
+    return current, used, []
 
 
 def detail_of(client, share_id, passcode):
@@ -184,16 +270,23 @@ def main():
                                      ensure_ascii=False))
                     return
                 if len(needed) < len(all_share_files):
-                    fid = ensure_dir(client, folder)
+                    dir_cache = {}
+                    fid = ensure_dir(client, folder, dir_cache)
                     groups = {}
                     for item in needed:
                         if item.get("fid"):
                             groups.setdefault((item["pdir_fid"], item["rel_dir"]), []).append(item)
                     saved_count = 0
+                    flattened = []
                     for (share_pdir_fid, rel_dir), group in groups.items():
-                        clean_rel = "/".join(safe_filename(p) for p in rel_dir.split("/") if p)
+                        rel_parts = [p for p in rel_dir.split("/") if p]
+                        dest_fid, used_parts, flat_parts = ensure_share_subdir(
+                            client, folder, fid, rel_parts, dir_cache)
+                        if flat_parts:
+                            # 子目录建不出来：文件直接放到上一级目录，集数照常识别，不让整次转存失败。
+                            flattened.extend(flat_parts)
+                        clean_rel = "/".join(used_parts)
                         dest_path = f"{folder}/{clean_rel}" if clean_rel else folder
-                        dest_fid = ensure_dir(client, dest_path) if clean_rel else fid
                         existing = {
                             (x.get("file_name"), int(x.get("size") or 0))
                             for x in all_files(client, dest_fid)
@@ -232,6 +325,7 @@ def main():
                         return
                     print(json.dumps({"ok": True, "title": name, "folder": folder,
                                       "files": saved_count, "selective": True,
+                                      "flattened": flattened,
                                       "real_coverage": meta.get("real_coverage") or []},
                                      ensure_ascii=False))
                     return

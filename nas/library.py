@@ -680,6 +680,42 @@ def _delete_job_cloud(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
     return removed, notes
 
 
+def _whole_dir_delete_blocker(job: dict, resolved: Path, mfiles: list) -> str:
+    """整目录删除前的归属证明：证明不了这个目录只属于本任务，就返回拒绝原因（空串表示可以删）。
+
+    清单条目带了 job_uuid 的情况已在调用方按条目精准删除；走到这里说明清单里没有本任务的条目，
+    只剩三种可能：老清单没打标、目录根本没清单、目录其实属于别的任务。
+    """
+    target_uuid = str(job.get("job_uuid") or "").strip()
+    owner_meta = localfiles.read_json(resolved / localfiles.OWNER)
+    owner_uuids = set()
+    if owner_meta.get("app") == "kuaiying":
+        for value in [owner_meta.get("job_uuid"), *(owner_meta.get("job_uuids") or [])]:
+            value = str(value or "").strip()
+            if value:
+                owner_uuids.add(value)
+    if owner_uuids and target_uuid not in owner_uuids:
+        return "（目录属于其他下载任务，未删除）"
+    if owner_uuids - {target_uuid}:
+        return f"（目录同时属于其他 {len(owner_uuids - {target_uuid})} 个下载任务，未整目录删除）"
+    if mfiles:
+        # 清单里有文件却没有一条属于本任务：老清单没打标，或清单是别的任务写的。
+        # 只有归属文件能证明目录自始至终只属于本任务，才允许按整目录删除。
+        if not (target_uuid and owner_uuids == {target_uuid}):
+            return "（清单无法证明文件属于本任务，未删除）"
+    if target_uuid:
+        try:
+            with closing(core.db_connect()) as db:
+                shared = db.execute("""SELECT 1 FROM transfer_jobs WHERE id<>? AND job_uuid<>?
+                    AND local_path=? LIMIT 1""", (int(job.get("id") or 0), target_uuid,
+                                                  str(job.get("local_path") or ""))).fetchone()
+        except Exception:
+            shared = None
+        if shared:
+            return "（目录被多个任务共用，未整目录删除）"
+    return ""
+
+
 def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list[str]]:
     paths: set[Path] = set()
     allowed: set[Path] = {core.download_root_path(cfg)}
@@ -733,8 +769,10 @@ def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
                     # 这种情况下宁可拒绝删除，也不能把其他增量任务已落盘的剧集一起删掉。
                     skipped.append(str(resolved) + "（共享目录缺少本任务清单，未删除）")
                     continue
-                if own_entries and other_entries:
+                if own_entries:
                     # 同一追剧主目录合并了多次增量下载：只精准删除本次任务写入的文件，保留早期集数。
+                    # 清单里凡是带了 job_uuid 的条目都按条目删，绝不对带清单的目录做整目录删除，
+                    # 否则清单里没登记的文件（用户自己放进去的、或老版本无标记任务下载的）会被一起删掉。
                     del_count = 0
                     for entry in own_entries:
                         target_file = resolved.joinpath(*str(entry.get("relative") or "").split("/"))
@@ -758,6 +796,15 @@ def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
                             owner_meta["job_uuid"] = uuids[-1] if uuids else ""
                         core.atomic_json(resolved / localfiles.OWNER, owner_meta)
                     removed += del_count
+                    # 目录里已经没有任何媒体或说明文件（只剩清单/归属两个元数据文件）才移除目录本身。
+                    leftovers = [p for p in resolved.rglob("*") if p.is_file()
+                                 and p.name not in (localfiles.OWNER, localfiles.MANIFEST)]
+                    if not other_entries and not leftovers:
+                        shutil.rmtree(resolved, ignore_errors=True)
+                    continue
+                blocker = _whole_dir_delete_blocker(job, resolved, mfiles)
+                if blocker:
+                    skipped.append(str(resolved) + blocker)
                     continue
                 count = sum(1 for p in resolved.rglob("*") if p.is_file()
                             and p.name not in (localfiles.OWNER, localfiles.MANIFEST))
@@ -771,7 +818,7 @@ def _delete_job_local(job: dict, sub: dict | None, cfg: dict) -> tuple[int, list
             continue
     notes = [] if removed else ["NAS 上没有找到这个任务的文件（可能已删除，或当时选的是转存到网盘）"]
     if skipped:
-        notes.append("为安全起见没有删除下载目录以外的文件夹：" + "、".join(skipped))
+        notes.append("为安全起见没有删除这些文件夹：" + "、".join(skipped))
     if failed:
         notes.append("有文件没能删除（可能正在被播放或占用）：" + "、".join(failed))
     return removed, notes

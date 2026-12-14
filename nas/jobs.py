@@ -413,9 +413,13 @@ def run_job(job_id: int) -> None:
                                          message=msg)
                 core.log_activity(f"{job['title']}：{msg}")
                 return
+            transfer_note = ""
+            if transfer.get("flattened"):
+                transfer_note = f"（网盘未能建子目录 {'、'.join(transfer['flattened'])}，文件已平铺到任务目录）"
+                core.log_activity(f"{job['title']}：{transfer_note.lstrip('（').rstrip('）')}")
             core.update_transfer_job(job_id, own_url="", own_passcode="",
                 remote_folder=transfer.get("folder") or "", progress=10,
-                message=f"转存完成（已存入{drive_label}网盘）")
+                message=f"转存完成（已存入{drive_label}网盘）{transfer_note}")
             if job["action"] == "download" and job.get("subscription_id"):
                 # 自动追剧下先转存再按真实目录大小判定；手动下载尊重用户自己的选择，不强制删盘。
                 verdict = _remote_size_verdict(
