@@ -26,7 +26,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.50"
+VERSION = "1.0.51"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -2509,7 +2509,6 @@ def http_json(url: str, method: str = "GET", body: dict | None = None,
     return json.loads(raw) if raw.strip() else {}
 
 
-_KUAISOU_ERR_TS: dict[str, float] = {}
 _SIZE_PROBE_CACHE: dict[str, tuple[float, dict]] = {}
 _SIZE_PROBE_LOCK = threading.Lock()
 _VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv", ".m4v")
@@ -3027,12 +3026,9 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                 found.setdefault(row["signature"], row)
                 kuaisou_count += 1
         except Exception as exc:
+            # 1.0.51：内置快搜是可选的加速源，连不上/超时就静默回退 Pansou：
+            # 不写日志、也不计入「搜索源不可用」，只在 meta.kuaisou.error 里留痕给调试接口看。
             kuaisou_error = str(exc)
-            errors.append(f"搜片源: {exc}")
-            # 1.0.50：快搜不可达时每次搜索都刷一行日志太吵（NAS 上它常年不可达），每 30 分钟最多记一条。
-            if time.monotonic() - _KUAISOU_ERR_TS.get("ts", 0.0) > 1800:
-                _KUAISOU_ERR_TS["ts"] = time.monotonic()
-                log(f"内置搜片源不可用，回退 Pansou（30 分钟内不再重复提示）：{exc}")
     # 「片名 + 空格 + 类型」是常见写法：先用原串查，结果太少再用空格前的片名补搜。
     variants = title_variants(title)
     plain = variants[1] if len(variants) > 1 else title
