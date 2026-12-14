@@ -921,11 +921,16 @@ class Handler(BaseHTTPRequestHandler):
                     f"临时目录 {result['temp_dirs']} 个，回收 {result['freed_bytes'] / 1048576:.1f} MB")
                 self.json({"ok": True, "result": result})
             elif route == "/api/cleanup/reset":
+                clear_cloud = bool(data.get("clear_cloud"))
                 result = housekeeping.reset_records(str(data.get("phrase") or ""),
                                                     bool(data.get("confirm")),
-                                                    clear_cloud=bool(data.get("clear_cloud")))
-                core.log_activity(
-                    f"已重置业务数据并清空快影网盘目录（云端清理 {result.get('cloud_deleted', 0)} 项，网盘授权保留）")
+                                                    clear_cloud=clear_cloud)
+                # 1.0.43：文案必须跟实际动作一致，没勾云端清空时不能写「并清空快影网盘目录」。
+                if clear_cloud:
+                    core.log_activity(
+                        f"已重置业务数据并清空快影网盘目录（云端清理 {result.get('cloud_deleted', 0)} 项，网盘授权保留）")
+                else:
+                    core.log_activity("已重置本机业务数据（未改动网盘内容，网盘授权与设置保留）")
                 core.checkpoint_db()
                 self.json({"ok": True, "result": result})
             elif route == "/api/update/check":

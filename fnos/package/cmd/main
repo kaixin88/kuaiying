@@ -129,18 +129,53 @@ PY
 }
 
 port_owner() {
-    # 尽力找出占用端口的进程名和 pid，方便用户定位；拿不到权限或没有 ss 时返回空串。
-    local line
-    command -v ss >/dev/null 2>&1 || return 0
-    line="$(ss -ltnpH 2>/dev/null | awk -v port=":${UI_PORT}" '$4 ~ port"$" {print; exit}')"
-    [ -n "$line" ] || return 0
-    echo "$line" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p'
+    # 尽力找出占用端口的进程名和 pid，方便用户定位。
+    # 1.0.43：ss 在部分 fnOS 版本上对普通用户拿不到 users:(...) 字段（1.0.42 真机就只拿到空串），
+    # 这里再按 /proc/net/tcp 的 socket inode 反查 /proc/*/fd，宁可多写几行也要给出占用进程名。
+    local line owner pid hex inode fd_path proc_dir cmd
+    if command -v ss >/dev/null 2>&1; then
+        line="$(ss -ltnpH 2>/dev/null | awk -v port=":${UI_PORT}" '$4 ~ port"$" {print; exit}')"
+        if [ -n "$line" ]; then
+            owner="$(echo "$line" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p')"
+            if [ -n "$owner" ]; then
+                echo "$owner"
+                return 0
+            fi
+            pid="$(echo "$line" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+            if [ -n "$pid" ] && [ -r "/proc/${pid}/comm" ]; then
+                echo "$(cat "/proc/${pid}/comm" 2>/dev/null) (pid ${pid})"
+                return 0
+            fi
+        fi
+    fi
+    hex="$(printf '%04X' "${UI_PORT}" 2>/dev/null)"
+    [ -n "$hex" ] || return 0
+    inode="$(awk -v port=":${hex}" '$2 ~ port"$" && $4 == "0A" {print $10; exit}' /proc/net/tcp 2>/dev/null)"
+    [ -n "$inode" ] && [ "$inode" != "0" ] || return 0
+    for fd_path in /proc/[0-9]*/fd/*; do
+        [ -L "$fd_path" ] || continue
+        case "$(readlink "$fd_path" 2>/dev/null)" in
+            "socket:[${inode}]")
+                proc_dir="${fd_path#/proc/}"
+                proc_dir="${proc_dir%%/*}"
+                cmd="$(cat "/proc/${proc_dir}/comm" 2>/dev/null)"
+                [ -n "$cmd" ] && { echo "${cmd} (pid ${proc_dir})"; return 0; }
+                ;;
+        esac
+    done
+    return 0
 }
 
 port_busy_message() {
-    local owner
+    local owner hint
     owner="$(port_owner)"
-    echo "启动失败：端口 ${UI_PORT} 已被占用${owner:+（占用进程：${owner}）}。请先停掉占用该端口的应用，或设置环境变量 KUAIYING_UI_PORT 换一个端口后再启动。"
+    if [ -n "$owner" ]; then
+        hint="（占用进程：${owner}）"
+    else
+        # 1.0.47：应用以普通用户运行时读不到别的用户的 /proc/<pid>/fd，查不到进程名就直说怎么查。
+        hint="（未能自动定位占用进程，可执行 ss -ltnp | grep ${UI_PORT} 查看）"
+    fi
+    echo "启动失败：端口 ${UI_PORT} 已被占用${hint}。请先停掉占用该端口的应用，或设置环境变量 KUAIYING_UI_PORT 换一个端口后再启动。"
 }
 
 start_pansou() {

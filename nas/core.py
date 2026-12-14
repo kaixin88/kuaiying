@@ -24,7 +24,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.42"
+VERSION = "1.0.47"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -216,7 +216,10 @@ PAN_HOSTS = {
     "115.com": "115", "cloud.189.cn": "tianyi", "caiyun.139.com": "mobile",
     "123pan.com": "123", "pan.xunlei.com": "xunlei", "drive.uc.cn": "uc",
 }
-BAD_WORDS = ("预告", "花絮", "样片", "特辑", "解说", "原声带", "片头曲", "片尾曲", "主题曲", "插曲", "纯享版")
+BAD_WORDS = ("预告", "花絮", "样片", "特辑", "解说", "原声带", "片头曲", "片尾曲", "主题曲", "插曲", "纯享版",
+             # 1.0.43：非影视正片包（电子书/有声书/广播剧）绝不能当片源转存。
+             # 只收无歧义词，别把《小说家》《漫画威龙》这类正经片名一起挡掉。
+             "有声书", "有声剧", "广播剧", "评书", "电子书", "epub", "mobi", "azw3")
 _EXTRA_OP_ED_RE = re.compile(r"(?<![无去跳过含带])(?:片头|片尾)")
 _EXTRA_FILE_RE = re.compile(
     r"(?:预告|花絮|样片|特辑|彩蛋|片头曲|片尾曲|主题曲|插曲|原声带|纯享|"
@@ -1005,22 +1008,53 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
     return int(row["id"])
 
 
+def _douban_id_by_title(title: str) -> str:
+    """按剧名反查豆瓣 ID：AI/MCP 或纯片名添加的追剧没有 douban_id，靠这一步补上。"""
+    title = str(title or "").strip()
+    if not title:
+        return ""
+    try:
+        rows = douban_search(title, limit=10)
+    except Exception:
+        return ""
+    folded = title_fold(title)
+    # 先要片名一致的剧集，其次才退回第一条剧集；电影条目直接排除（电影没有「总集数」概念）。
+    exact, loose = "", ""
+    for row in rows:
+        if str(row.get("kind") or "") != "tv":
+            continue
+        if not loose:
+            loose = str(row.get("id") or "")
+        if folded and title_fold(str(row.get("title") or "")) == folded:
+            exact = str(row.get("id") or "")
+            break
+    return exact or loose
+
+
 def fill_episode_totals(limit: int = 5) -> None:
     """后台补追剧总集数与影片类型：只在巡检线程里跑，读列表永远不碰网络。
 
     按 total_checked_at 轮询：新添加（从未查过）的优先查，查不到总集数的综艺/长番自动排到队尾，
     避免前 5 部无集数条目长期饥饿阻塞后面新加的电视剧。
+    1.0.43：没有 douban_id 的条目（AI/MCP/纯片名添加）先按剧名反查豆瓣 ID，
+    否则永远进不了队列，总集数永远是 0，完结判定和缺集补齐全部失效。
     """
     db = db_connect()
     try:
-        rows = db.execute("SELECT id,douban_id,media_type FROM subscriptions "
-                          "WHERE episode_total=0 AND douban_id<>'' AND media_type<>'movie' "
+        rows = db.execute("SELECT id,douban_id,media_type,title FROM subscriptions "
+                          "WHERE episode_total=0 AND media_type<>'movie' "
                           "ORDER BY total_checked_at='' DESC, total_checked_at ASC, id DESC LIMIT ?",
                           (int(limit),)).fetchall()
         for row in rows:
-            douban_id = str(row["douban_id"])
+            douban_id = str(row["douban_id"] or "").strip()
             try:
-                total = douban_episode_total(douban_id)
+                if not douban_id:
+                    douban_id = _douban_id_by_title(str(row["title"] or ""))
+                    if douban_id:
+                        db.execute("UPDATE subscriptions SET douban_id=? WHERE id=?",
+                                   (douban_id, int(row["id"])))
+                        db.commit()
+                total = douban_episode_total(douban_id) if douban_id else 0
             except Exception:
                 db.execute("UPDATE subscriptions SET total_checked_at=CURRENT_TIMESTAMP WHERE id=?",
                            (int(row["id"]),))
@@ -1781,6 +1815,46 @@ def title_variants(title: str) -> list[str]:
     return variants
 
 
+# 1.0.43：片源标题里「集数 / 清晰度 / 年份 / 网盘口播」这些装饰对「是不是同一部剧」毫无信息，
+# 归一化时全部剥掉，只留片名骨架再做前缀比较。
+_TITLE_FOLD_NOISE = (
+    re.compile(r"全\s*\d+\s*集|共\s*\d+\s*集|更新?至\s*\d+\s*集|全\s*\d+\s*季|\d{1,4}\s*[集话期]|第\s*\d{1,3}\s*[集话期季]"),
+    re.compile(r"(?i)(?<![a-z])(?:s\d{1,2}\s*e\d{1,4}|ep?\s*\d{1,4})(?![a-z])"),
+    re.compile(r"(?i)(?:4k|2160p|1080p|720p|480p|hdr|remux|web-?dl|blu-?ray|hdtv|hevc|x26[45]|h26[45]|aac|dts|ddp)"),
+    re.compile(r"(?:19|20)\d{2}"),
+    re.compile(r"夸克网盘|百度网盘|阿里云盘|迅雷网盘|115网盘|网盘|资源分享|资源|在线观看|免费观看|高清|超清|蓝光|"
+               r"国剧|美剧|韩剧|日剧|港剧|台剧|国产剧|电视剧|连续剧|全集|完结|未删减|无删减|国语|中字|中英字幕|双语|豆瓣|评分"),
+)
+
+
+def title_fold(text: str) -> str:
+    """把分享标题折成「只有片名」的骨架：小写、去链接/标点/emoji/集数/清晰度/年份/口播词。"""
+    value = re.sub(r"https?://\S+", " ", str(text or "")).lower()
+    for pattern in _TITLE_FOLD_NOISE:
+        value = pattern.sub(" ", value)
+    value = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", value)
+    # 开头的单字母/两字母是分享者的分类标记（「Y 隐秘的角落」「S 开端」），不参与片名。
+    value = re.sub(r"^\s*(?:[a-z]{1,3}\s+)+", "", value)
+    return re.sub(r"\s+", "", value)
+
+
+def title_is_target(text: str, wanted: str) -> bool:
+    """片源标题是否就是这部剧（而不是「恰好包含这几个字」的别的剧）。
+
+    1.0.42 之前用 `wanted in 标题`，于是《开端》把「牵手七夕，我在娱乐圈演开端（75集）」
+    《S死亡开端【337全集】》《开端 Begyndelser (2025)》和电子书《龙卧亭事件：隐秘的角落》
+    全部当成自己的片源转进同一个目录。现在改为比较归一化后的**前缀**：
+    只有片名骨架以目标片名开头才算命中，前面还挂着别的片名的一律拒绝。
+    """
+    target = title_fold(wanted) or re.sub(r"[\s·・_-]+", "", str(wanted or "")).lower()
+    if not target:
+        return True
+    folded = title_fold(text)
+    if not folded:
+        return False
+    return folded.startswith(target)
+
+
 _ONGOING_WORDS = re.compile(r"持续更新|连载中?|未完结|热播中|追更")
 _SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx"}
 
@@ -1896,6 +1970,12 @@ def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -
         x for x in working
         if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
     ]
+    if not orig_media:
+        # 1.0.43：整个分享里一个视频都没有（纯电子书 / 图片 / 引流广告包）→ 直接判「无有效正片」。
+        # 1.0.42 之前这里会正常往下走并返回 no_valid_episodes=False，于是把《龙卧亭事件：隐秘的角落》
+        # 这种电子书分享整包转存进用户的剧集目录。
+        return [], {"all_owned": False, "no_valid_episodes": True, "skipped_media": 0,
+                    "real_coverage": [], "media_count": 0}
     if not is_movie and orig_media:
         # 剔除片头、片尾、预告、花絮等非正片视频，防止把「片头片尾」分享当成正片转存下载。
         non_extra = [
@@ -1959,6 +2039,18 @@ def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -
             cleaned_working.append(item)
         working = cleaned_working
     real_coverage = [] if is_movie else collapsed_episode_ranges(real_triples)
+    if total_media <= 1 and real_coverage:
+        # 1.0.43：整个分享只有 1 个视频时，它不可能是「第 404 集」这种多集覆盖。
+        # 只有文件名里明确写了「第N集 / E05 / S01E05」才保留集号，否则按单片处理（电影/单集），
+        # 避免 Beginnings.2025.1080p.中英字幕.404.mp4 被解析成第 404 集后把总集数带成 404。
+        explicit = any(
+            re.search(r"第\s*\d{1,3}\s*[集话期]", str(x.get("name") or ""))
+            or re.search(r"(?i)(?<![a-z])s\d{1,2}\s*e\d{1,4}(?![a-z])|(?<![a-z])ep?\s*\d{1,3}(?![a-z])",
+                         str(x.get("name") or ""))
+            for x in orig_media
+        )
+        if not explicit:
+            real_coverage = []
     raw_owned = spec.get("owned") or []
     if not raw_owned or is_movie:
         return working, {"all_owned": False, "no_valid_episodes": False, "skipped_media": 0,
@@ -2037,6 +2129,46 @@ def _merge_owned(owned: dict[int, set[int]], extra: dict[int, set[int]]) -> dict
     for season, episodes in extra.items():
         owned.setdefault(int(season), set()).update(int(e) for e in episodes)
     return owned
+
+
+LATE_SYNC_WAITS = (30, 60, 120)
+
+
+def _schedule_late_sync(sub_id: int, job_id: int, title: str = "") -> None:
+    """转存成功了但网盘索引还没生效：后台隔一会儿再扫几次，扫到就把集数补进卡片。
+
+    1.0.45 之前这种情况要等下一次巡检（默认 60 分钟）才更新，用户看到的是「等待首集」。
+    """
+    def worker() -> None:
+        for wait in LATE_SYNC_WAITS:
+            time.sleep(wait)
+            try:
+                if not db_connect().execute("SELECT 1 FROM subscriptions WHERE id=?", (sub_id,)).fetchone():
+                    return
+                import library
+                scanned = library.sync(sub_id, load_config(), prune=True)
+                count = int(scanned.get("cloud") or 0)
+                if count:
+                    unit = str(scanned.get("unit") or "集")
+                    update_transfer_job(job_id, message=f"转存完成：网盘端已入库 {count} {unit}")
+                    record_activity(db_connect(),
+                                    f"{title or scanned.get('title') or ''}：网盘索引已生效，已入库 {count} {unit}".lstrip("："))
+                    return
+            except Exception as exc:
+                log(f"补扫网盘目录失败：{exc}")
+    threading.Thread(target=worker, name=f"late-sync-{sub_id}", daemon=True).start()
+
+
+def _can_probe_share(item: dict) -> bool:
+    """当前授权能不能实探这条分享的真实目录（夸克/百度有 Cookie 才算）。"""
+    pan = str(item.get("pan_type") or "")
+    if pan not in ("quark", "baidu"):
+        return False
+    try:
+        auth = load_auth()
+    except Exception:
+        return False
+    return bool(str((auth.get(pan) or {}).get("cookie") or "").strip())
 
 
 def _pending_downloads(db: sqlite3.Connection, sub_id: int) -> int:
@@ -2176,7 +2308,7 @@ def candidates_from_response(data: dict, title: str, loose: bool = False) -> lis
         normalized = re.sub(r"[\s·・_-]+", "", note).lower()
         if pan not in DRIVES or is_extra_title(note):
             continue
-        if wanted and not loose and wanted not in normalized:
+        if wanted and not loose and not title_is_target(note, wanted):
             continue
         size = item.get("size") or item.get("size_bytes") or 0
         coverage = coverage_of(note)
@@ -3090,9 +3222,25 @@ def missing_episode_gain(item: dict, owned: dict[int, set[int]], episode_total: 
     return gain, overlap
 
 
+def _coverage_mergeable(item: dict, episode_total: int = 0) -> bool:
+    """这条候选的覆盖范围能不能记进「本轮已覆盖」。
+
+    实探过的真实覆盖永远可以；标题声明只有在「有具体集数」时才可信。
+    总集数未知又只写了「全集」的候选会被并成 1-999，之后再也判不出缺集（1.0.42 的坑）。
+    """
+    if item.get("probed"):
+        return True
+    coverage = item.get("coverage") or []
+    if not coverage:
+        return False
+    if episode_total > 0:
+        return True
+    return all(0 < int(part.get("end") or 0) < 999 for part in coverage)
+
+
 def _merge_coverage(owned: dict[int, set[int]], item: dict, episode_total: int = 0,
                     sub_season: int | None = None) -> None:
-    """把一条片源声明的集数记进「已覆盖」，避免同一轮里重复提交相同范围。"""
+    """把一条片源的集数记进「已覆盖」，避免同一轮里重复提交相同范围。"""
     raw_title = str(item.get("raw_title") or "")
     explicit_s = maintenance._season_hint(raw_title)
     target_default = _effective_season(owned, sub_season)
@@ -3279,6 +3427,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 "total": eff_total}
     search_meta: dict = {}
     skipped_higher_quality = 0
+    skipped_unprobed = 0
     unlabeled_count = 0  # 跨复检轮次累计：全集/无集数候选整轮只提交一条
     covered_all = False
     for attempt in range(max_rounds):
@@ -3400,6 +3549,13 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                         continue
             if _already_covered(item, owned, eff_total, sub_season):
                 continue  # 这轮已经拿到同范围，或实际入库已覆盖
+            if not is_movie and not item.get("probed") and owned and _can_probe_share(item):
+                # 1.0.43（BUG-142-05）：有能力实探时必须先探真实目录再决定要不要转。
+                # 1.0.42 只看标题声明，于是「12集全、实际只有 2,4–12」的分享每小时被当成能补 1、3 集，
+                # 反复转存却永远补不上。探不出集数的候选这一轮先不提交，下一轮再试。
+                skipped += 1
+                skipped_unprobed += 1
+                continue
             coverage = item.get("coverage") if "coverage" in item else coverage_of(item.get("raw_title") or "")
             if coverage is None:
                 coverage = []
@@ -3450,7 +3606,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     db.execute("UPDATE resources SET transferred_at=CURRENT_TIMESTAMP WHERE id=?", (resource["id"],))
                     db.commit()
                     saved += 1
-                    if not item.get("probed") or item.get("coverage"):
+                    if _coverage_mergeable(item, eff_total):
                         _merge_coverage(owned, item, eff_total, sub_season)
                     record_activity(db, f"{title} {quality}：{note}已提交转存并下载到 NAS（任务 #{job['id']}）")
                     if _coverage_complete(owned, eff_total, sub_season):
@@ -3514,14 +3670,24 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                         item, title, "transfer", sub_cfg["target_drive"], False,
                         subscription_id=sub_id)
                 record_activity(db, f"{title} {quality}：{note}已转存到{DRIVE_NAMES[transfer['drive']]}")
-                if not item.get("probed") or item.get("coverage"):
-                    _merge_coverage(owned, item, eff_total, sub_season)  # 这条片源真实覆盖的范围已落网盘，本轮别再挑同范围的
+                # 1.0.43：总集数未知时不并入「标题声明」的覆盖（`全集` 会被并成 1-999，
+                # 后面就再也判不出缺集）；实探到的真实覆盖始终可以并入。
+                if _coverage_mergeable(item, eff_total):
+                    _merge_coverage(owned, item, eff_total, sub_season)  # 这条片源覆盖的范围已落网盘，本轮别再挑同范围的
                 cloud_count = 0
                 unit = "集"
                 try:
                     import library
                     scanned = library.sync(sub_id, sub_cfg, prune=True)
                     cloud_count = int(scanned.get("cloud") or 0)
+                    # 1.0.45：夸克刚转存完目录索引常有几秒延迟，扫到 0 个文件就立刻写「已入库」会让卡片
+                    # 空着「等待首集」直到下一个巡检周期。这里最多再等两轮（4 秒 × 2）把刚转的文件认出来。
+                    for _ in range(2):
+                        if cloud_count > 0 or not scanned.get("cloud_ok", True):
+                            break
+                        time.sleep(4)
+                        scanned = library.sync(sub_id, sub_cfg, prune=True)
+                        cloud_count = int(scanned.get("cloud") or 0)
                     unit = str(scanned.get("unit") or "集")
                     unknown = int(scanned.get("unrecognized") or 0)
                     if unknown:
@@ -3533,8 +3699,19 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 update_transfer_job(job_id, status="completed", progress=100, remote_folder=transfer["folder"],
                                     source_label=public_source_label(item.get("source"), item.get("source_label")),
                                     message=("转存完成 · 电影正片已入库" if is_movie else
-                                             (f"转存完成 · 网盘端已入库 {cloud_count} {unit}" if cloud_count else "转存完成 · 网盘端已入库")))
+                                             (f"转存完成：网盘端已入库 {cloud_count} {unit}" if cloud_count else
+                                              # 夸克刚转存完时目录索引偶尔还没生效，先如实说明，别写「已入库」骗人。
+                                              "转存完成：文件已到网盘，正在等待索引，稍后自动补全集数")))
                 if is_movie:
+                    break
+                if cloud_count <= 0 and not is_movie:
+                    _schedule_late_sync(sub_id, job_id, title)
+                if eff_total <= 0:
+                    # 1.0.43（BUG-142-01）：总集数还没拿到时「缺集」无从谈起。
+                    # 1.0.42 在这里继续往下挑，一轮内把同一部剧的 4 条不同片源全转进同一个目录
+                    # （15 集的《开端》被写成 176 个文件）。现在一条成功即收工，等豆瓣补齐总集数再判断缺集。
+                    record_activity(db, f"{title}：总集数还没补全，本轮先只转存这一条片源；"
+                                         f"补齐总集数后再按缺集继续")
                     break
                 # 用真实入库结果判断下一条候选，片源缺集时还能继续补；
                 # 只能并入不能覆盖，否则本轮刚提交的范围又丢了。
@@ -3593,6 +3770,11 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         record_activity(db, f"{title}：已是最新，现有片源都已转存过")
     elif skipped_higher_quality and not last_uncovered:
         record_activity(db, f"{title}：新片源为未勾选的高码率/4K，已按设置跳过，继续等待 {wanted_text}")
+    elif skipped_unprobed and not saved:
+        # 1.0.43：探不出真实集数的候选宁可这轮不转，也别按标题盲转出一个同范围的重复任务。
+        owned_count, total_count, summary = _round_summary(db, sub_id, eff_total, active, location)
+        record_activity(db, f"{title}：{summary}；{skipped_unprobed} 条候选未能确认真实集数，"
+                             f"本轮先跳过（避免重复转存同一范围，下一轮再试）")
     else:
         record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
     db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP WHERE id=?", (sub_id,))

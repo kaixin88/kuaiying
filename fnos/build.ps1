@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Signed,
     [switch]$SkipTests,
     [string]$Key = "",

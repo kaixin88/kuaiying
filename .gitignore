@@ -11,6 +11,9 @@ __pycache__/
 *.pyc
 .venv/
 .runtime/
+# 含真实凭据（GitHub 令牌、测试机密码）的交接文档，只留本机，绝不入库
+项目交接文档.md
+交接文档*.md
 # 飞牛本地打包工具、暂存目录与产物
 .fnos/
 fnos/build/

@@ -38,6 +38,9 @@ def _normalize(text: str) -> str:
 
 
 _RESOLUTION_NUMBERS = {360, 480, 540, 576, 720, 1080, 1440, 2160, 4320}
+# 没写「第N集」时，从文件名里猜集号的上限。国产短剧最长也就一百多集，
+# 超过这个数的裸数字基本是分辨率/年份/编码/版本号（1.0.42 踩过 .404.mp4 被当第 404 集）。
+_MAX_INFERRED_EPISODE = 200
 
 
 def _is_noise_number(value: str, match: re.Match) -> bool:
@@ -146,15 +149,17 @@ def _episode(name: str) -> tuple[int, int, bool] | None:
             return season, int(match.group(1)), True
     # 纯序号文件名：01.mkv / 12 - 标题.mp4 / E01...
     match = re.match(r"^\s*(\d{1,4})(?:[\s._-]|$)", episode_value)
-    if match and 0 < int(match.group(1)) < 1000:
+    if match and 0 < int(match.group(1)) <= _MAX_INFERRED_EPISODE:
         return season, int(match.group(1)), bool(season_mark)
     # 剧名后面紧跟集数（中文剧名最常见）：后会有期.01.2160p.mkv / 后会有期 12.mp4 / 后会有期01.mkv
     # 只取第一个不是分辨率、年份、编码的数字，避免把 2160p、2026 当成集数。
+    # 1.0.43：没有「第N集/E05/S01E05」显式标记时，超过 _MAX_INFERRED_EPISODE 的数字一律当噪声，
+    # 否则 `Beginnings.2025.1080p.中英字幕.404.mp4` 会被认成第 404 集，把整部剧的总集数带成 404。
     for item in re.finditer(r"(?<!\d)\d{1,4}(?!\d)", episode_value):
         if _is_noise_number(episode_value, item):
             continue
         number = int(item.group(0))
-        if 0 < number < 1000:
+        if 0 < number <= _MAX_INFERRED_EPISODE:
             return season, number, bool(season_mark)
     return None
 
