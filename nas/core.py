@@ -26,7 +26,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.52"
+VERSION = "1.0.53"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -2055,7 +2055,32 @@ def title_is_target(text: str, wanted: str) -> bool:
     folded = title_fold(text)
     if not folded:
         return False
-    return folded.startswith(target)
+    if not folded.startswith(target):
+        return False
+    # 1.0.53：title_fold 会把年份当噪声去掉，所以这里看「去标点但保留数字」的原文：
+    # 片名后紧跟四位年份样式数字时，只有像本剧年份才认——《繁花》不能把同名短剧《繁花1990》当自己。
+    compact = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(text or "").lower())
+    target_years = set(re.findall(r"(?:19|20)\d{2}", str(wanted or ""))) | set(re.findall(r"(?:19|20)\d{2}", target))
+    for m in re.finditer(re.escape(target) + r"(19\d{2}|20\d{2})", compact):
+        year = int(m.group(1))
+        if str(year) not in target_years and not (2000 <= year <= time.localtime().tm_year + 1):
+            return False
+    # 1.0.53：原文里片名后面「紧挨着」别的汉字、且不是常见装饰词（全N集/更N集/季/版本/题材词…）时，
+    # 基本是另一部剧：《繁花》不能把《繁花向阳》《繁花1990》当自己。有空格/括号分隔的装饰标题照常放行。
+    raw = str(text or "")
+    pattern = r"\s*".join(re.escape(ch) for ch in target)
+    hit = re.search(pattern, raw.lower())
+    if hit:
+        tail = raw[hit.end():]
+        if tail and "\u4e00" <= tail[0] <= "\u9fff":
+            if not re.match(
+                    r"^(?:第[一二三四五六七八九十百零\d]{1,4}[季部篇]|全\d|共\d|更|更新|完|结|番外|特别|特辑|彩蛋|幕后|花絮|"
+                    r"s\d|season|漫剧|短剧|微短剧|动画|动漫|国漫|日漫|剧版|电影|电视剧|网剧|纪录片|综艺|"
+                    r"国语|粤语|沪语|普通话|原声|中字|双语|高清|超清|蓝光|"
+                    r"古装|爱情|悬疑|剧情|犯罪|国产|大陆|都市|家庭|历史|战争|奇幻|科幻|喜剧|动作|冒险|武侠|仙侠|偶像|青春|年代|谍战|军旅|"
+                    r"[^\s]{1,6}版)", tail):
+                return False
+    return True
 
 
 _ONGOING_WORDS = re.compile(r"持续更新|连载中?|未完结|热播中|追更")
@@ -3276,10 +3301,12 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
             old_version = previous["content_version"] or content_version({
                 "coverage": json.loads(previous["coverage_json"] or "[]"), "file_count": previous["file_count"]})
             if old_version != version:
-                db.execute("UPDATE resources SET transferred_at=NULL WHERE id=?", (previous["id"],))
-                # 1.0.52：搜索结果带回来的标题元数据（未实探）不算「内容变了」——
-                # 否则同一条偏大片源每轮都被重新激活，转存→删除→重搜无限循环。只有实探到内容变化才解除 oversize。
-                if previous["availability"] == "oversize" and not item.get("probed"):
+                # 1.0.53：只有实探到真实目录内容变化（原地加新集/换片）才算「内容变了」。
+                # 搜索结果带回来的标题元数据（未实探）常与库里的实探结果对不上——以前会清空 transferred_at、
+                # 把 oversize 冲回 active，导致同一条片源每小时重复转存 / 偏大死循环。
+                if item.get("probed"):
+                    db.execute("UPDATE resources SET transferred_at=NULL WHERE id=?", (previous["id"],))
+                elif previous["availability"] == "oversize":
                     availability = "oversize"
             elif previous["availability"] == "oversize":
                 # 转存后实测超大盘的资源，内容没变就继续保持降权，别每小时重复转存一遍。
@@ -3331,6 +3358,15 @@ MAX_UNLABELED_PER_ROUND = 1
 MAX_CONSECUTIVE_FAILURES = 2
 # 本地模式下转存失败是在后台线程里发生的，巡检看不到失败原因；同一条链接 1 小时内失败这么多次
 # 就先别再自动提交了（实测一次接口 400 会连续生成 5 条相同的失败任务），等用户手动重试或下一周期。
+MAX_RECENT_TRANSFER_FAILURES = 2
+
+
+def _recent_within_minutes(job_id: int, minutes: int, db: sqlite3.Connection) -> bool:
+    row = db.execute("SELECT created_at >= datetime('now', ?) ok FROM transfer_jobs WHERE id=?",
+                     (f"-{int(minutes)} minutes", int(job_id))).fetchone()
+    return bool(row and row["ok"])
+
+
 MAX_RECENT_DL_FAILURES = 3
 RECENT_DL_FAILURE_WINDOW_MINUTES = 60
 
@@ -3673,6 +3709,20 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         active = store_resources(db, sub_id, candidates, bool(cfg.get("verify_links", True)))
         eff_total = episode_total or _explicit_full_total(db, sub_id)
         _merge_owned(owned, _owned_episodes(db, sub_id, location))
+        # 1.0.53：已知总集数时，覆盖范围远超总集数（如 30 集的《繁花》遇到 88 集同名短剧《繁花1990》）
+        # 基本是别的剧/合集，跳过；避免把错剧整包转进来。
+        def _coverage_far_exceeds_total(r: dict) -> bool:
+            if not eff_total or is_movie:
+                return False
+            try:
+                cov = json.loads(r["coverage_json"] or "[]") if isinstance(r, sqlite3.Row) else (r.get("coverage") or [])
+            except Exception:
+                cov = []
+            # 「全集/999」是开放式覆盖，不代表集数远超，不参与判断。
+            ends = [int(p.get("end") or 0) for p in cov if 0 < int(p.get("end") or 0) < 999]
+            max_end = max(ends or [0])
+            return max_end > int(eff_total) + max(3, int(eff_total) // 5)
+        active = [r for r in active if not _coverage_far_exceeds_total(r)]
         all_uncovered = [r for r in active if not _already_covered(r, owned, eff_total, sub_season)]
         skipped = len(active) - len(all_uncovered)
         # 1.0.52：勾选的清晰度只是偏好——不再剔除未勾选清晰度（含更高码率/4K）的候选，只把它们排在后面。
@@ -3746,7 +3796,25 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 continue
             if resource["transferred_at"]:
                 if not local_mode:
-                    continue
+                    # 1.0.53：云端转存失败（非偏大/非取消）不应被 transferred_at 永久挡死——否则这条片源
+                    # 再也不会重试，缺集永远补不上。限频自动重试：同一链接 60 分钟内最多 2 次失败重试。
+                    norm_url = normalize_share_url(resource["share_url"])
+                    failed_jobs = [r for r in db.execute(
+                        """SELECT id,source_url,error,status FROM transfer_jobs
+                           WHERE subscription_id=? AND action='transfer'""", (sub_id,)).fetchall()
+                        if normalize_share_url(r["source_url"]) == norm_url]
+                    recent_fail = [r for r in failed_jobs
+                                   if r["status"] == "error"
+                                   and "片源过大" not in str(r["error"] or "")
+                                   and _recent_within_minutes(r["id"], RECENT_DL_FAILURE_WINDOW_MINUTES, db)]
+                    has_live = any(r["status"] in ("queued", "transferring", "downloading", "cleaning", "completed")
+                                   for r in failed_jobs)
+                    # 只有「确实存在失败任务」才考虑重试；没有任务记录（如 skipped_all_owned 已处理）一律保持跳过。
+                    if not failed_jobs or has_live or len(recent_fail) >= MAX_RECENT_TRANSFER_FAILURES:
+                        continue
+                    db.execute("UPDATE resources SET transferred_at=NULL WHERE id=?", (resource["id"],))
+                    db.commit()
+                    resource = db.execute("SELECT * FROM resources WHERE id=?", (resource["id"],)).fetchone()
                 # 本地模式下：若该链接已完成过本地下载（但因标题虚标集数仍差集），不再每轮死循环重下；
                 # 仅在之前只做过云端转存、尚未下到本地时允许补下一次。
                 done_dl = db.execute(
@@ -3993,7 +4061,8 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
     # 1.0.50：云端模式本轮转存了但还没收齐、库里还有没试过的候选 → 90 秒后自动补跑一轮，
     # 不用等下一个巡检周期（之前只有本地下载结束会触发补齐）。
-    if saved and not is_movie and not local_mode:
+    if saved and not is_movie and not local_mode and not covered_all:
+        # 1.0.53：本轮已「提交覆盖全部」就不再登记补跑（之前会多写一条自相矛盾的「仍未收齐…」提示并白跑一轮）。
         complete_now = _coverage_complete(_owned_episodes(db, sub_id, "cloud"), eff_total, sub_season)
         untried = db.execute(
             "SELECT 1 FROM resources WHERE subscription_id=? AND availability='active' "

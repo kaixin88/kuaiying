@@ -416,7 +416,9 @@ class TrackingTests(UpgradeCase):
              mock.patch.object(core, "save_to_drive", side_effect=save) as transfer, \
              mock.patch.object(library, "sync", return_value={"cloud": 1}):
             for end in (1, 2, 3):
-                with mock.patch.object(core, "aggregate_search", return_value=[self.candidate(end)]):
+                # 1.0.53：只有实探（probed）确认内容变化才会清 transferred_at 恢复追更；真实流程里候选都会先被实探。
+                with mock.patch.object(core, "aggregate_search",
+                                       return_value=[dict(self.candidate(end), probed=True)]):
                     self.assertEqual(core.run_subscription(self.row(), self.cfg)["saved"], 1)
                     self.assertEqual(core.run_subscription(self.row(), self.cfg)["saved"], 0)
         self.assertEqual(transfer.call_count, 3)
