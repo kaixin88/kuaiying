@@ -27,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.56"
+VERSION = "1.0.60"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -237,7 +237,7 @@ BAD_WORDS = ("预告", "花絮", "样片", "特辑", "解说", "原声带", "片
              "有声书", "有声剧", "广播剧", "评书", "电子书", "epub", "mobi", "azw3")
 _EXTRA_OP_ED_RE = re.compile(r"(?<![无去跳过含带])(?:片头|片尾)")
 _EXTRA_FILE_RE = re.compile(
-    r"(?:预告|花絮|样片|特辑|彩蛋|片头曲|片尾曲|主题曲|插曲|原声带|纯享|"
+    r"(?:预告|花絮|样片|特辑|彩蛋|片头曲|片尾曲|主题曲|插曲|原声带|纯享|先导|加更|超前|"
     r"(?<![无去跳过含带])(?:片头|片尾)|"
     r"(?<![A-Za-z0-9])(?:op|ed|ost|pv|cm|mv|ncop|nced)(?![A-Za-z0-9]))",
     re.I,
@@ -262,7 +262,9 @@ def is_extra_media_file(name: str) -> bool:
     if _EXTRA_FILE_RE.search(stem):
         # 标题写「S01E01 无片头版」是正片；纯「片头.mp4」「第1季片尾.mkv」「OP.mp4」才是花絮附件。
         ep = maintenance._episode(name)
-        if not ep or re.search(r"(?<![无去跳过含带])(?:片头|片尾)|预告|花絮|特辑|片头曲|片尾曲|主题曲|插曲", stem):
+        negated = re.sub(r"无片头片尾|去片头片尾|无片尾|无片头", "", stem)
+        if not ep or re.search(r"(?<![无去跳过含带])(?:片头|片尾)|预告|花絮|特辑|片头曲|片尾曲|主题曲|插曲|"
+                               r"纯享|先导|加更|超前|彩蛋", negated):
             return True
     return False
 # 搜索框里常混进类型词和清晰度（「逆徒 漫剧」「某某 短剧 4K」），整串去做标题匹配必然 0 条。
@@ -1419,9 +1421,12 @@ def list_subscriptions() -> list[dict]:
         item["is_movie"] = is_movie
         cloud_keys, local_keys = set(), set()
         cloud_files, local_files = 0, 0
-        for f in db.execute("""SELECT location,season,episode,id FROM subscription_files
+        for f in db.execute("""SELECT location,season,episode,id,name FROM subscription_files
           WHERE subscription_id=?""", (int(row["id"]),)):
             loc = f["location"]
+            # 1.0.57：电影目录里混入的预告/花絮/彩蛋不算正片份数，避免「已入库 · 电影」旁边显示 3/5 个文件
+            if is_movie and is_extra_media_file(str(f["name"] or "")):
+                continue
             if loc == "cloud":
                 cloud_files += 1
             elif loc == "local":
@@ -1475,7 +1480,8 @@ def list_subscriptions() -> list[dict]:
         else:
             full = bool(end and end < 999 and owned >= end)
         if total and owned:
-            status = f"全集 {owned}" if owned >= total else f"追剧中 {owned}/{total}"
+            # 1.0.57：已收数超过总集数（多版本/多分段）时显示总集数，不显示「全集 88」这种对不上的数字
+            status = f"全集 {total}" if owned >= total else f"追剧中 {owned}/{total}"
         elif total:
             status = f"等待首集 · 共 {total} 集"
         elif owned:

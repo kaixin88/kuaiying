@@ -384,9 +384,9 @@ class V1042FixesTests(unittest.TestCase):
         manifest = (Path(core.BASE_DIR).parent / "fnos" / "package" / "manifest").read_text(encoding="utf-8")
         m_ver = next(line.split("=", 1)[1].strip() for line in manifest.splitlines()
                      if line.strip().startswith("version"))
-        self.assertEqual(core.VERSION, "1.0.56")
-        self.assertEqual(mcp_server.VERSION, "1.0.56")
-        self.assertEqual(m_ver, "1.0.56")
+        self.assertEqual(core.VERSION, "1.0.60")
+        self.assertEqual(mcp_server.VERSION, "1.0.60")
+        self.assertEqual(m_ver, "1.0.60")
 
         html = (Path(core.BASE_DIR) / "static" / "index.html").read_text(encoding="utf-8")
         js = (Path(core.BASE_DIR) / "static" / "app.js").read_text(encoding="utf-8")
@@ -402,9 +402,9 @@ class V1042FixesTests(unittest.TestCase):
         try:
             key = web.ui_token()
             fake_release = json.dumps({
-                "tag_name": "v1.0.57",
+                "tag_name": "v1.0.61",
                 "body": "每日更新修复体验问题",
-                "html_url": "https://github.com/kaixin88/kuaiying/releases/tag/v1.0.57",
+                "html_url": "https://github.com/kaixin88/kuaiying/releases/tag/v1.0.61",
             }).encode("utf-8")
 
             class FakeResp:
@@ -421,8 +421,8 @@ class V1042FixesTests(unittest.TestCase):
                 info = web.check_app_update()
             self.assertTrue(info["ok"])
             self.assertTrue(info["has_update"])
-            self.assertEqual(info["current_version"], "1.0.56")
-            self.assertEqual(info["latest_version"], "1.0.57")
+            self.assertEqual(info["current_version"], "1.0.60")
+            self.assertEqual(info["latest_version"], "1.0.61")
         finally:
             server.shutdown()
             server.server_close()

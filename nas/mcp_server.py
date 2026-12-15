@@ -14,7 +14,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.0.56"
+VERSION = "1.0.60"
 PROTOCOL = "2024-11-05"
 MAX_TITLE_LENGTH = 60
 

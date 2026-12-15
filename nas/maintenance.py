@@ -66,8 +66,12 @@ def _is_noise_number(value: str, match: re.Match) -> bool:
     if len(raw) == 1 and number in (2, 5, 7) and re.match(r"^\.[01](?!\d)", after):
         return True
     if match.start() >= 2 and value[match.start() - 1] == "." and value[match.start() - 2].isdigit():
-        # 小数点后的数字：如 9.2分、5.1声道、4.5GB
+        # 小数点后的数字：如 9.2分、5.1声道、4.5GB；以及日期（2026.10.1、2026.01.05）里的月/日段
         if tail.startswith(("分", "豆瓣", "声道", "ch")) or re.match(r"^\s*(?:gb|mb|tb|kb)\b", after, re.I):
+            return True
+        if re.search(r"(?:^|\D)(?:19|20)\d{2}\s*[.\-_年]\s*\d{1,2}\s*[.\-_月]\s*$", value[:match.start()]):
+            return True
+        if re.match(r"^\s*[.\-_月]\s*\d{1,2}(?:\D|$)", after) and re.search(r"(?:19|20)\d{2}", value[:match.start()]):
             return True
         if len(raw) == 1 and raw in ("0", "1") and value[match.start() - 2] in "257" and (
                 match.start() == 2 or not value[match.start() - 3].isdigit()):
@@ -117,6 +121,16 @@ def _episode(name: str) -> tuple[int, int, bool] | None:
     if match:
         return int(match.group(1)), int(match.group(2)), True
     explicit_season = _season_hint(value)
+    # 1.0.57：中文期号（第一期、第十二期）以前认不出，只能靠日期排期号，和「第1期上/下」撞号重复。
+    cn_match = re.search(r"第\s*([零〇一二两三四五六七八九十]{1,3})\s*(?:集|话|期)", value)
+    if cn_match:
+        cn_number = parse_chinese_int(cn_match.group(1))
+        if cn_number:
+            return explicit_season or 1, int(cn_number), explicit_season is not None
+    # 1.0.60：优先匹配「第N期/第N集」（避免「2026.12.03期正片 第08期」先抓到日期里的 03）
+    explicit = re.search(r"第\s*(\d{1,4})\s*(?:集|话|期)", value)
+    if explicit and 0 < int(explicit.group(1)) < 1000:
+        return explicit_season or 1, int(explicit.group(1)), explicit_season is not None
     match = re.search(r"(?:第\s*)?(\d{1,4})\s*(?:集|话|期)", value)
     if match and 0 < int(match.group(1)) < 1000:
         return explicit_season or 1, int(match.group(1)), explicit_season is not None
@@ -167,8 +181,8 @@ def _episode(name: str) -> tuple[int, int, bool] | None:
 def _part(name: str) -> str:
     """综艺、访谈或分卷视频常把同一集拆成多段，返回分段标识避免被当成重复删掉。"""
     stem = Path(str(name or "")).stem
-    match = re.search(r"(?:^|[\s._\-\(（\[【]|第?\d{1,4}[期集话])(上|下)"
-                      r"(?=[\s._\-\)）\]】]|$|半|集|期|篇|部)", stem)
+    match = re.search(r"(?:^|[\s._\-\(（\[【]|第?\d{1,4}[期集话]|第?[一二三四五六七八九十]{1,3}期)[\s._\-\(（\[【]*(上|下)"
+                      r"(?=[\s._\-\)）\]】:：]|$|半|集|期|篇|部)", stem)
     if match:
         return match.group(1)
     match = re.search(r"(?:第?\d{1,4}[期集话][\s._\-\(（\[【]*)(中)"

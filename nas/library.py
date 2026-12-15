@@ -100,6 +100,9 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
                              "path": item["relative"], "location": "cloud", "drive": "quark"})
                 found.append(item)
                 continue
+            if not is_movie and core.is_extra_media_file(item["name"]):
+                # 1.0.57：综艺附属视频（超前彩蛋/先导片/纯享版/加更/预告）不是正片，不计数也不入库。
+                continue
             episode = maintenance._episode(item["name"])
             if not episode:
                 # 名字里没写集数：先占位收着，交给 AI 补编号，补不上的只在日志里提示。
@@ -134,6 +137,8 @@ def _dedupe(files: list[dict], preferred_qualities: list[str] | None = None) -> 
         if int(item.get("episode") or 0) <= 0 or item.get("episode_source") == "ai":
             keep.append(item)
             continue
+        # 1.0.60：同一期里「正片/沉浸版/抢鲜版/抢先版」是同一集的不同版本，同一分段只留一份：
+        # 组内优先正片（带「正片」字样），其次非版本词，再按体积；避免同一期存多份占空间。
         key = (int(item["season"]), int(item["episode"]), maintenance._part(item["name"]))
         groups.setdefault(key, []).append(item)
     wanted = [q for q in (preferred_qualities or []) if q in core.QUALITY_RANK]
@@ -144,7 +149,10 @@ def _dedupe(files: list[dict], preferred_qualities: list[str] | None = None) -> 
                 size = int(x.get("size") or 0)
                 # 已知正常 0、已知偏大 1、未知 2；未知体积不能压过已知的 1080p。
                 size_tier = 2 if size <= 0 else (0 if size <= int(2 * 1024 ** 3) else 1)
-                return (1 if q_rank[0] == 3 else 0, size_tier, q_rank[0], q_rank[1], -size)
+                nm = str(x.get("name") or "")
+                # 同一期多个版本：正片(0) > 普通(1) > 抢鲜/抢先/沉浸/纯享(2)
+                variant = 0 if "正片" in nm else (2 if any(w in nm for w in ("抢鲜", "抢先", "沉浸", "纯享", "先导", "花絮")) else 1)
+                return (variant, 1 if q_rank[0] == 3 else 0, size_tier, q_rank[0], q_rank[1], -size)
             items.sort(key=_keep_key)
         else:
             items.sort(key=lambda x: (core.QUALITY_RANK.get(x.get("quality") or "", 9),
@@ -398,6 +406,18 @@ def _assign_date_episodes(files: list[dict]) -> int:
         dates = core._variety_dates(text)
         if dates:
             dated.append((min(dates), item))
+    if not dated:
+        return 0
+    # 1.0.58：已经有「第N期」正片分段的日期（如 第1期上/下 在 20261010 和 20261011），
+    # 同日里没写期号的视频（花絮/标题向视频）不再按日期塞进同一期，否则会被当成第1期的另一份文件。
+    explicit_dates: set[str] = set()
+    for f in files:
+        ep = int(f.get("episode") or 0)
+        if ep > 0 and f.get("episode_source") != "date":
+            dates = core._variety_dates(str(f.get("name") or "") + " " + str(f.get("path") or ""))
+            if dates:
+                explicit_dates.update(dates)
+    dated = [(d, it) for d, it in dated if d not in explicit_dates]
     if not dated:
         return 0
     order = {date: idx + 1 for idx, date in enumerate(sorted({d for d, _ in dated}))}
