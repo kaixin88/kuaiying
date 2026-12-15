@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=1.0.54">
+<link rel="stylesheet" href="static/style.css?v=1.0.55">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -141,7 +141,7 @@
         </div>
         <div class="settings-pane" data-settings-pane="ai">
           <section class="settings-card"><div class="card-title"><span>✦</span><div><h2>AI 清洗（可选）</h2><p>不填就不启用；只做片源软过滤，不删除本地文件。</p></div></div>
-            <label class="switch-line"><span><b>启用 AI 清洗</b><small>本地去重和失效检查始终先跑，AI 只剔除错剧、同名不同作品和重复分享</small></span><input id="settingAiEnabled" type="checkbox" role="switch"></label>
+            <label class="switch-line"><span><b>启用 AI 清洗</b><small>只在「搜索片源」时过滤候选（剔除错剧/同名不同作品/重复分享）；不清理已转存到网盘的文件，也不会删任何已下载内容</small></span><input id="settingAiEnabled" type="checkbox" role="switch"></label>
             <label>接口地址（OpenAI 兼容）</label><input id="settingAiBase" placeholder="https://api.deepseek.com/v1">
             <label>模型</label><input id="settingAiModel" placeholder="deepseek-chat">
             <label>API Key</label><input id="settingAiKey" type="password" autocomplete="new-password" placeholder="未保存">
@@ -196,7 +196,7 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.54</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.55</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
@@ -276,7 +276,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=1.0.54"></script>
+<script src="static/app.js?v=1.0.55"></script>
 </body></html>
 
 

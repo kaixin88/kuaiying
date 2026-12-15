@@ -26,7 +26,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.54"
+VERSION = "1.0.55"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -3519,6 +3519,16 @@ def _owned_episode_count(db: sqlite3.Connection, sub_id: int, location: str | No
     return int(row["n"] or 0) if row else 0
 
 
+def _single_file_work_done(db: sqlite3.Connection, sub_id: int, location: str | None = None) -> bool:
+    """已入库的文件是否都是「单片」（没有集号）且至少一个——用于把纯片名添加的电影按作品收工。"""
+    rows = db.execute(
+        """SELECT episode FROM subscription_files WHERE subscription_id=? AND (? IS NULL OR location=?)""",
+        (sub_id, location, location)).fetchall()
+    if not rows:
+        return False
+    return all(int(r["episode"] or 0) <= 0 for r in rows)
+
+
 def _owned_file_count(db: sqlite3.Connection, sub_id: int, location: str | None = None) -> int:
     row = db.execute("""SELECT COUNT(*) n FROM subscription_files
       WHERE subscription_id=? AND (? IS NULL OR location=?)""", (sub_id, location, location)).fetchone()
@@ -3647,6 +3657,18 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     actual_owned = _owned_episodes(db, sub_id, location)
     default_season = _effective_season(actual_owned, sub_season)
     eff_total = episode_total or _explicit_full_total(db, sub_id)
+    if not is_movie and not eff_total and _single_file_work_done(db, sub_id, location):
+        # 1.0.55：纯片名添加的电影（豆瓣没带 media_type、也没有总集数）以前被当成剧集处理：
+        # 每轮把「另一条无集数分享」再转一份，40 条分享就存出 40 份不同文件，还得手动挑。
+        # 现在只要已入库的文件全是单片（集号 0）、且至少 1 个，就按「这部作品已收」收工。
+        if not completed_at:
+            record_activity(db, f"{title}：已入库 {_owned_file_count(db, sub_id, location)} 个文件，按单片作品处理，不再换分享重复转存")
+        db.execute("UPDATE subscriptions SET last_run_at=CURRENT_TIMESTAMP,"
+                   "completed_at=CASE WHEN completed_at='' THEN CURRENT_TIMESTAMP ELSE completed_at END,"
+                   "media_type=CASE WHEN media_type='' THEN 'movie' ELSE media_type END WHERE id=?", (sub_id,))
+        db.commit()
+        return {"title": title, "found": 0, "active": 0, "saved": 0, "failed": 0,
+                "rounds": 0, "owned": 1, "total": 1}
     if _coverage_complete(actual_owned, eff_total, sub_season) and _pending_downloads(db, sub_id) == 0:
         if not completed_at:
             record_activity(db, f"{title}：已收齐全部 {eff_total} 集，追剧已完成")
@@ -3864,7 +3886,7 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                     continue  # 没有集数/标成“全集”的候选每轮只提交一条，避免重复转存刷屏
                 # 未知总集数且本剧已入库过集数、且历史已转存过无集数/“全集”包时：
                 # 除非出现新日期（日播/周播综艺）或实探文件数比历史更多，否则不再每小时盲存另一条同名全集。
-                if eff_total <= 0 and not is_movie and prev_open_count > 0 and _owned_episode_count(db, sub_id, location) > 0:
+                if eff_total <= 0 and not is_movie and prev_open_count > 0 and _owned_file_count(db, sub_id, location) > 0:
                     item_dates = _variety_dates(item.get("raw_title") or "")
                     has_new_date = bool(item_dates - prev_dates)
                     has_more_files = int(item.get("file_count") or 0) > max(prev_max_files, _owned_episode_count(db, sub_id, location))
@@ -4037,6 +4059,9 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
             summary = "电影正片已入库" if owned_count else "电影正片尚未入库"
             break
         owned_count, total_count, summary = _round_summary(db, sub_id, eff_total, active, location)
+        if eff_total <= 0 and saved:
+            # 1.0.55：总集数未知时一条成功即收工（1.0.43 只跳出了候选循环，轮次循环还会再转 4 条不同分享）。
+            break
         if not active:
             break
         if total_count and owned_count >= total_count:

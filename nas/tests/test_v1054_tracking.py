@@ -123,5 +123,64 @@ class MultiFolderTrackingTests(_Base):
         self.assertEqual(folders, ["/快影自动追剧/多目录剧", "/快影自动追剧/多目录剧 2160p"])
 
 
+class SingleFileWorkTests(_Base):
+    """1.0.55：纯片名添加的电影（豆瓣没带 media_type、也没总集数）不能每轮换分享再转一份。"""
+
+    def _add_plain_movie(self, title="龙餐馆"):
+        return core.add_subscription(title, ["1080p"], "quark")   # 无 media_type、无 episode_total
+
+    def test_plain_movie_with_one_file_stops_repeating(self):
+        sub_id = self._add_plain_movie()
+        with closing(core.db_connect()) as db:
+            db.execute("""INSERT INTO subscription_files(subscription_id,location,drive,path,name,season,episode,size_bytes)
+                          VALUES (?,'cloud','quark','/快影自动追剧/龙餐馆/龙餐馆.mp4','龙餐馆.mp4',1,0,123)""", (sub_id,))
+            db.commit()
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        with mock.patch.object(core, "aggregate_search") as search, \
+             mock.patch.object(core, "save_to_drive") as save:
+            res = core.run_subscription(row, core.load_config())
+        search.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(res["saved"], 0)
+        with closing(core.db_connect()) as db:
+            after = db.execute("SELECT completed_at,media_type FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        self.assertTrue(after["completed_at"])
+        self.assertEqual(after["media_type"], "movie")
+
+    def test_plain_movie_second_round_does_not_transfer_another_share(self):
+        """第一轮转了一条，第二轮即使搜到别的分享也不能再转。"""
+        sub_id = self._add_plain_movie()
+        cand = {"signature": "quark:lr1", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/lr1",
+                "raw_title": "龙餐馆 1080p", "quality": "1080p", "coverage": [], "file_count": 1, "probed": True}
+        other = dict(cand, signature="quark:lr2", share_url="https://pan.quark.cn/s/lr2",
+                     raw_title="欢迎来龙餐馆 1080p")
+        saved = []
+
+        def fake_save(drive, item, title, cfg):
+            saved.append(item["signature"])
+            with closing(core.db_connect()) as db:
+                db.execute("""INSERT OR IGNORE INTO subscription_files(subscription_id,location,drive,path,name,season,episode,size_bytes)
+                              VALUES (?,'cloud','quark',?,'龙餐馆.mp4',1,0,123)""",
+                           (sub_id, f"/快影自动追剧/龙餐馆/{item['signature']}.mp4"))
+            return {"drive": drive, "folder": "/快影自动追剧/龙餐馆"}
+
+        import library
+        with closing(core.db_connect()) as db:
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        with mock.patch.object(core, "aggregate_search", return_value=([dict(cand)], {})), \
+             mock.patch.object(core, "save_to_drive", side_effect=fake_save), \
+             mock.patch.object(library, "sync", return_value={"cloud": 1, "unit": "部"}):
+            core.run_subscription(row, core.load_config())
+        self.assertEqual(saved, ["quark:lr1"])
+        with closing(core.db_connect()) as db:
+            row2 = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        with mock.patch.object(core, "aggregate_search", return_value=([dict(other)], {})), \
+             mock.patch.object(core, "save_to_drive", side_effect=fake_save), \
+             mock.patch.object(library, "sync", return_value={"cloud": 1, "unit": "部"}):
+            res2 = core.run_subscription(row2, core.load_config())
+        self.assertEqual(res2["saved"], 0)
+        self.assertEqual(saved, ["quark:lr1"], "第二轮不能再转别的分享")
+
+
 if __name__ == "__main__":
     unittest.main()
