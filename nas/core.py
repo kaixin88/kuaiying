@@ -26,7 +26,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.53"
+VERSION = "1.0.54"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -3853,6 +3853,13 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 continue
             open_ended = not coverage or any(int(part.get("end") or 0) >= 999 for part in coverage)
             if open_ended:
+                if eff_total > 0 and not is_movie:
+                    # 1.0.54：总集数已知，却拿不到任何真实集号、文件数还明显不够（如《云初令》里只有 3 个文件的
+                    # 「4K 长期每日更新·效果展示视频」杂包）——直接跳过，别浪费转存还把目录搞乱。
+                    fc = int(item.get("file_count") or 0)
+                    if 0 < fc < int(eff_total):
+                        skipped += 1
+                        continue
                 if unlabeled_count >= MAX_UNLABELED_PER_ROUND:
                     continue  # 没有集数/标成“全集”的候选每轮只提交一条，避免重复转存刷屏
                 # 未知总集数且本剧已入库过集数、且历史已转存过无集数/“全集”包时：
@@ -3945,11 +3952,13 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
                 db.commit()
                 saved += 1
                 consecutive_failures = 0
+                folder_now = str(transfer.get("folder") or "")
                 existing_tr_job = db.execute(
-                    "SELECT id FROM transfer_jobs WHERE subscription_id=? AND action='transfer' ORDER BY id DESC LIMIT 1",
-                    (sub_id,),
-                ).fetchone()
-                if existing_tr_job:
+                    "SELECT id,remote_folder FROM transfer_jobs WHERE subscription_id=? AND action='transfer' "
+                    "ORDER BY id DESC LIMIT 1", (sub_id,)).fetchone()
+                # 1.0.54：同一部剧的两次转存如果落到不同目录（如 1080p 目录 + 4K 目录），必须各自留任务记录；
+                # 以前复用同一条任务并覆盖 remote_folder，导致旧目录从「本剧云端目录」清单里消失、已入库集数被清零。
+                if existing_tr_job and str(existing_tr_job["remote_folder"] or "") in ("", folder_now):
                     job_id = int(existing_tr_job["id"])
                 else:
                     job_id = create_transfer_job(
@@ -4058,7 +4067,8 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         record_activity(db, f"{title}：{summary}；{skipped_unprobed} 条候选未能确认真实集数，"
                              f"本轮先跳过（避免重复转存同一范围，下一轮再试）")
     else:
-        record_activity(db, f"{title}：找到 {len(active)} 条可用片源，但没有命中当前清晰度设置")
+        # 1.0.54：清晰度只是偏好后，这里不再代表「没命中清晰度」——而是候选都已在队列/已转存过或暂不满足转存条件。
+        record_activity(db, f"{title}：找到 {len(active)} 条可用片源，暂无新的可转存片源（已转存过或等待更新）")
     # 1.0.50：云端模式本轮转存了但还没收齐、库里还有没试过的候选 → 90 秒后自动补跑一轮，
     # 不用等下一个巡检周期（之前只有本地下载结束会触发补齐）。
     if saved and not is_movie and not local_mode and not covered_all:

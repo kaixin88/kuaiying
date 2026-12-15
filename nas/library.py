@@ -77,6 +77,8 @@ def _scan_cloud(sub: dict, cfg: dict, client: QuarkClient) -> tuple[list[dict], 
     root = str(cfg.get("save_root") or "/快影自动追剧").strip("/")
     found, all_dirs, junk, ok, unknown = [], [], [], True, []
     paths = [(f"/{root}/" + core.safe_filename(sub["title"] + " " + quality), quality) for quality in qualities]
+    # 1.0.54：未标清晰度/回退清晰度的转存目录名可能只有剧名（没有「 1080p」后缀），也要纳入扫描。
+    paths.append((f"/{root}/" + core.safe_filename(str(sub["title"])), qualities[0] if qualities else ""))
     paths += _job_cloud_paths(sub, "quark")
     for path, quality in dict.fromkeys(paths):
         fid = _find_folder(client, path)
@@ -243,6 +245,8 @@ def _scan_cloud_baidu(sub: dict, cfg: dict, client) -> tuple[list[dict], list[di
         folder_name = re.sub(r'[\\/:*?"<>|]+', " ", f"{sub['title']} {quality}").strip()
         path = f"/{root}/{folder_name}"
         paths.append((path, quality))
+    bare = re.sub(r'[\\/:*?"<>|]+', " ", str(sub["title"])).strip()
+    paths.append((f"/{root}/{bare}", qualities[0] if qualities else ""))
     paths += _job_cloud_paths(sub, "baidu")
     for path, quality in dict.fromkeys(paths):
         try:
