@@ -27,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.60"
+VERSION = "1.0.61"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -2430,6 +2430,38 @@ def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -
             real_coverage = []
     raw_owned = spec.get("owned") or []
     if not raw_owned or is_movie:
+        # 1.0.61：首轮本地下载/空 owned 时也要做「同一分享内同一集多套命名/多清晰度只留一份」，
+        # 否则 01.mp4 和 cunk.on.cinema.s01e01.mkv 会被同时下载（实测《扯淡电影史》重复 6 集）。
+        if not is_movie:
+            pre_qualities = list(spec.get("qualities") or [])
+            if pre_qualities and total_media > 1:
+                groups0: dict[tuple[int, int, str], list[dict]] = {}
+                preserved0: list[dict] = []
+                for item in working:
+                    rel0 = str(item.get("relative") or "")
+                    name0 = str(item.get("name") or Path(rel0).name)
+                    ext0 = Path(name0).suffix.lower()
+                    ep0 = maintenance._episode(name0)
+                    if ext0 in maintenance.MEDIA_EXTS and ep0:
+                        s0 = ep0[0] if ep0[2] else (maintenance._season_hint(rel0) or sub_season or ep0[0])
+                        groups0.setdefault((int(s0), int(ep0[1]), maintenance._part(name0)), []).append(item)
+                    else:
+                        preserved0.append(item)
+                for its in groups0.values():
+                    if len(its) == 1:
+                        preserved0.append(its[0]); continue
+                    def _rank0(it0: dict) -> tuple[int, int, int, str]:
+                        q0 = quality_of(str(it0.get("relative") or ""))
+                        if q0 in pre_qualities:
+                            return 0, pre_qualities.index(q0), 0, str(it0.get("relative") or "")
+                        if not q0:
+                            return 1, 0, 0, str(it0.get("relative") or "")
+                        return 2, quality_distance({"quality": q0}, pre_qualities), 0, str(it0.get("relative") or "")
+                    its.sort(key=_rank0)
+                    preserved0.append(its[0])
+                working = preserved0
+                total_media = sum(1 for x in working
+                                  if Path(str(x.get("name") or x.get("relative") or "")).suffix.lower() in maintenance.MEDIA_EXTS)
         return working, {"all_owned": False, "no_valid_episodes": False, "skipped_media": 0,
                          "real_coverage": real_coverage, "media_count": total_media}
     owned_set: set[tuple[int, int, str]] = set()
