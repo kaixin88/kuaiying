@@ -228,7 +228,9 @@ class AiControlTests(ReportFixesBase):
 
     def test_fill_episode_totals_runs_in_background_path(self):
         sub_id = core.add_subscription("测试剧", douban_id="12345")
-        with mock.patch.object(core, "douban_episode_total", return_value=24) as fetch:
+        # 1.0.56：补集数走 douban_identify（同时确认电影/剧集），这里模拟豆瓣返回「剧集 24 集」。
+        with mock.patch.object(core, "douban_identify",
+                               return_value={"douban_id": "12345", "kind": "tv", "episode_total": 24}) as fetch:
             core.fill_episode_totals()
         self.assertEqual(fetch.call_count, 1)
         db = core.db_connect()

@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+from collections import Counter
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.55"
+VERSION = "1.0.56"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -1174,26 +1175,180 @@ def add_subscription(title: str, qualities: list[str] | None = None, target_driv
 
 
 def _douban_id_by_title(title: str) -> str:
-    """按剧名反查豆瓣 ID：AI/MCP 或纯片名添加的追剧没有 douban_id，靠这一步补上。"""
-    title = str(title or "").strip()
-    if not title:
-        return ""
+    """按剧名反查豆瓣 ID（只要剧集）。保留给老调用方，内部走 douban_identify。"""
+    info = douban_identify(title)
+    return str(info.get("douban_id") or "") if str(info.get("kind") or "") == "tv" else ""
+
+
+_DOUBAN_IDENT_CACHE: dict[str, tuple[float, dict]] = {}
+_DOUBAN_IDENT_LOCK = threading.Lock()
+
+
+def douban_identify(title: str, ttl: int = 6 * 3600) -> dict:
+    """按片名识别「豆瓣 ID + 是电影还是剧集 + 总集数」。
+
+    1.0.56：以前纯片名添加时只按「剧集」反查，电影一律被排除 → 《欢迎来龙餐馆》既拿不到
+    media_type 也拿不到集数，被当成「没有集数的剧集」，每轮换一条分享重复转存。
+    现在：同名优先剧集，其次电影；命中后查详情确认类型与 episodes_count（电影为 0）。
+    返回 {"douban_id": str, "kind": "tv"|"movie"|"", "episode_total": int, "title": str, "year": str}
+    """
+    key = title_fold(title) or str(title or "").strip().lower()
+    if not key:
+        return {}
+    now = time.time()
+    with _DOUBAN_IDENT_LOCK:
+        hit = _DOUBAN_IDENT_CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return dict(hit[1])
+        if len(_DOUBAN_IDENT_CACHE) > 800:
+            for old_key in [k for k, v in _DOUBAN_IDENT_CACHE.items() if now - v[0] > ttl]:
+                _DOUBAN_IDENT_CACHE.pop(old_key, None)
     try:
-        rows = douban_search(title, limit=10)
+        rows = douban_search(title, limit=12)
     except Exception:
-        return ""
-    folded = title_fold(title)
-    # 先要片名一致的剧集，其次才退回第一条剧集；电影条目直接排除（电影没有「总集数」概念）。
-    exact, loose = "", ""
+        rows = []
+    exact_tv = exact_movie = loose_tv = loose_movie = None
     for row in rows:
-        if str(row.get("kind") or "") != "tv":
+        kind = str(row.get("kind") or "")
+        if kind not in ("tv", "movie"):
             continue
-        if not loose:
-            loose = str(row.get("id") or "")
-        if folded and title_fold(str(row.get("title") or "")) == folded:
-            exact = str(row.get("id") or "")
-            break
-    return exact or loose
+        same = bool(key) and title_fold(str(row.get("title") or "")) == key
+        if kind == "tv":
+            if same and exact_tv is None:
+                exact_tv = row
+            elif loose_tv is None:
+                loose_tv = row
+        else:
+            if same and exact_movie is None:
+                exact_movie = row
+            elif loose_movie is None:
+                loose_movie = row
+    pick = exact_tv or exact_movie or loose_tv or loose_movie
+    info: dict = {}
+    if pick:
+        douban_id = str(pick.get("id") or "")
+        kind = str(pick.get("kind") or "")
+        total = 0
+        if douban_id:
+            try:
+                total = douban_episode_total(douban_id)
+            except Exception:
+                total = 0
+            detected = _DOUBAN_KIND_CACHE.get(douban_id) or ""
+            if detected:
+                kind = detected
+        if total:
+            kind = "tv"
+        info = {"douban_id": douban_id, "kind": kind, "episode_total": int(total),
+                "title": str(pick.get("title") or ""), "year": str(pick.get("year") or "")}
+    with _DOUBAN_IDENT_LOCK:
+        _DOUBAN_IDENT_CACHE[key] = (now, dict(info))
+    return info
+
+
+_MOVIE_WORDS = re.compile(r"电影|剧场版|院线|蓝光|BluRay|BDrip|WEB-DL|片长|完整版", re.I)
+_TV_WORDS = re.compile(r"电视剧|连续剧|剧集|全\s*\d+\s*集|共\s*\d+\s*集|更新(?:至|到)?\s*\d+\s*[集话期]|"
+                       r"第\s*\d+\s*季|S\d{1,2}(?![0-9])|EP?\d{1,3}(?![0-9])|集全|全\s*\d+\s*期", re.I)
+
+
+def infer_identity_from_candidates(title: str, candidates: list[dict]) -> dict:
+    """豆瓣查不到时，用搜到的片源自己判断「电影还是剧集 + 大概多少集」（1.0.56）。
+
+    依据：候选标题里的「全N集/共N集/更新至N集/第N季/S01E01/EP01」是剧集特征；
+    全部候选都是单文件、没有任何集号或集数词、且标题带电影词（电影/剧场版/蓝光/片长）→ 电影。
+    宁可判不准也不硬猜：证据不足时返回空 dict，交给后续巡检再试。
+    """
+    if not candidates:
+        return {}
+    total_votes: list[int] = []
+    tv_hits = movie_hits = 0
+    episode_hits = 0
+    for item in candidates:
+        raw = str(item.get("raw_title") or item.get("note") or "")
+        if not raw:
+            continue
+        if _TV_WORDS.search(raw):
+            tv_hits += 1
+        if _MOVIE_WORDS.search(raw):
+            movie_hits += 1
+        cov = item.get("coverage") or []
+        try:
+            ends = [int(p.get("end") or 0) for p in cov if 0 < int(p.get("end") or 0) < 999]
+        except Exception:
+            ends = []
+        if ends and max(ends) >= 2:
+            episode_hits += 1
+        for pattern in (r"全\s*(\d{1,3})\s*[集话期]", r"共\s*(\d{1,3})\s*[集话期]",
+                        r"更新(?:至|到)\s*(?:第\s*)?(\d{1,3})\s*[集话期]"):
+            for m in re.finditer(pattern, raw):
+                number = int(m.group(1))
+                if 0 < number < 999:
+                    total_votes.append(number)
+    # 只有「至少两条候选报同一个总集数」才采信：单条标题里的数字很可能是引流虚标（如「全337集」），
+    # 采信它会把总集数带歪、进而把别的剧当缺集反复转存。
+    total = 0
+    if len(total_votes) >= 2:
+        counted = Counter(total_votes).most_common(1)[0]
+        if counted[1] >= 2:
+            total = int(counted[0])
+    if total:
+        return {"kind": "tv", "episode_total": total, "source": "candidates"}
+    if tv_hits or episode_hits:
+        return {"kind": "tv", "episode_total": 0, "source": "candidates"}
+    if movie_hits >= 2 and not total_votes:
+        return {"kind": "movie", "episode_total": 0, "source": "candidates"}
+    return {}
+
+
+def ensure_subscription_identity(db: sqlite3.Connection, sub_id: int) -> dict:
+    """确保追剧条目的「类型 + 总集数」已识别：查豆瓣补 media_type / episode_total / douban_id。
+
+    1.0.56：纯片名、AI、MCP 添加的条目以前要等后台 fill_episode_totals 才补，且电影永远补不到；
+    现在第一次巡检前先识别一次，电影立刻按电影处理，剧集拿到集数后直接按缺集判断。
+    """
+    row = db.execute("SELECT id,title,douban_id,media_type,episode_total FROM subscriptions WHERE id=?",
+                     (int(sub_id),)).fetchone()
+    if not row:
+        return {}
+    media_type = str(row["media_type"] or "").strip().lower()
+    total = int(row["episode_total"] or 0)
+    if media_type == "movie" or total > 0:
+        return {"kind": media_type or "tv", "episode_total": total,
+                "douban_id": str(row["douban_id"] or "")}
+    douban_id = str(row["douban_id"] or "").strip()
+    info = douban_identify(str(row["title"] or ""))
+    if not douban_id and info.get("douban_id"):
+        douban_id = str(info["douban_id"])
+    kind = str(info.get("kind") or "")
+    new_total = int(info.get("episode_total") or 0)
+    if not kind and douban_id:
+        try:
+            new_total = douban_episode_total(douban_id) or new_total
+        except Exception:
+            pass
+        kind = _DOUBAN_KIND_CACHE.get(douban_id) or ""
+        if new_total:
+            kind = "tv"
+    fields, values = [], []
+    if douban_id and douban_id != str(row["douban_id"] or ""):
+        fields.append("douban_id=?")
+        values.append(douban_id)
+    if new_total and new_total != total:
+        fields.append("episode_total=?")
+        values.append(new_total)
+    if kind in ("tv", "movie") and kind != media_type:
+        fields.append("media_type=?")
+        values.append(kind)
+    if fields:
+        fields.append("total_checked_at=CURRENT_TIMESTAMP")
+        values.append(int(sub_id))
+        db.execute(f"UPDATE subscriptions SET {', '.join(fields)} WHERE id=?", values)
+        db.commit()
+        if kind == "movie":
+            record_activity(db, f"{row['title']}：豆瓣识别为电影，按单片处理（不再按缺集追更）")
+        elif new_total:
+            record_activity(db, f"{row['title']}：豆瓣识别为剧集，共 {new_total} 集")
+    return {"kind": kind or media_type, "episode_total": new_total or total, "douban_id": douban_id}
 
 
 def fill_episode_totals(limit: int = 5) -> None:
@@ -1207,19 +1362,21 @@ def fill_episode_totals(limit: int = 5) -> None:
     db = db_connect()
     try:
         rows = db.execute("SELECT id,douban_id,media_type,title FROM subscriptions "
-                          "WHERE episode_total=0 AND media_type<>'movie' "
+                          "WHERE episode_total=0 AND media_type NOT IN ('movie','tv') "
                           "ORDER BY total_checked_at='' DESC, total_checked_at ASC, id DESC LIMIT ?",
                           (int(limit),)).fetchall()
         for row in rows:
-            douban_id = str(row["douban_id"] or "").strip()
             try:
-                if not douban_id:
-                    douban_id = _douban_id_by_title(str(row["title"] or ""))
-                    if douban_id:
-                        db.execute("UPDATE subscriptions SET douban_id=? WHERE id=?",
-                                   (douban_id, int(row["id"])))
-                        db.commit()
-                total = douban_episode_total(douban_id) if douban_id else 0
+                info = douban_identify(str(row["title"] or ""))
+                douban_id = str(row["douban_id"] or "").strip() or str(info.get("douban_id") or "")
+                total = int(info.get("episode_total") or 0)
+                kind = str(info.get("kind") or "")
+                if douban_id and douban_id != str(row["douban_id"] or ""):
+                    db.execute("UPDATE subscriptions SET douban_id=? WHERE id=?", (douban_id, int(row["id"])))
+                    db.commit()
+                if not total and douban_id:
+                    total = douban_episode_total(douban_id) or 0
+                    kind = kind or _DOUBAN_KIND_CACHE.get(douban_id) or ""
             except Exception:
                 db.execute("UPDATE subscriptions SET total_checked_at=CURRENT_TIMESTAMP WHERE id=?",
                            (int(row["id"]),))
@@ -1230,7 +1387,7 @@ def fill_episode_totals(limit: int = 5) -> None:
                            "total_checked_at=CURRENT_TIMESTAMP WHERE id=?",
                            (total, int(row["id"])))
                 db.commit()
-            elif not row["media_type"] and _DOUBAN_KIND_CACHE.get(douban_id) == "movie":
+            elif kind == "movie":
                 db.execute("UPDATE subscriptions SET media_type='movie',"
                            "total_checked_at=CURRENT_TIMESTAMP WHERE id=?", (int(row["id"]),))
                 db.commit()
@@ -3593,6 +3750,14 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     db = db_connect()
     title = row["title"]
     sub_id = int(row["id"])
+    # 1.0.56：先用豆瓣确认「电影还是剧集 + 总集数」，再决定按电影还是按缺集追更。
+    try:
+        ensure_subscription_identity(db, sub_id)
+    except Exception as exc:
+        log(f"识别影片类型失败：{exc}")
+    fresh = db.execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+    if fresh:
+        row = fresh
     is_movie = is_movie_subscription(row)
     sub_cfg = dict(cfg)
     authorized = authorized_source_drives()
@@ -3745,6 +3910,22 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
             max_end = max(ends or [0])
             return max_end > int(eff_total) + max(3, int(eff_total) // 5)
         active = [r for r in active if not _coverage_far_exceeds_total(r)]
+        if not eff_total and not is_movie:
+            # 1.0.56：豆瓣没给出类型/集数时，用这一轮搜到的片源自己判断（标题里的「全24集/更新至15集/第2季」
+            # 和真实覆盖范围都算证据），免得电影被当成「没有集数的剧集」每轮换分享重复转存。
+            guess = infer_identity_from_candidates(title, active or candidates)
+            if guess.get("kind") == "movie":
+                is_movie = True
+                db.execute("UPDATE subscriptions SET media_type='movie',total_checked_at=CURRENT_TIMESTAMP WHERE id=?",
+                           (sub_id,))
+                db.commit()
+                record_activity(db, f"{title}：片源特征判断为电影，按单片处理")
+            elif guess.get("episode_total"):
+                eff_total = int(guess["episode_total"])
+                db.execute("UPDATE subscriptions SET episode_total=?,media_type='tv',"
+                           "total_checked_at=CURRENT_TIMESTAMP WHERE id=?", (eff_total, sub_id))
+                db.commit()
+                record_activity(db, f"{title}：按片源标题判断共 {eff_total} 集")
         all_uncovered = [r for r in active if not _already_covered(r, owned, eff_total, sub_season)]
         skipped = len(active) - len(all_uncovered)
         # 1.0.52：勾选的清晰度只是偏好——不再剔除未勾选清晰度（含更高码率/4K）的候选，只把它们排在后面。

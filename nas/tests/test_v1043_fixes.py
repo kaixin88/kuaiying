@@ -115,6 +115,7 @@ class RoundGuardTests(unittest.TestCase):
             return {"drive": drive, "share_url": "", "passcode": "", "folder": "/快影自动追剧/开端 1080p"}
 
         with mock.patch.object(core, "authorized_source_drives", return_value=["quark"]), \
+             mock.patch.object(core, "ensure_subscription_identity", return_value={}), \
              mock.patch.object(core, "aggregate_search", return_value=candidates), \
              mock.patch.object(core, "save_to_drive", side_effect=fake_save), \
              mock.patch("library.sync", return_value={"cloud": 0, "unit": "集"}):
