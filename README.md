@@ -243,7 +243,7 @@ AI 推断的集号仅作建议，不参与自动删除或已拥有集数统计�
 - [nas/MAINTAIN.md](nas/MAINTAIN.md)：开发维护、数据模型和 API
 - [LICENSE](LICENSE)：原创代码 MIT；第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
-1.0.29 的代码修改与验证范围见 [优化升级说明.md](优化升级说明.md)。本次验证使用临时数据库、临时文件和模拟网盘；Docker 与真实 NAS/网盘验收需在对应环境执行。CI 已改为全量测试、Python 3.10/3.11/3.14 和 Docker 默认挂载烟测。
+本次验证使用临时数据库、临时文件和模拟网盘；Docker 与真实 NAS/网盘验收需在对应环境执行。CI 为全量测试，覆盖 Python 3.10/3.11/3.14 与 Docker 默认挂载烟测。
 
 
 

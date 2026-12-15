@@ -486,7 +486,7 @@ python -m unittest discover -s tests -q
 
 Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同一命令。
 
-当前测试使用 discover 运行全部模块；报告整改新增覆盖见 `tests/test_review_upgrade.py`，验证数量和限制见 [优化升级说明](../优化升级说明.md)。
+当前测试使用 discover 运行全部模块；报告整改新增覆盖见 `tests/test_review_upgrade.py`。
 
 | 文件 | 覆盖 |
 | --- | --- |
