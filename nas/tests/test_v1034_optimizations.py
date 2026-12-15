@@ -65,7 +65,7 @@ class QualitySelectionTests(V1034Base):
         self.assertEqual(core.DEFAULT_CONFIG["qualities"], ["1080p"])
         self.assertEqual(core.load_config()["qualities"], ["1080p"])
 
-    def test_pansou_aggregate_excludes_unselected_4k_and_dual_packs(self):
+    def test_pansou_aggregate_keeps_other_qualities_but_ranks_preferred_first(self):
         cfg = dict(core.load_config(), qualities=["1080p"], source_drives=["quark"],
                    internal_search_services=["http://pansou.local"])
         pansou_rows = [
@@ -81,8 +81,10 @@ class QualitySelectionTests(V1034Base):
         ]
         with mock.patch.object(core, "search_one", return_value=pansou_rows):
             rows, meta = core.aggregate_search("测试剧", cfg, with_meta=True)
-        self.assertEqual([r["signature"] for r in rows], ["quark:1080"])
-        self.assertEqual(meta["filtered_quality"], 2)
+        # 1.0.52：清晰度只是偏好——1080p 排第一，4K/双版本包保留在后面兜底，不再被过滤掉。
+        self.assertEqual(rows[0]["signature"], "quark:1080")
+        self.assertEqual(set(r["signature"] for r in rows), {"quark:1080", "quark:4k", "quark:dual"})
+        self.assertEqual(meta["filtered_quality"], 0)
 
     def test_user_quality_order_puts_1080p_before_2160p_when_both_checked(self):
         cfg = dict(core.load_config(), qualities=["1080p", "2160p"], source_drives=["quark"],
@@ -134,25 +136,13 @@ class QualitySelectionTests(V1034Base):
             got = core.aggregate_search("蒸蒸日上", cfg)
         self.assertEqual([r["signature"] for r in got], ["kuaisou:1080", "pansou:4k"])
 
-    def test_auto_follow_never_falls_back_upward_to_4k(self):
+    def test_auto_follow_falls_back_to_other_quality_only_when_no_preferred(self):
+        """1.0.52：勾选清晰度只是偏好——只有 4K 时照常下载；有未标/偏好清晰度时仍优先它。"""
         sub_id = core.add_subscription("追剧不选4K", ["1080p"], "quark")
         row = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
-        # Case 1: Only 4K exists (e.g. 4K released episode 1 first) -> must skip, NOT transfer 4K
         only_4k = [
             {"signature": "quark:4k", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/4k",
              "passcode": "", "raw_title": "追剧不选4K 4K更至9", "quality": "2160p",
-             "coverage": [{"season": 1, "start": 1, "end": 9}]},
-        ]
-        with mock.patch.object(core, "aggregate_search", return_value=(only_4k, {"filtered_quality": 0})), \
-             mock.patch.object(core, "save_to_drive") as save:
-            res = core.run_subscription(row, core.load_config())
-        self.assertEqual(res["saved"], 0)
-        save.assert_not_called()
-
-        # Case 2: Unlabeled normal share + 4K share -> picks unlabeled, never 4K
-        mixed = only_4k + [
-            {"signature": "quark:plain", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/plain",
-             "passcode": "", "raw_title": "追剧不选4K 更新至9集", "quality": None,
              "coverage": [{"season": 1, "start": 1, "end": 9}]},
         ]
         picked = []
@@ -166,9 +156,38 @@ class QualitySelectionTests(V1034Base):
                                (sub_id, f"/s/E{ep}.mp4", f"E{ep}.mp4", ep))
             return {"drive": drive, "folder": "/快影自动追剧/追剧不选4K"}
 
-        with mock.patch.object(core, "aggregate_search", return_value=(mixed, {})), \
+        # Case 1: 只有 4K → 不再空等，直接转存 4K（否则每轮反复搜索、永远下不了）
+        with mock.patch.object(core, "aggregate_search", return_value=(only_4k, {"filtered_quality": 0})), \
              mock.patch.object(core, "save_to_drive", side_effect=fake_save):
-            res2 = core.run_subscription(row, core.load_config())
+            res = core.run_subscription(row, core.load_config())
+        self.assertEqual(res["saved"], 1)
+        self.assertEqual(picked, ["quark:4k"])
+
+        # Case 2: 4K 与未标/1080p 同时存在 → 优先未标/勾选清晰度，4K 只是靠后
+        sub2 = core.add_subscription("追剧有1080", ["1080p"], "quark")
+        row2 = core.db_connect().execute("SELECT * FROM subscriptions WHERE id=?", (sub2,)).fetchone()
+        picked.clear()
+        mixed = [
+            {"signature": "quark:4k", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/4k2",
+             "passcode": "", "raw_title": "追剧有1080 4K更至9", "quality": "2160p",
+             "coverage": [{"season": 1, "start": 1, "end": 9}]},
+            {"signature": "quark:plain", "pan_type": "quark", "share_url": "https://pan.quark.cn/s/plain",
+             "passcode": "", "raw_title": "追剧有1080 更新至9集", "quality": None,
+             "coverage": [{"season": 1, "start": 1, "end": 9}]},
+        ]
+
+        def fake_save2(drive, item, title, cfg):
+            picked.append(item["signature"])
+            with closing(core.db_connect()) as db:
+                for ep in range(1, 10):
+                    db.execute("""INSERT OR IGNORE INTO subscription_files(subscription_id,location,drive,path,name,episode)
+                                  VALUES (?,'cloud','quark',?,?,?)""",
+                               (sub2, f"/s/E{ep}.mp4", f"E{ep}.mp4", ep))
+            return {"drive": drive, "folder": "/快影自动追剧/追剧有1080"}
+
+        with mock.patch.object(core, "aggregate_search", return_value=(mixed, {})), \
+             mock.patch.object(core, "save_to_drive", side_effect=fake_save2):
+            res2 = core.run_subscription(row2, core.load_config())
         self.assertEqual(res2["saved"], 1)
         self.assertEqual(picked, ["quark:plain"])
 
@@ -538,13 +557,18 @@ class WebSearchStateDistinctionTests(V1034Base):
             r2 = self.post("/api/search/resources", {"title": "报错剧"})
         self.assertEqual(r2["search_state"], "service_error")
 
-        # 3. Only 4K existed while user only checked 1080p -> search_state == 'filtered_empty'
+        # 3. 1.0.52：只存在 4K、用户只勾 1080p 时，4K 作为兜底照常展示（不再报「已隐藏 4 条」）
         web.clear_search_state()
+        row4k = {"signature": "quark:only4k", "pan_type": "quark",
+                 "share_url": "https://pan.quark.cn/s/only4k", "passcode": "",
+                 "raw_title": "纯4K剧 2160p 更至10集", "quality": "2160p",
+                 "coverage": [{"season": 1, "start": 1, "end": 10}], "size_bytes": 0, "file_count": 10}
         with mock.patch.object(core, "aggregate_search",
-                               return_value=([], {"filtered_quality": 4, "warning": "", "errors": []})):
+                               return_value=([row4k], {"filtered_quality": 0, "warning": "", "errors": []})):
             r3 = self.post("/api/search/resources", {"title": "纯4K剧"})
-        self.assertEqual(r3["search_state"], "filtered_empty")
-        self.assertIn("隐藏 4 条", r3["resource_error"])
+        self.assertEqual(r3["search_state"], "done")
+        self.assertEqual(len(r3["results"]), 1)
+        self.assertEqual(r3["resource_error"], "")
 
 
 if __name__ == "__main__":

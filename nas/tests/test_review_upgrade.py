@@ -74,12 +74,13 @@ class SizeGateTests(UpgradeCase):
         job = {"raw_title": "Review Show 1080p 更新至9集", "subscription_id": self.sub_id}
         big = jobs._remote_size_verdict(job, {"bytes": 20 * 1024 ** 3, "episodes": 9, "files": 9})
         ok = jobs._remote_size_verdict(job, {"bytes": 9 * 1024 ** 3, "episodes": 9, "files": 9})
+        # 1.0.52：电影正常档由 4GB 收紧到 2GB（1.8GB 电影属正常，3GB 算偏大但仍可下载）
         movie_big = jobs._remote_size_verdict(
             {"raw_title": "电影 2160p"},
             {"bytes": 5 * 1024 ** 3, "episodes": 0, "files": 1})
         movie_ok = jobs._remote_size_verdict(
             {"raw_title": "电影 1080p"},
-            {"bytes": 3 * 1024 ** 3, "episodes": 0, "files": 1})
+            {"bytes": 18 * 1024 ** 3 // 10, "episodes": 0, "files": 1})
         self.assertTrue(big["oversized"])
         self.assertFalse(ok["oversized"])
         self.assertTrue(movie_big["oversized"])
@@ -110,11 +111,21 @@ class SizeGateTests(UpgradeCase):
                              (self.sub_id, candidate["signature"])).fetchone()
         self.assertEqual(row["availability"], "oversize")
 
-    def test_oversized_transfer_is_deleted_and_requeued(self):
+    def _oversize_job(self, candidate):
+        with closing(core.db_connect()) as db:
+            core.store_resources(db, self.sub_id, [candidate], False)
+        return core.create_transfer_job(candidate, "Review Show", "download", "quark",
+                                        False, str(self.root / "downloads"),
+                                        subscription_id=self.sub_id)
+
+    def test_oversized_transfer_retries_only_when_another_candidate_exists(self):
+        """1.0.52：还有别的候选时才删掉偏大的重找；否则直接下载。"""
         candidate = self.candidate(end=9)
-        job_id = core.create_transfer_job(candidate, "Review Show", "download", "quark",
-                                          False, str(self.root / "downloads"),
-                                          subscription_id=self.sub_id)
+        job_id = self._oversize_job(candidate)
+        other = dict(candidate, signature="quark:review-other",
+                     share_url="https://pan.quark.cn/s/review-other")
+        with closing(core.db_connect()) as db:
+            core.store_resources(db, self.sub_id, [other], False)
         with mock.patch.object(core, "save_to_drive",
                                return_value={"folder": "/快影自动追剧/NAS下载/Review Show"}), \
              mock.patch.object(downloads, "inspect_remote",
@@ -128,9 +139,37 @@ class SizeGateTests(UpgradeCase):
         rerun.assert_called_once()
         job = core.get_transfer_job(job_id)
         self.assertEqual(job["status"], "error")
-        self.assertIn("片源过大", job["message"])
-        self.assertIn("已删除转存", job["message"])
+        self.assertIn("片源偏大", job["message"])
+        self.assertIn("更小体积", job["message"])
 
+    def test_oversized_transfer_downloads_when_no_alternative(self):
+        """1.0.52：库里没有别的候选时，偏大的也直接接受下载（不再反复删除/重搜）。"""
+        candidate = self.candidate(end=1)
+        job_id = self._oversize_job(candidate)
+        folder = core.download_root_path() / "Review Show 1080p"
+        folder.mkdir(parents=True, exist_ok=True)
+
+        def fake_dl(drive, remote_folder, root, title, progress):
+            dest = downloads._destination(root, title)
+            (dest / "E01.mp4").write_bytes(b"payload")
+            return localfiles.save_manifest(dest, [{"id": "1", "relative": "E01.mp4", "size": 7}])
+
+        with mock.patch.object(core, "save_to_drive",
+                               return_value={"folder": "/快影自动追剧/NAS下载/Review Show"}), \
+             mock.patch.object(downloads, "inspect_remote",
+                               return_value={"bytes": 3 * 1024 ** 3, "episodes": 0, "files": 1}), \
+             mock.patch.object(downloads, "cleanup_remote") as cleanup, \
+             mock.patch.object(downloads, "download_remote", side_effect=fake_dl) as download, \
+             mock.patch.object(core, "trigger_run_now") as rerun:
+            jobs.run_job(job_id)
+        cleanup.assert_not_called()
+        download.assert_called_once()
+        rerun.assert_not_called()
+        job = core.get_transfer_job(job_id)
+        self.assertEqual(job["status"], "completed")
+        with closing(core.db_connect()) as db:
+            acts = [r["message"] for r in db.execute("SELECT message FROM activity ORDER BY id DESC LIMIT 5")]
+        self.assertTrue(any("改用偏大体积片源" in m for m in acts), acts)
 
 class OwnershipTests(UpgradeCase):
     def test_delete_and_scan_do_not_include_another_season_or_personal_prefix(self):

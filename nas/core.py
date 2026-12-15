@@ -26,7 +26,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.51"
+VERSION = "1.0.52"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -71,8 +71,9 @@ def _looks_like_tv(item: dict) -> bool:
 
 
 def candidate_size_tier(item: dict, is_movie: bool | None = None) -> int:
-    """0=正常体积，1=偏大。
-    电视剧按单集 1.5GB 以内算正常；电影按整部 4GB 以内算正常。
+    """0=正常体积，1=偏大（只是偏好：没有正常的，偏大的照样用，不会因此干等）。
+    电视剧按单集 2GB 以内算正常、电影按整部 2GB 以内算正常（1.0.52：剧集 1.5GB→2GB，电影 4GB→2GB；
+    1.8GB/集这种原本会被判「偏大」反复重找，现在直接算正常体积）。
     体积未知时不降权，避免把没标大小的好片源直接排到后面。
     """
     size = int(item.get("size_bytes") or 0)
@@ -80,9 +81,9 @@ def candidate_size_tier(item: dict, is_movie: bool | None = None) -> int:
         return 0
     movie = bool(is_movie) if is_movie is not None else not _looks_like_tv(item)
     if movie:
-        return 0 if size <= 4 * 1024 ** 3 else 1
+        return 0 if size <= 2 * 1024 ** 3 else 1
     episodes = coverage_count(item) or max(1, int(item.get("file_count") or 0))
-    return 0 if size <= int(1.5 * 1024 ** 3) * episodes else 1
+    return 0 if size <= int(2 * 1024 ** 3) * episodes else 1
 
 
 def candidate_rank_size_tier(item: dict, is_movie: bool | None = None) -> int:
@@ -106,7 +107,10 @@ def is_dual_quality(text: str) -> bool:
 
 def is_higher_unselected_quality(quality: str | None, qualities: list[str] | None,
                                  raw_title: str = "") -> bool:
-    """用户未勾选高码率（如只选 1080p 未选 4K/Remux）时，拦截更高档位及含 4K 的双版本包。"""
+    """判断片源是否高于勾选档位（如只选 1080p 时的 4K/Remux/双版本包）。
+
+    1.0.52 起只保留作判断/兼容用途，不再用于过滤候选——清晰度只是偏好，排前面而已。
+    """
     wanted = [q for q in (qualities or []) if q in QUALITY_RANK] or ["1080p"]
     best_wanted_rank = min(QUALITY_RANK[q] for q in wanted)
     if raw_title and is_dual_quality(raw_title) and best_wanted_rank > QUALITY_RANK["2160p"]:
@@ -118,14 +122,15 @@ def is_higher_unselected_quality(quality: str | None, qualities: list[str] | Non
 
 
 def preferred_quality_rank(item: dict, qualities: list[str] | None) -> tuple[int, int]:
-    """按用户所选清晰度顺序排优先级：命中项排第 0 档，无标常规片源第 1 档，向下回退第 2 档，未选高码率第 3 档。"""
+    """清晰度只是偏好（1.0.52）：勾选命中第 0 档（按勾选顺序）、无标常规片源第 1 档、其他清晰度第 2 档（按距离）。
+
+    以前「未勾选的高码率/4K」被放到第 3 档甚至直接过滤掉，只有 4K 片源时一直等不到结果；
+    现在任何清晰度都能被选中，只是排在勾选的后面。
+    """
     wanted = [q for q in (qualities or []) if q in QUALITY_RANK]
     q = str(item.get("quality") or "")
-    raw_title = str(item.get("raw_title") or "")
     if not wanted:
         return 0, QUALITY_RANK.get(q, 9)
-    if is_higher_unselected_quality(q or None, wanted, raw_title):
-        return 3, QUALITY_RANK.get(q, 9)
     if q in wanted:
         return 0, wanted.index(q)
     if not q:
@@ -139,11 +144,11 @@ def candidate_sort_key(item: dict, is_movie: bool | None = None,
     drive_penalty = 0 if (not preferred_drive or item.get("pan_type") == preferred_drive) else 1
     if preferred_qualities is not None:
         q_tier, q_order = preferred_quality_rank(item, preferred_qualities)
-        # 未勾选的高码率永远排最后；设了首选接收盘时同档优先排首选网盘。
-        unselected_penalty = 1 if q_tier == 3 else 0
         dual_penalty = 1 if is_dual_quality(str(item.get("raw_title") or "")) else 0
-        return (unselected_penalty, drive_penalty, candidate_rank_size_tier(item, is_movie), q_tier, dual_penalty,
-                q_order, source_priority(item), -coverage_end(item), -coverage_count(item),
+        # 1.0.52：勾选的清晰度只作偏好排序——先勾选档/勾选顺序，再正常体积档，其余清晰度按距离排后面，
+        # 不再把未勾选的高码率直接丢掉或判死；设了首选接收盘时同档优先排首选网盘。
+        return (drive_penalty, q_tier, candidate_rank_size_tier(item, is_movie), q_order, dual_penalty,
+                source_priority(item), -coverage_end(item), -coverage_count(item),
                 -int(item.get("file_count") or 0), -(item.get("size_bytes") or 0))
     quality = QUALITY_RANK.get(item.get("quality") or "", 9)
     # 先保证体积正常，再看清晰度/来源/覆盖：4K 单集 2GB 会让位给 1080p 单集 1GB；
@@ -154,10 +159,8 @@ def candidate_sort_key(item: dict, is_movie: bool | None = None,
 
 
 def quality_distance(item: dict, qualities: list[str]) -> int:
-    """片源清晰度和订阅设置的距离，用来在没命中时挑最接近的一条（绝不向未勾选的更高清晰度靠近）。"""
+    """片源清晰度和订阅设置的距离，用来在没命中时挑最接近的一条（1.0.52：上下都能回退，只比远近）。"""
     raw = str(item.get("quality") or "")
-    if is_higher_unselected_quality(raw or None, qualities, str(item.get("raw_title") or "")):
-        return 99
     if not raw:
         return 0
     rank = QUALITY_RANK.get(raw, 9)
@@ -1398,8 +1401,16 @@ def task_key(candidate: dict, title: str, action: str, drive: str, root: str, su
 
 
 def content_version(candidate: dict) -> str:
-    parts = [candidate.get("coverage") or coverage_of(candidate.get("raw_title") or ""),
-             int(candidate.get("file_count") or 0), candidate.get("files") or []]
+    """资源「内容是否变了」的指纹。
+
+    1.0.52 修复死循环：任务流程用 {coverage, file_count=0} 算指纹，巡检用 {coverage, file_count=11} 算指纹，
+    同一条片源两处指纹不同 → 被当成「内容变了」把 oversize 标记冲掉 → 同一条偏大片源被无限重转。
+    现在有真实覆盖时只看覆盖；没有覆盖（电影/单集）才看文件数。
+    """
+    coverage = candidate.get("coverage") or coverage_of(candidate.get("raw_title") or "")
+    parts = [coverage, candidate.get("files") or []]
+    if not coverage:
+        parts.append(int(candidate.get("file_count") or 0))
     return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -1881,6 +1892,36 @@ def release_subscription_resource(subscription_id: int, share_url: str) -> None:
         log(f"撤销资源处理标记失败：{exc}")
 
 
+# 1.0.52：体积只是偏好。转存后实测「偏大」时：只有在库里还有别的可用候选、且这部剧的偏大重试没超预算时，
+# 才删除重找；否则直接接受这条偏大的片源继续下载，避免「找不到小的就反复转存-删除-再搜索」。
+OVERSIZE_RETRY_LIMIT = 2
+
+
+def oversize_alternatives_left(sub_id: int, share_url: str) -> bool:
+    """当前这条片源之外，库里是否还有别的 active 候选（没被标成超大盘）。"""
+    try:
+        target = normalize_share_url(share_url)
+        with closing(db_connect()) as db:
+            rows = db.execute(
+                "SELECT share_url FROM resources WHERE subscription_id=? AND availability='active'",
+                (int(sub_id),)).fetchall()
+            return any(normalize_share_url(r["share_url"]) != target for r in rows)
+    except Exception:
+        return False
+
+
+def oversize_retry_budget_left(sub_id: int) -> bool:
+    """同一部剧被实测为偏大而回退重找的次数限制（按已标记为 oversize 的资源数算）。"""
+    try:
+        with closing(db_connect()) as db:
+            row = db.execute(
+                "SELECT COUNT(*) c FROM resources WHERE subscription_id=? AND availability='oversize'",
+                (int(sub_id),)).fetchone()
+            return int(row["c"] or 0) < OVERSIZE_RETRY_LIMIT
+    except Exception:
+        return False
+
+
 def mark_resource_oversize(subscription_id: int, share_url: str) -> None:
     """转存后实测超大盘：标记降权，后续巡检不再反复转存同一条。"""
     if not subscription_id or not share_url:
@@ -2154,22 +2195,8 @@ def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -
                         "real_coverage": [], "media_count": 0}
         working = non_extra
 
-    qualities = list(spec.get("qualities") or [])
-    if qualities:
-        allowed_q = [
-            x for x in working
-            if not is_higher_unselected_quality(quality_of(str(x.get("relative") or "")), qualities)
-        ]
-        allowed_q_media = [
-            x for x in allowed_q
-            if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
-        ]
-        if allowed_q_media:
-            working = allowed_q
-        elif orig_media:
-            # 整包都是未勾选的高码率（如标题没写 4K、目录内全是 4K 视频）：直接判定无可用正片，绝不偷下 4K。
-            return [], {"all_owned": False, "no_valid_episodes": True, "skipped_media": 0,
-                        "real_coverage": [], "media_count": 0}
+    # 1.0.52：清晰度只是偏好，不再在这里按勾选清晰度剔除文件，也不再把「整包 4K」判成无有效正片——
+    # 以前只有 4K 片源时会永远空转；现在它照常探真实覆盖，选片时排在勾选清晰度后面而已。
 
     sub_season = spec.get("sub_season")
     sub_season = int(sub_season) if sub_season else None
@@ -2247,6 +2274,37 @@ def filter_share_entries(entries: list[dict], filter_spec: dict | None = None) -
             # 已有旧集落盘的增量轮次：跳过无集号的海报/说明文本/引流图，避免每更一集重复转存下载。
             continue
         needed.append(item)
+    qualities = list(spec.get("qualities") or [])
+    if qualities:
+        # 1.0.52：同一分享里同一集常有 1080p 与 4K 两套文件——只留一份，按勾选偏好挑（没有勾选的才用其他清晰度），
+        # 避免把两套同一集一起转存造成重复文件。
+        groups: dict[tuple[int, int, str], list[dict]] = {}
+        preserved: list[dict] = []
+        for item in needed:
+            rel = str(item.get("relative") or "")
+            name = str(item.get("name") or Path(rel).name)
+            ext = Path(name).suffix.lower()
+            ep = maintenance._episode(name)
+            if ext in maintenance.MEDIA_EXTS and ep:
+                s = ep[0] if ep[2] else (maintenance._season_hint(rel) or default_season or ep[0])
+                groups.setdefault((int(s), int(ep[1]), maintenance._part(name)), []).append(item)
+            else:
+                preserved.append(item)
+        chosen_ids: set[int] = {id(x) for x in preserved}
+        for items in groups.values():
+            if len(items) == 1:
+                chosen_ids.add(id(items[0]))
+                continue
+            def _pref_rank(it: dict) -> tuple[int, int]:
+                q = quality_of(str(it.get("relative") or ""))
+                if q in qualities:
+                    return 0, qualities.index(q)
+                if not q:
+                    return 1, 0
+                return 2, quality_distance({"quality": q}, qualities)
+            items_sorted = sorted(items, key=lambda it: (_pref_rank(it), str(it.get("relative") or "")))
+            chosen_ids.add(id(items_sorted[0]))
+        needed = [x for x in needed if id(x) in chosen_ids]
     needed_media = [
         x for x in needed
         if Path(str(x.get("name") or Path(x["relative"]).name)).suffix.lower() in maintenance.MEDIA_EXTS
@@ -2990,10 +3048,8 @@ def fast_search(title: str, cfg: dict, douban_id: str = "") -> list[dict]:
     for row in kuaisou.search(title, douban_id, cfg):
         if row["pan_type"] not in cfg["source_drives"]:
             continue
-        if is_higher_unselected_quality(row.get("quality"), wanted, str(row.get("raw_title") or "")):
-            continue
-        if not row.get("quality") or row.get("quality") in wanted:
-            rows.append(row)
+        # 1.0.52：清晰度只参与排序，不再丢行。
+        rows.append(row)
     preferred_drive = str(cfg.get("target_drive") or "")
     rows = dedupe_candidates(rows, preferred_drive, wanted)
     rows.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted, preferred_drive=preferred_drive))
@@ -3004,7 +3060,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
                      include_fast: bool = True):
     """先查内部片源 Provider，再查 Pansou 聚合；失败或空结果自动降级。
 
-    确定性去重永远先跑；未勾选的高码率（如 4K/Remux）严格剔除，绝不排到前面或误选；
+    确定性去重永远先跑；1.0.52 起勾选清晰度只是偏好排序（勾选的在前、其他清晰度在后，不会再被丢掉）；
     可选 AI 清洗只在配置了接口后做软过滤。
     """
     cfg = dict(cfg, _deadline=min(float(cfg.get("_deadline") or float("inf")), time.monotonic() + SEARCH_BUDGET))
@@ -3020,9 +3076,7 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             for row in kuaisou.search(title, douban_id, cfg):
                 if row["pan_type"] not in cfg["source_drives"]:
                     continue
-                if is_higher_unselected_quality(row.get("quality"), wanted_qualities, str(row.get("raw_title") or "")):
-                    filtered_higher_sigs.add(row["signature"])
-                    continue
+                # 1.0.52：勾选清晰度只是偏好，不再丢弃未勾选清晰度/高码率的结果。
                 found.setdefault(row["signature"], row)
                 kuaisou_count += 1
         except Exception as exc:
@@ -3057,9 +3111,6 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
             for row in rows:
                 if row["pan_type"] not in cfg["source_drives"]:
                     continue
-                if is_higher_unselected_quality(row.get("quality"), wanted_qualities, str(row.get("raw_title") or "")):
-                    filtered_higher_sigs.add(row["signature"])
-                    continue
                 found.setdefault(row["signature"], row)
             available = {r.get("quality") for r in found.values() if r["pan_type"] in cfg["source_drives"]}
             # 快搜开启时始终补查 Pansou，避免快搜只有一两条就提前截断。
@@ -3086,7 +3137,8 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
     before = len(merged)
     merged = dedupe_candidates(merged, str(cfg.get("target_drive") or ""), wanted_qualities)
     meta = {"dedupe_before": before, "dedupe_removed": before - len(merged),
-            "filtered_quality": len(filtered_higher_sigs),
+            # 1.0.52：清晰度不再被过滤（只排序），保留字段兼容老前端。
+            "filtered_quality": 0,
             "kuaisou": {"used": kuaisou_count, "error": kuaisou_error},
             "warning": warning,
             "errors": list(dict.fromkeys(
@@ -3225,6 +3277,10 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
                 "coverage": json.loads(previous["coverage_json"] or "[]"), "file_count": previous["file_count"]})
             if old_version != version:
                 db.execute("UPDATE resources SET transferred_at=NULL WHERE id=?", (previous["id"],))
+                # 1.0.52：搜索结果带回来的标题元数据（未实探）不算「内容变了」——
+                # 否则同一条偏大片源每轮都被重新激活，转存→删除→重搜无限循环。只有实探到内容变化才解除 oversize。
+                if previous["availability"] == "oversize" and not item.get("probed"):
+                    availability = "oversize"
             elif previous["availability"] == "oversize":
                 # 转存后实测超大盘的资源，内容没变就继续保持降权，别每小时重复转存一遍。
                 availability = "oversize"
@@ -3619,18 +3675,16 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
         _merge_owned(owned, _owned_episodes(db, sub_id, location))
         all_uncovered = [r for r in active if not _already_covered(r, owned, eff_total, sub_season)]
         skipped = len(active) - len(all_uncovered)
-        # 严禁向用户未勾选的更高清晰度（如只选 1080p 时的 4K / Remux）回退。
-        uncovered = [r for r in all_uncovered
-                     if not is_higher_unselected_quality(r.get("quality"), sub_cfg["qualities"],
-                                                         str(r.get("raw_title") or ""))]
-        skipped_higher_quality = len(all_uncovered) - len(uncovered) + int(search_meta.get("filtered_quality") or 0)
+        # 1.0.52：勾选的清晰度只是偏好——不再剔除未勾选清晰度（含更高码率/4K）的候选，只把它们排在后面。
+        uncovered = list(all_uncovered)
+        skipped_higher_quality = 0
         last_uncovered = len(uncovered)
         if not uncovered:
-            break  # 本轮可用片源都已被待下载任务/已入库覆盖（或仅有未选的高码率），不用重复搜
+            break  # 本轮可用片源都已被待下载任务/已入库覆盖，不用重复搜
         pool = [r for r in uncovered if r.get("quality") in sub_cfg["qualities"]]
         fallback = False
         if not pool and uncovered:
-            # 一条都没命中设置清晰度时，只允许退回未标清晰度常规片源或更低档清晰度（如 720p），绝不向上选 4K。
+            # 一条都没命中勾选清晰度：不再空等下一轮，直接按清晰度距离挑最接近的（能下就下）。
             pool = list(uncovered)
             fallback = True
 
@@ -3923,17 +3977,13 @@ def run_subscription(row: sqlite3.Row | dict, cfg: dict, require_auth: bool = Fa
     elif not active:
         if search_meta.get("warning") or search_meta.get("errors"):
             record_activity(db, f"{title}：搜片服务暂未就绪或响应超时，尚未完成搜索，稍后自动重试")
-        elif skipped_higher_quality:
-            record_activity(db, f"{title}：仅搜到未勾选的高码率/4K 片源（已跳过 {skipped_higher_quality} 条），继续等待 {wanted_text}")
         else:
             record_activity(db, f"{title}：已搜索完成，暂未找到可用片源")
     elif pending_count:
         tail = "缺集已纳入待下载" if last_uncovered else "当前片源已在下载队列或已入库"
         record_activity(db, f"{title}：{found_text}；已有 {pending_count} 个下载任务，{tail}")
-    elif skipped and not last_uncovered and not skipped_higher_quality:
+    elif skipped and not last_uncovered:
         record_activity(db, f"{title}：已是最新，现有片源都已转存过")
-    elif skipped_higher_quality and not last_uncovered:
-        record_activity(db, f"{title}：新片源为未勾选的高码率/4K，已按设置跳过，继续等待 {wanted_text}")
     elif skipped_unprobed and not saved:
         # 1.0.43：探不出真实集数的候选宁可这轮不转，也别按标题盲转出一个同范围的重复任务。
         owned_count, total_count, summary = _round_summary(db, sub_id, eff_total, active, location)

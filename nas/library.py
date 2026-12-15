@@ -141,7 +141,7 @@ def _dedupe(files: list[dict], preferred_qualities: list[str] | None = None) -> 
                 q_rank = core.preferred_quality_rank(x, wanted)
                 size = int(x.get("size") or 0)
                 # 已知正常 0、已知偏大 1、未知 2；未知体积不能压过已知的 1080p。
-                size_tier = 2 if size <= 0 else (0 if size <= int(1.5 * 1024 ** 3) else 1)
+                size_tier = 2 if size <= 0 else (0 if size <= int(2 * 1024 ** 3) else 1)
                 return (1 if q_rank[0] == 3 else 0, size_tier, q_rank[0], q_rank[1], -size)
             items.sort(key=_keep_key)
         else:

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=1.0.51">
+<link rel="stylesheet" href="static/style.css?v=1.0.52">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -96,7 +96,7 @@
               <label>需要的清晰度</label><div class="check-row">
                 <label><input type="checkbox" name="quality" value="1080p">1080p（推荐）</label><label><input type="checkbox" name="quality" value="2160p">2160p（4K）</label><label><input type="checkbox" name="quality" value="720p">720p</label><label><input type="checkbox" name="quality" value="remux">Remux（原盘）</label>
               </div>
-              <small class="field-help">只展示并自动选择你勾选的清晰度；未勾选 2160p（4K）或 Remux 时绝不会排在前面或被自动选中。同时勾选多项时按从左到右优先 1080p。</small>
+              <small class="field-help">勾选的清晰度只作<b>优先排序</b>：优先选你勾的清晰度（同时勾多项按从左到右），其次选体积更合适的（电影优先 2GB 以内、剧集按单集 1.5GB 以内）；如果实在只有其他清晰度或更大体积的片源，也会自动改用它，不会一直空等。4K/Remux 未勾选时只是排在后面。</small>
             </section>
             <section class="settings-card"><div class="card-title"><span>⇩</span><div><h2>转存与下载</h2><p>这里就是默认行为，搜索页点按钮时不再逐次询问。</p></div></div>
               <label>自动追剧默认保存位置</label>
@@ -196,7 +196,7 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.51</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.52</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
@@ -276,7 +276,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=1.0.51"></script>
+<script src="static/app.js?v=1.0.52"></script>
 </body></html>
 
 

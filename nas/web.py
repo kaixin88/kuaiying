@@ -296,15 +296,9 @@ def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
 def build_search_results(items: list[dict], cfg: dict, progress_key: str = "",
                          verify: bool = True, filter_quality: bool = True,
                          limit: int = 80) -> list[dict]:
-    """过滤清晰度、验活，并把可操作片源放进短期缓存。"""
+    """验活并把可操作片源放进短期缓存（1.0.52：勾选清晰度只作排序偏好，不再过滤掉其他清晰度）。"""
     wanted = list(cfg.get("qualities") or ["1080p"])
     preferred_drive = str(cfg.get("target_drive") or "")
-    if filter_quality:
-        items = [
-            x for x in items
-            if not core.is_higher_unselected_quality(x.get("quality"), wanted, str(x.get("raw_title") or ""))
-            and (not x.get("quality") or x.get("quality") in wanted)
-        ]
     if verify and cfg.get("verify_links", True):
         items = verify_candidates(items, progress_key=progress_key, timeout=6,
                                   preferred_qualities=wanted if filter_quality else None,
@@ -371,10 +365,7 @@ def full_search_task(title: str, cfg: dict) -> dict:
         try:
             items, meta = core.aggregate_search(title, cfg, True, include_fast=True)
             meta = dict(meta or {})
-            before_store = len(items)
             kept_count = pool_store(title, items, verify=True, cfg=cfg)
-            if before_store > kept_count:
-                meta["filtered_quality"] = int(meta.get("filtered_quality") or 0) + (before_store - kept_count)
             task["meta"] = meta
             task["empty"] = kept_count == 0
             task["failed"] = bool(meta.get("warning") or meta.get("errors"))
@@ -395,13 +386,9 @@ def pool_store(title: str, rows: list[dict], verify: bool, cfg: dict | None = No
     rows = [x for x in rows if x.get("pan_type") in core.DRIVES
             and core.detect_pan(x.get("share_url") or "") == x.get("pan_type")]
     if verify:
+        # 1.0.52：不再按清晰度丢行，只按「勾选清晰度优先、其他清晰度靠后」排序。
         wanted = list(eff_cfg.get("qualities") or ["1080p"])
         preferred_drive = str(eff_cfg.get("target_drive") or "")
-        rows = [
-            x for x in rows
-            if not core.is_higher_unselected_quality(x.get("quality"), wanted, str(x.get("raw_title") or ""))
-            and (not x.get("quality") or x.get("quality") in wanted)
-        ]
         rows.sort(key=lambda r: core.candidate_sort_key(
             r, preferred_qualities=wanted, preferred_drive=preferred_drive))
     rows = rows[:POOL_MAX_ROWS]
@@ -755,11 +742,6 @@ class Handler(BaseHTTPRequestHandler):
                             resource_error = "部分搜索源暂时不可用：" + "；".join(clean_meta["errors"])[:500]
                         if resource_error:
                             search_state = "service_error"
-                        elif int(clean_meta.get("filtered_quality") or 0) > 0:
-                            search_state = "filtered_empty"
-                            wanted_text = " / ".join(search_cfg.get("qualities") or ["1080p"])
-                            resource_error = (f"没有符合已选清晰度（{wanted_text}）的片源；"
-                                              f"已按你的设置隐藏 {clean_meta['filtered_quality']} 条高码率/4K 片源")
                 except Exception as exc:
                     result, resource_error = [], str(exc)
                     search_state = "service_error"
@@ -804,11 +786,6 @@ class Handler(BaseHTTPRequestHandler):
                         resource_error = "部分搜索源暂时不可用：" + "；".join(clean_meta["errors"])[:500]
                     if resource_error:
                         search_state = "service_error"
-                    elif int(clean_meta.get("filtered_quality") or 0) > 0:
-                        search_state = "filtered_empty"
-                        wanted_text = " / ".join(search_cfg.get("qualities") or ["1080p"])
-                        resource_error = (f"没有符合已选清晰度（{wanted_text}）的片源；"
-                                          f"已按你的设置隐藏 {clean_meta['filtered_quality']} 条高码率/4K 片源")
                 self.json({"ok": True, "title": title, "searching": False, "search_state": search_state,
                            "results": result, "drives": drives, "resource_error": resource_error,
                            "clean_meta": clean_meta, **page_meta})

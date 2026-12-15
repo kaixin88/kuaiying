@@ -459,24 +459,31 @@ def run_job(job_id: int) -> None:
                 verdict = _remote_size_verdict(
                     job, downloads.inspect_remote(job["target_drive"], transfer["folder"]))
                 if verdict.get("oversized"):
-                    cleanup_error = ""
-                    try:
-                        downloads.cleanup_remote(job["target_drive"], transfer["folder"])
-                    except Exception as exc:
-                        cleanup_error = f"；删除转存失败：{exc}"
-                    core.mark_resource_oversize(job.get("subscription_id"), job.get("source_url") or "")
                     if verdict.get("movie"):
                         size_text = f"{verdict['bytes'] / 1024 ** 3:.2f}GB"
                     else:
                         per_ep = verdict.get("per_episode") or verdict["bytes"]
                         size_text = f"{per_ep / 1024 ** 3:.2f}GB/集（总计 {verdict['bytes'] / 1024 ** 3:.1f}GB）"
-                    message = (f"片源过大（{size_text}，{verdict.get('episodes') or verdict.get('files')} "
-                               f"{'部' if verdict.get('movie') else '集'}），已删除转存，继续找下一条{cleanup_error}")
-                    core.update_transfer_job(job_id, status="error", progress=8, remote_folder="",
-                                             error=message, message=message)
-                    core.log_activity(f"{job['title']}：{message}")
-                    core.trigger_run_now()
-                    return
+                    sub_id = int(job.get("subscription_id") or 0)
+                    # 1.0.52：偏大只作偏好。只有「库里还有别的候选」且「没超过回退预算」时才删掉重找；
+                    # 否则说明确实只有偏大的片源——直接接受并继续下载，不再反复转存/删除/搜索。
+                    retry_oversize = (core.oversize_alternatives_left(sub_id, job.get("source_url") or "")
+                                      and core.oversize_retry_budget_left(sub_id))
+                    if retry_oversize:
+                        cleanup_error = ""
+                        try:
+                            downloads.cleanup_remote(job["target_drive"], transfer["folder"])
+                        except Exception as exc:
+                            cleanup_error = f"；删除转存失败：{exc}"
+                        core.mark_resource_oversize(sub_id, job.get("source_url") or "")
+                        message = (f"片源偏大（{size_text}，{verdict.get('episodes') or verdict.get('files')} "
+                                   f"{'部' if verdict.get('movie') else '集'}），先找找有没有更小体积的片源{cleanup_error}")
+                        core.update_transfer_job(job_id, status="error", progress=8, remote_folder="",
+                                                 error=message, message=message)
+                        core.log_activity(f"{job['title']}：{message}")
+                        core.trigger_run_now()
+                        return
+                    core.log_activity(f"{job['title']}：没有更小体积的可替代片源，改用偏大体积片源（{size_text}）继续下载")
             if job["action"] == "transfer":
                 _sync_library(job, cfg, prune_cloud=bool(job.get("subscription_id")))
                 core.update_transfer_job(job_id, status="completed", progress=100,

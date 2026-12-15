@@ -519,28 +519,34 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(core.quality_of("云初令 p4k 更至13"))
 
     def test_size_preference_for_tv_and_movie(self):
-        """电视剧单集 >1.5GB、电影整部 >4GB 降权；全是超大盘时仍可回退。"""
+        """体积只是偏好：电视剧单集 >2GB、电影整部 >2GB 降权；全是超大盘时仍可回退。"""
         def tv(quality, per_ep_gb, episodes):
             return {"quality": quality, "coverage": [{"season": 1, "start": 1, "end": episodes}],
                     "size_bytes": int(per_ep_gb * 1024 ** 3 * episodes), "file_count": episodes,
                     "source": "pansou:yingso", "raw_title": f"测试剧 {quality} 更至{episodes}集"}
 
-        # 正常体积的 1080p 优先于超大盘 4K。
+        # 正常体积的 1080p 优先于超大盘 4K（单集 2GB 以上算偏大）。
         self.assertLess(core.candidate_sort_key(tv("1080p", 1.0, 13)),
-                        core.candidate_sort_key(tv("2160p", 1.9, 9)))
-        # 都在 1.5GB/集以内时，清晰度优先。
+                        core.candidate_sort_key(tv("2160p", 2.3, 9)))
+        # 1.8GB/集 在 1.0.52 起算正常体积（用户明确 1.8G 也可以）。
+        self.assertEqual(core.candidate_size_tier(tv("2160p", 1.8, 11), False), 0)
+        # 都在 2GB/集以内时，清晰度优先。
         self.assertLess(core.candidate_sort_key(tv("2160p", 1.4, 13)),
                         core.candidate_sort_key(tv("1080p", 1.0, 13)))
         # 只有超大盘时，4K 仍然排在 1080p 前面。
-        self.assertLess(core.candidate_sort_key(tv("2160p", 1.9, 9)),
-                        core.candidate_sort_key(tv("1080p", 1.6, 9)))
+        self.assertLess(core.candidate_sort_key(tv("2160p", 2.3, 9)),
+                        core.candidate_sort_key(tv("1080p", 2.6, 9)))
 
         def movie(quality, size_gb):
             return {"quality": quality, "coverage": [], "size_bytes": int(size_gb * 1024 ** 3),
                     "file_count": 1, "source": "pansou:yingso", "raw_title": f"测试电影 {quality}"}
 
-        self.assertLess(core.candidate_sort_key(movie("1080p", 3), True),
+        # 1.0.52：电影正常档由 4GB 收紧到 2GB——2GB 内的 1080p 优先于 5GB 的 2160p。
+        self.assertLess(core.candidate_sort_key(movie("1080p", 1.8), True),
                         core.candidate_sort_key(movie("2160p", 5), True))
+        self.assertEqual(core.candidate_size_tier(movie("1080p", 2.0), True), 0)
+        self.assertEqual(core.candidate_size_tier(movie("1080p", 2.1), True), 1)
+        # 都超过 2GB 时按清晰度排，不因为偏大就不用。
         self.assertLess(core.candidate_sort_key(movie("2160p", 3.5), True),
                         core.candidate_sort_key(movie("1080p", 3), True))
         self.assertEqual(core.candidate_size_tier({"size_bytes": 0}), 0)
