@@ -143,23 +143,32 @@ PANSOU_URL=http://192.168.1.10:8888 ./install.sh native
 
 手动点「下载到 NAS」不受这个开关限制，仍然会下载到 NAS。
 
-### 多盘 NAS 找不到目录
+### 修改下载目录（找不到目录 / 提示没有权限时看这里）
 
-「NAS 下载目录」下方有「检测可用磁盘」：
+「NAS 下载目录」下方新增了「下载目录怎么改？」说明区，三步即可：
 
-- 列出当前程序允许使用且可见的目录（与安全目录白名单严格一致）；
-- 标注「可写 / 无写权限」；
-- 选中后可以复制对应的授权命令。
+1. 点「检测当前可用目录」，标「可写」的目录点一下就会填进输入框，保存即可（默认目录开箱可用，无需任何设置）。
+2. 想放到别的盘 / 别的文件夹（例如 `/vol2/影视/快影下载`）：复制页面上的「授权命令」，**只改第一行 `TARGET=` 的路径**，粘贴到 NAS 的 SSH 里执行一次；然后回到设置页点「检测当前可用目录」，这个目录会出现在列表里，点它填入后保存。
+3. 飞牛 fnOS 应用版：也可以在「应用中心 → 快影自动追剧 → 应用设置 → 授权目录」里添加该文件夹（本版起已开启该入口），添加后重启一次应用，再回来保存这个路径。
 
-飞牛 fnOS 应用版受系统应用沙箱约束，默认允许应用自身共享目录（`TRIM_DATA_SHARE_PATHS`）及用户在飞牛「应用权限 → 文件夹访问权限」中显式授权的目录（`TRIM_DATA_ACCESSIBLE_PATHS`）。如果要保存到 `/vol2/影视` 等其他存储空间，请先在飞牛系统设置中将该目录授权给「快影自动追剧」，再回到设置页点「检测可用磁盘」选择。
-
-原生安装时，给运行快影的账号授权目标目录，并通过 `KUAIYING_ALLOWED_DOWNLOAD_BASES` 声明允许访问的挂载盘根路径（多个路径在 Linux 用 `:` 分隔）：
+授权命令长这样（`999:991` 是当前应用运行账号的 UID:GID，页面会自动填好）：
 
 ```bash
-sudo mkdir -p /vol2/影视
-sudo chown -R "$(id -u)":"$(id -g)" /vol2/影视
-sudo chmod -R u+rwX,g+rwX /vol2/影视
+# 把下面第一行 TARGET 改成你想要的目录（目录不存在会自动创建；重复执行没影响）
+TARGET='/vol2/影视/快影下载'
+sudo mkdir -p "$TARGET"
+sudo chown -R 999:991 "$TARGET"
+sudo chmod -R u+rwX,g+rwX "$TARGET"
+sudo mkdir -p "$(dirname '/vol1/@appdata/KuaiyingAuto/data/allowed-download-bases.txt')"
+grep -qxF "$TARGET" '/vol1/@appdata/KuaiyingAuto/data/allowed-download-bases.txt' 2>/dev/null || echo "$TARGET" | sudo tee -a '/vol1/@appdata/KuaiyingAuto/data/allowed-download-bases.txt' >/dev/null
+echo "已授权：$TARGET（回到快影设置页，点「检测当前可用目录」即可看到它，选中后保存）"
 ```
+
+它做三件事：建目录、把目录属主改成快影的运行账号并给读写权限、把目录登记到快影的允许列表（`data/allowed-download-bases.txt`，一行一个）。执行一次即可，重复执行无副作用。
+
+设置页会实时显示「✓ 下载目录可用」或「✗ 下载目录现在写不进去：原因」。保存时若目录不允许或不可写，会直接告诉你怎么办，并自动滚动到授权命令处。
+
+原生安装时，也可以用环境变量 `KUAIYING_ALLOWED_DOWNLOAD_BASES` 声明允许访问的挂载盘根路径（多个路径用 `:` 分隔）。
 
 Docker 安装的容器默认只挂载 `./downloads`，看不到 `/vol2`。要换盘，先在宿主机授权目标目录，再改 `compose.yaml`：
 

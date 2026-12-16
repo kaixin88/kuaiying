@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=1.0.61">
+<link rel="stylesheet" href="static/style.css?v=1.0.62">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -107,15 +107,25 @@
               <small class="field-help">云端：只转存到下面的网盘目录；本地：先转存到网盘，再自动下载到 NAS 下载目录。手动「下载到 NAS」不受这个开关限制。</small>
               <label>接收转存的网盘</label><select id="settingTarget"><option value="quark">夸克网盘</option><option value="guangya">光鸭网盘</option><option value="baidu">百度网盘</option></select><p class="field-help">默认是你第一次授权的网盘，搜索也只找这个网盘的片源。改了这里，搜索来源会一起改成这个网盘，避免源和接收不一致。</p>
               <label>网盘保存目录</label><input id="settingSaveRoot" placeholder="/快影自动追剧">
-              <label>NAS 下载目录</label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
+              <label>NAS 下载目录 <span class="label-note">（下载文件保存到哪；找不到目录或提示无权限时看下面的说明）</span></label><div class="path-input"><input id="settingDownloadRoot" placeholder="downloads"><button id="browseDownloadBtn" type="button" class="soft">浏览</button></div>
               <small id="resolvedDownloadRoot" class="field-help"></small>
+              <div id="downloadRootState" class="root-state hidden"></div>
               <label>每文件分片数</label><select id="settingThreads"><option value="4">4 段（默认）</option><option value="5">5 段</option><option value="6">6 段（更快，易被限速）</option></select>
               <small class="field-help">每个文件切几段下载由这里决定（4–6 段，默认 4）。全局同时只下一个文件、按队列顺序来；服务端不支持分段时自动退回单连接。断流会在 45 秒无数据时自动续传重试。</small>
               <div class="storage-helper">
-                <div class="storage-helper-head"><b>多盘 NAS 找不到目录？</b><button id="detectStorageBtn" type="button" class="text-btn">检测可用磁盘</button></div>
+                <div class="storage-helper-head"><b>下载目录怎么改？</b><button id="detectStorageBtn" type="button" class="text-btn">检测当前可用目录</button></div>
+                <ol class="storage-steps">
+                  <li>点右上角「检测当前可用目录」，标「可写」的目录点一下就会填进上面的输入框，保存即可。</li>
+                  <li>想放到别的盘/别的文件夹（例如 <code>/vol2/影视/快影下载</code>）：复制下面「授权命令」，把第一行 <code>TARGET=</code> 改成你要的路径，在 NAS 的 SSH 里执行一次；然后回到这里把同一个路径填进「NAS 下载目录」并保存。</li>
+                  <li>飞牛 fnOS 应用版：也可以在「飞牛应用中心 → 快影自动追剧 → 应用设置 → 授权目录」里添加该文件夹，添加后重启一次应用，再回来保存这个路径。</li>
+                </ol>
                 <div id="storageRoots" class="storage-roots hidden"></div>
-                <p id="storageHint" class="field-help">Docker 只能选择已挂载到 /downloads 的目录；要换到别的盘，需要先在 compose.yaml 里改挂载。</p>
-                <div id="storageCommandBox" class="storage-command hidden"><code id="storageCommand"></code><button id="copyStorageCmd" type="button" class="text-btn">复制授权命令</button></div>
+                <p id="storageHint" class="field-help">没有检测时，这里会提示 Docker / 原生部署各自该把目录放哪。</p>
+                <div id="storageCommandBox" class="storage-command">
+                  <div class="storage-command-head"><b>授权命令</b><span class="label-note">（把第一行 TARGET 改成你想要的目录名；重复执行无副作用）</span></div>
+                  <pre><code id="storageCommand"></code></pre>
+                  <button id="copyStorageCmd" type="button" class="text-btn">复制授权命令</button>
+                </div>
               </div>
               <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
               <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
@@ -196,7 +206,7 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.61</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.62</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
@@ -276,7 +286,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=1.0.61"></script>
+<script src="static/app.js?v=1.0.62"></script>
 </body></html>
 
 

@@ -105,6 +105,7 @@ function renderSettings(){
   document.querySelectorAll('[name=submode]').forEach(x=>x.checked=x.value===saveMode);
   $('settingTarget').value=c.target_drive||'quark';$('settingSaveRoot').value=c.save_root||'/快影自动追剧';
   $('settingDownloadRoot').value=c.download_root||'downloads';$('resolvedDownloadRoot').textContent='实际保存到：'+(appState.resolved_download_root||'');
+  renderDownloadRootState();
   $('settingThreads').value=String(c.download_threads||4);
   $('settingCleanup').checked=!!c.cleanup_after_download;$('settingInterval').value=c.interval_minutes||60;$('settingVerify').value=c.verify_sample||40;
   $('settingQuiet').checked=c.quiet_hours_enabled!==false;$('settingQuietStart').value=c.quiet_hours_start??0;$('settingQuietEnd').value=c.quiet_hours_end??7;
@@ -120,17 +121,59 @@ function renderSettings(){
 }
 function storageCommand(path){
   const info=storageInfo||{},uid=info.uid||1000,gid=info.gid||1000;
-  const target=path||'/vol2/影视';
-  return `sudo chown -R ${uid}:${gid} '${target}'\nsudo chmod -R u+rwX,g+rwX '${target}'`;
+  const target=String(path||'').trim()||'/vol2/影视/快影下载';
+  const quoted="'"+target.replace(/'/g,"'\\''")+"'";
+  const allow=info.allow_file||'';
+  const lines=[
+    '# 把下面第一行 TARGET 改成你想要的目录（目录不存在会自动创建；重复执行没影响）',
+    `TARGET=${quoted}`,
+    'sudo mkdir -p "$TARGET"',
+    `sudo chown -R ${uid}:${gid} "$TARGET"`,
+    'sudo chmod -R u+rwX,g+rwX "$TARGET"'
+  ];
+  if(allow){
+    const qa="'"+allow.replace(/'/g,"'\\''")+"'";
+    lines.push(`sudo mkdir -p "$(dirname ${qa})"`);
+    lines.push(`grep -qxF "$TARGET" ${qa} 2>/dev/null || echo "$TARGET" | sudo tee -a ${qa} >/dev/null`);
+  }
+  lines.push('echo "已授权：$TARGET（回到快影设置页，点「检测当前可用目录」即可看到它，选中后保存）"');
+  return lines.join('\n');
+}
+function renderDownloadRootState(){
+  const box=$('downloadRootState');if(!box)return;
+  const err=appState.download_root_error||'',probe=appState.download_root_probe||{},root=appState.resolved_download_root||'';
+  if(err){
+    box.className='root-state bad';box.classList.remove('hidden');
+    box.innerHTML=`<b>✗ 下载目录不可用：</b>${esc(err)}<br><span>按下方的「授权命令」或第 2/3 步处理后，再回到这里保存。</span>`;
+    return;
+  }
+  if(probe.writable){
+    box.className='root-state ok';box.classList.remove('hidden');
+    box.innerHTML=`<b>✓ 下载目录可用</b>：${esc(root)}（应用可以写入）`;
+    return;
+  }
+  box.className='root-state bad';box.classList.remove('hidden');
+  box.innerHTML=`<b>✗ 下载目录现在写不进去：</b>${esc(probe.error||'没有写入权限')}（${esc(root)}）<br><span>请复制下方的「授权命令」执行，或改选一个「可写」目录。</span>`;
 }
 function renderStorage(){
   if(!storageInfo)return;
   const info=storageInfo,roots=info.roots||[],target=$('settingDownloadRoot').value.trim()||appState.resolved_download_root||'';
-  $('storageRoots').innerHTML=roots.length?roots.map(r=>`<button type="button" class="storage-root ${r.writable?'writable':'readonly'}" data-storage-path="${esc(r.path)}"><span>${esc(r.path)}</span><small>${r.writable?'可写':'无写权限'}</small></button>`).join(''):'<div class="field-help">没有发现可列出的目录。</div>';
+  $('storageRoots').innerHTML=roots.length?roots.map(r=>`<button type="button" class="storage-root ${r.writable?'writable':'readonly'}" data-storage-path="${esc(r.path)}"><span>${esc(r.path)}</span><small>${r.writable?'可写 · 点击填入':'无写权限'}</small></button>`).join(''):'<div class="field-help">没有发现可列出的目录。</div>';
   $('storageRoots').classList.remove('hidden');
-  $('storageHint').textContent=info.docker
-    ?'当前是 Docker：容器只能看到 /data 和 /downloads。要保存到别的盘，请在宿主机把目标目录挂到 /downloads，例如把 compose.yaml 的 "./downloads:/downloads" 改成 "/vol2/影视:/downloads"，再重启容器。'
-    :`当前以 UID ${info.uid} 运行。下载目录必须位于已授权目录内且该账号有写权限；只授权目标目录，不要直接 chmod 777 整块盘。`+(info.unauthorized_mounts?.length?`（未授权给本应用的挂载盘：${info.unauthorized_mounts.join('、')}，飞牛环境请先在系统设置/应用权限中开启对应文件夹访问权限，原生部署可配置 KUAIYING_ALLOWED_DOWNLOAD_BASES）`:'');
+  const isDocker=!!info.docker,isFnos=!!info.fnos;
+  let hint='';
+  if(isDocker){
+    hint='当前是 Docker：容器只能看到 /data 和 /downloads。要保存到别的盘，请在宿主机把目标目录挂到 /downloads，例如把 compose.yaml 的 "./downloads:/downloads" 改成 "/vol2/影视:/downloads"，再重启容器。';
+  }else{
+    hint=`当前以 UID ${info.uid} / GID ${info.gid} 运行。`;
+    if(isFnos){
+      hint+='飞牛应用版默认只能写自己的共享目录「'+((info.share_paths||[])[0]||info.current_root||'')+'」；要写到别的文件夹，先在「应用中心 → 快影自动追剧 → 应用设置 → 授权目录」添加（或执行下面的授权命令），授权后建议重启一次应用。';
+    }else{
+      hint+='下载目录必须在允许的范围内且该账号有写权限；原生部署可在环境变量里加 KUAIYING_ALLOWED_DOWNLOAD_BASES 声明挂载盘根路径。';
+    }
+    if(info.unauthorized_mounts?.length)hint+=` 尚未授权给本应用的挂载盘：${info.unauthorized_mounts.join('、')}。只授权要用的目录，不要 chmod 777 整块盘。`;
+  }
+  $('storageHint').textContent=hint;
   $('storageCommand').textContent=storageCommand(target);
   $('storageCommandBox').classList.remove('hidden');
   $('storageRoots').querySelectorAll('[data-storage-path]').forEach(b=>b.onclick=()=>{
@@ -857,9 +900,16 @@ $('cleanSubBtn').onclick=async()=>{
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
   const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,download_threads:$('settingThreads').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,quiet_hours_enabled:$('settingQuiet').checked,quiet_hours_start:$('settingQuietStart').value,quiet_hours_end:$('settingQuietEnd').value,random_minute_enabled:$('settingRandomMinute').checked,random_minute:$('settingMinute').value===''?'auto':$('settingMinute').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
-  try{await api('/api/settings',{method:'POST',body});settingsDirty=false;$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){toast(err.message,true)}finally{$('saveSettingsBtn').disabled=false}
+  try{await api('/api/settings',{method:'POST',body});settingsDirty=false;$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){
+    toast(err.message,true);
+    if(/下载目录|授权命令|应用可访问/.test(err.message||'')){
+      try{storageInfo=await api('/api/storage');renderStorage()}catch(e){}
+      $('settingDownloadRoot').scrollIntoView({behavior:'smooth',block:'center'});
+    }
+  }finally{$('saveSettingsBtn').disabled=false}
 };
 $('browseDownloadBtn').onclick=()=>openFs($('settingDownloadRoot'));
+$('settingDownloadRoot').addEventListener('input',()=>{if(storageInfo){$('storageCommand').textContent=storageCommand($('settingDownloadRoot').value)}else if($('storageCommand')){$('storageCommand').textContent=storageCommand($('settingDownloadRoot').value)}});
 $('detectStorageBtn').onclick=detectStorage;
 $('genMcpBtn').onclick=generateMcp;
 $('copyMcpPrompt').onclick=()=>copyText($('mcpPrompt').value,'提示词已复制');

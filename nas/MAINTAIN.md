@@ -238,7 +238,7 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 **1.0.22 按第三方测试报告修的硬约束**：
 
 - **配置优先级**：`KUAIYING_DOWNLOAD_ROOT` / `KUAIYING_SUBSCRIPTION_SAVE_MODE` 只是出厂默认，`config.json` 里存了用户改过的值就以配置为准（值等于内置默认时仍跟随环境变量，老库升级不受影响）。
-- **下载根白名单（按飞牛平台授权模型）**：`core.allowed_download_bases()` 只认 `TRIM_DATA_SHARE_PATHS`（`config/resource` 声明的共享目录）、`TRIM_DATA_ACCESSIBLE_PATHS`（用户授权目录）、应用数据目录、用户主目录、`/tmp`。不再放开整个 `/vol*`，避免绕过平台的目录授权。`validate_download_root()` 拒绝 `..` 与 `/etc`；`/api/fs`、`/api/fs/mkdir` 用 `assert_path_allowed()`，越界返回 403。
+- **下载根白名单（按飞牛平台授权模型）**：`core.allowed_download_bases()` 认 `TRIM_DATA_SHARE_PATHS`（`config/resource` 声明的共享目录）、`TRIM_DATA_ACCESSIBLE_PATHS`（用户授权目录）、应用数据目录、用户主目录、`/tmp`，以及 **1.0.62 起** 用户按设置页「授权命令」以管理员身份登记到 `data/allowed-download-bases.txt` 的自定义目录（一行一个绝对路径，忽略空行/# 注释/`..`/根目录）。不再放开整个 `/vol*`，避免绕过平台的目录授权。`validate_download_root()` 拒绝 `..` 与 `/etc`，飞牛环境里报错会带「去授权目录/用授权命令」的指引；`/api/fs`、`/api/fs/mkdir` 用 `assert_path_allowed()`，越界返回 403。`manifest` 的 `disable_authorization_path` 为 `false`（开启飞牛「授权目录」入口），`config/resource` 声明 `api-scope: trim.file.userAccess, trim.file.userAcl`。
 - **数据库**：`sqlite3.connect(..., isolation_level=None)` 语句级自动提交，任何写失败/连接泄漏都不会把写锁挂到进程重启；`_upgrade_columns()` 逐列容错 `duplicate column name`，两个进程同时升级旧库不再首启失败；WAL 只按库文件切换一次。
 - **集数识别**：`coverage_of()` 的 `p/e` 号前面不能是字母（`Top074` 不再等于第 74 集）；`user_version=3` 时按新规则重算历史 `resources.coverage_json`。
 - **搜索兜底**：`all_results()` 返回 `(rows, error)`，总预算 20 秒，单请求最多 12 秒；源超时回「搜索服务无响应」，不再静默空结果。

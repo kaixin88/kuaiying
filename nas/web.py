@@ -200,9 +200,14 @@ def state_payload() -> dict:
         if drive in verified:
             entry["verified"] = verified[drive]
         auth_state[drive] = entry
+    root_probe = core.probe_writable(Path(download_root)) if not download_error else {
+        "exists": False, "is_dir": False, "readable": False, "writable": False, "error": download_error}
     return {"version": core.VERSION, "github_url": GITHUB_REPO_URL, "issues_url": GITHUB_ISSUES_URL,
             "config": public_config(cfg), "resolved_download_root": download_root,
             "download_root_error": download_error,
+            "download_root_probe": root_probe,
+            "download_root_uid": getattr(os, "getuid", lambda: 1000)(),
+            "download_root_gid": getattr(os, "getgid", lambda: 1000)(),
             "patrol_running": core.is_patrol_active(),
             # 1.0.50：告诉前端下一次自动巡检的时刻与排期说明，用户不用猜「什么时候会跑」。
             "next_patrol_at": core.get_runtime_flag("next_patrol", ""),
@@ -493,9 +498,28 @@ def storage_overview() -> dict:
         except OSError:
             pass
     roots = sorted(roots, key=lambda x: (not x["writable"], x["path"].count("/"), x["path"]))
-    return {"docker": docker, "uid": getattr(os, "getuid", lambda: 1000)(),
-            "gid": getattr(os, "getgid", lambda: 1000)(), "roots": roots[:30],
-            "unauthorized_mounts": sorted(unauthorized_mounts)[:20]}
+    uid = getattr(os, "getuid", lambda: 1000)()
+    gid = getattr(os, "getgid", lambda: 1000)()
+    hint = core.fnos_authorization_hint()
+    # 1.0.62：给网页「授权命令」用的示例路径：用户授权的目录优先，其次不受限的挂载盘，最后才是默认位置。
+    sample = ""
+    for candidate in list(hint.get("accessible_paths") or []) + sorted(unauthorized_mounts):
+        if candidate and candidate not in ("/", "/tmp", "/root"):
+            sample = candidate
+            break
+    current = ""
+    try:
+        current = str(core.download_root_path())
+    except (OSError, ValueError):
+        pass
+    return {"docker": docker, "uid": uid, "gid": gid, "roots": roots[:30],
+            "unauthorized_mounts": sorted(unauthorized_mounts)[:20],
+            "fnos": hint["fnos"], "accessible_paths": hint.get("accessible_paths") or [],
+            "share_paths": hint.get("share_paths") or [],
+            "current_root": current,
+            "allow_file": str(core.user_allowed_bases_file()),
+            "permission_command": core.suggested_permission_command(current or sample or None, uid, gid),
+            "permission_command_sample": core.suggested_permission_command(sample or "/vol1/你的目录/快影下载", uid, gid)}
 
 
 def mcp_config(base_url: str, token: str) -> dict:

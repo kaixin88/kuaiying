@@ -27,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.61"
+VERSION = "1.0.62"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -665,6 +665,10 @@ def allowed_download_bases() -> list[Path]:
     for item in str(os.environ.get("KUAIYING_ALLOWED_DOWNLOAD_BASES") or "").split(os.pathsep):
         if item.strip() and Path(item.strip()).is_absolute():
             bases.append(Path(item.strip()))
+    # 1.0.62：用户按设置页「授权命令」执行后登记的下载目录（一行一个绝对路径）。
+    # 命令由用户自己以管理员身份执行、并已把目录属主改成应用运行账号，所以这里信任它。
+    for item in _user_allowed_bases():
+        bases.append(item)
     out = []
     seen = set()
     for base in bases:
@@ -714,7 +718,89 @@ def validate_download_root(value: str) -> str:
             return raw
         except ValueError:
             continue
+    hint = fnos_authorization_hint()
+    if hint["fnos"]:
+        raise ValueError(f"下载目录不在本应用可访问的范围内：{raw}。"
+                         f"请先在飞牛「应用中心 → 快影自动追剧 → 应用设置 → 授权目录」里添加该文件夹，"
+                         f"或在设置页复制「授权命令」到 SSH 执行后再填这个路径")
     raise ValueError(f"下载目录必须位于存储空间、外挂盘、用户主目录或应用数据目录内，不能使用 {raw}")
+
+
+def user_allowed_bases_file() -> Path:
+    """用户通过「授权命令」登记的自定义下载目录清单（纯文本，一行一个绝对路径）。"""
+    return DATA_DIR / "allowed-download-bases.txt"
+
+
+def _user_allowed_bases() -> list[Path]:
+    try:
+        text = user_allowed_bases_file().read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return []
+    out = []
+    for line in text.splitlines():
+        item = line.strip()
+        if not item or item.startswith("#") or not Path(item).is_absolute():
+            continue
+        if item == "/" or ".." in Path(item).parts:
+            continue
+        out.append(Path(item))
+    return out
+
+
+def fnos_authorization_hint() -> dict:
+    """当前是不是飞牛 fnOS 应用环境（由平台注入 TRIM_* 变量可判断），以及是否已有目录授权。"""
+    fnos = any(str(os.environ.get(k) or "").strip() for k in ("TRIM_SYS_VERSION", "TRIM_APPNAME", "TRIM_PKGVAR"))
+    accessible = [x.strip() for x in str(os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or "").split(":")
+                  if x.strip()]
+    shares = [x.strip() for x in str(os.environ.get("TRIM_DATA_SHARE_PATHS") or "").split(":")
+              if x.strip()]
+    return {"fnos": fnos, "accessible_paths": accessible, "share_paths": shares}
+
+
+def suggested_permission_command(path: str | None = None, uid: int | None = None,
+                                 gid: int | None = None) -> str:
+    """给用户复制到 SSH 里执行的一段授权代码：建目录、把属主改成本应用运行账号、给读写权限。
+
+    客户想放到哪个地方，就改第一行的路径（以及目录名）再执行；代码块里自带注释说明。
+    """
+    target = str(path or "").strip() or "/vol1/你的目录/快影下载"
+    real_uid = uid if uid is not None else getattr(os, "getuid", lambda: 1000)()
+    real_gid = gid if gid is not None else getattr(os, "getgid", lambda: 1000)()
+    safe_target = "'" + target.replace("'", "'\\''") + "'"
+    allow_file = str(user_allowed_bases_file())
+    safe_file = "'" + allow_file.replace("'", "'\\''") + "'"
+    return "\n".join([
+        "# 把下面第一行 TARGET 改成你想要的目录（目录不存在会自动创建；重复执行没影响）",
+        f"TARGET={safe_target}",
+        f"sudo mkdir -p \"$TARGET\"",
+        f"sudo chown -R {real_uid}:{real_gid} \"$TARGET\"",
+        f"sudo chmod -R u+rwX,g+rwX \"$TARGET\"",
+        f"sudo mkdir -p \"$(dirname {safe_file})\"",
+        f"grep -qxF \"$TARGET\" {safe_file} 2>/dev/null || echo \"$TARGET\" | sudo tee -a {safe_file} >/dev/null",
+        'echo "已授权：$TARGET（回到快影设置页，点「检测当前可用目录」即可看到它，选中后保存）"',
+    ])
+
+
+def probe_writable(path: Path) -> dict:
+    """本进程对目录是否真的写得进去（能读、能列、能建文件）；写不进去时区分是哪一步不行。"""
+    result = {"exists": False, "is_dir": False, "readable": False, "writable": False, "error": ""}
+    try:
+        result["exists"] = path.exists()
+        result["is_dir"] = path.is_dir()
+        result["readable"] = os.access(path, os.R_OK) if result["exists"] else False
+        if not result["is_dir"]:
+            result["error"] = "目录不存在"
+            return result
+        probe = path / f".kuaiying-write-test-{os.getpid()}-{secrets.token_hex(4)}"
+        with open(probe, "wb") as fh:
+            fh.write(b"ok")
+        probe.unlink(missing_ok=True)
+        result["writable"] = True
+    except PermissionError as exc:
+        result["error"] = f"没有写入权限：{exc}"
+    except OSError as exc:
+        result["error"] = str(exc)
+    return result
 
 
 def safe_job_download_root(value: str | None, cfg: dict | None = None) -> Path:
