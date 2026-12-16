@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
 </p>
 
-<p><sub>支持网盘：夸克网盘 · 百度网盘 · 光鸭云盘　｜　支持安装：飞牛 fnOS 原生 · Docker Compose · Linux 原生</sub></p>
+<p><sub>支持网盘：夸克网盘 · 百度网盘 · 光鸭云盘　｜　支持安装：飞牛 fnOS 原生 · Docker Compose（群晖 / 威联通 / Linux NAS） · Linux 原生</sub></p>
 
 <p>感谢 <a href="https://github.com/fish2018/pansou">Pansou</a> 提供的开源聚合搜索能力。</p>
 
@@ -70,7 +70,11 @@ sudo appcenter-cli install-fpk /path/to/KuaiyingAuto.fpk
 
 ### Docker / Linux NAS（推荐）
 
-适用于任何支持 Docker Compose 的 Linux NAS（群晖、威联通、绿联、极空间、TrueNAS、Unraid、OMV 等）或 Linux 主机。一条命令拉取项目并启动网页、自动追剧后台和内置 Pansou：
+适用于任何支持 Docker Compose v2 的 Linux NAS（群晖、威联通、绿联、极空间、TrueNAS、Unraid、OMV 等）或 Linux 主机。会同时启动网页、自动追剧后台和内置 Pansou。
+
+#### 一键脚本（SSH）
+
+一条命令拉取项目并启动：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kaixin88/kuaiying/main/install.sh -o /tmp/kuaiying-install.sh
@@ -88,6 +92,118 @@ cd kuaiying
 安装完成后，终端会打印一条带访问密钥的网址。把网址里的 `127.0.0.1` 换成 NAS 的局域网地址，在手机或电脑浏览器打开。
 
 默认数据在 `./data`，下载目录在 `./downloads`。首次构建需要下载 Python、Node 和 Pansou 镜像，时间取决于网络。
+
+#### Docker Compose 示例
+
+要在 NAS 图形界面里部署，可以直接用下面的 Compose（与仓库根目录的 `compose.yaml` 等价）。容器会从 `build.context` 指向的目录构建，因此需要 `Dockerfile`、`nas/` 等源码文件在那个目录里。
+
+```yaml
+name: kuaiying
+
+x-kuaiying-base: &kuaiying-base
+  image: kuaiying:local
+  restart: unless-stopped
+  stop_grace_period: 30s
+  user: "${PUID:-1000}:${PGID:-1000}"
+  environment:
+    TZ: "${TZ:-Asia/Shanghai}"
+    KUAIYING_HOME: /data
+    KUAIYING_DATA_DIR: /data
+    KUAIYING_CONFIG_FILE: /data/config.json
+    KUAIYING_INTERNAL_SEARCH_SERVICES: "${PANSOU_URL:-http://pansou:8888}"
+    KUAIYING_DOWNLOAD_ROOT: /downloads
+    KUAIYING_ALLOWED_DOWNLOAD_BASES: /downloads
+
+services:
+  kuaiying:
+    <<: *kuaiying-base
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+    container_name: kuaiying
+    command: ["/app/.venv/bin/python", "kuaiying.py", "ui", "--host", "0.0.0.0", "--port", "8765"]
+    ports:
+      - "${KUAIYING_BIND:-0.0.0.0}:${KUAIYING_PORT:-8765}:8765"
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads
+    depends_on:
+      - pansou
+
+  kuaiying-agent:
+    <<: *kuaiying-base
+    container_name: kuaiying-agent
+    command: ["sh", "-c", "/app/.venv/bin/python kuaiying.py init && exec /app/.venv/bin/python kuaiying.py run --daemon"]
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads
+    depends_on:
+      kuaiying:
+        condition: service_healthy
+
+  pansou:
+    image: ghcr.io/fish2018/pansou:latest
+    container_name: kuaiying-pansou
+    restart: unless-stopped
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      ENABLED_PLUGINS: "${PANSOU_PLUGINS:-diduan,libvio,lou1,susu,aipan,duoduo,dyyjpro,erxiaopan,huban,meitizy,miosou,muou,quarkres,ikantv,kkv,leso,melost,xiaoyu,xiaozhang,yingso,yunso,zxzj,u3c3}"
+      CHANNELS: "${PANSOU_CHANNELS:-tgsearchers7}"
+      CACHE_ENABLED: "true"
+      CACHE_PATH: /app/cache
+    volumes:
+      - pansou-cache:/app/cache
+
+volumes:
+  pansou-cache:
+```
+
+- `user: "${PUID:-1000}:${PGID:-1000}"`：填有权限读写 `data` 和下载目录的用户 UID:GID；没有 `.env` 时默认 `1000:1000`。SSH 里执行 `id 用户名` 查看，群晖首个管理员常见 `1026:100`。
+- 下载目录：容器内固定是 `/downloads`，改 volumes 的宿主路径即可换盘。
+- 访问密钥：首次启动后写入项目目录的 `data/ui-token.txt`，用 File Station 打开复制；地址是 `http://NAS_IP:8765/?key=密钥`。
+- 如果 NAS 启用了防火墙，放行 TCP 8765。
+
+#### 群晖 Container Manager
+
+1. 套件中心安装 **Container Manager**（DSM 7.2+）。
+2. 在 File Station 的 `docker` 共享文件夹下新建 `kuaiying`（实际路径一般是 `/volume1/docker/kuaiying`）。把仓库源码放进去：GitHub 下载 zip 上传解压，或 SSH 执行 `git clone https://github.com/kaixin88/kuaiying.git /volume1/docker/kuaiying`。确保目录里有 `Dockerfile`、`nas/`、`compose.yaml`。
+3. 打开 Container Manager → **项目** → **新增**：
+   - 项目名填 `kuaiying`，路径选择刚才的 `docker/kuaiying`；
+   - 来源选 **创建 docker-compose.yml**，把上面的 Compose 示例粘贴进去；
+   - 把 `user:` 一行改成你的 UID:GID（如 `"1026:100"`）；要下载到别的共享文件夹，把 `./downloads:/downloads` 改成 `/volume1/影视/快影下载:/downloads`（宿主路径按实际修改，容器内 `/downloads` 不变）。
+4. 保存后在项目页面对 `kuaiying` 点 **操作 → 构建**（首次会构建镜像并拉取 Pansou，需几分钟），再点 **操作 → 启动**。
+5. 在 File Station 打开 `/volume1/docker/kuaiying/data/ui-token.txt` 复制密钥，浏览器访问 `http://群晖IP:8765/?key=密钥`。
+6. 以后更新：SSH 到 `/volume1/docker/kuaiying` 执行 `git pull`，再在 Container Manager 里点 **构建 → 启动**；当初用 zip 覆盖安装的，重新上传覆盖源码后再做同样操作（保留 `data`、`downloads`）。
+
+#### 威联通 Container Station
+
+Container Station 3.x（QTS 5.1+）使用 Docker Compose V2。QNAP 的 `Container` 共享文件夹常见路径是 `/share/Container`，以下按这个路径写。
+
+**图形界面（应用程序）：**
+
+1. App Center 安装 **Container Station**。
+2. 在 File Station 的 `Container` 共享文件夹下新建 `kuaiying`（SSH 路径通常是 `/share/Container/kuaiying`），把仓库源码放进去（zip 上传解压或 SSH `git clone`）。
+3. 打开 Container Station → **应用程序 → 创建**，应用名称填 `kuaiying`，粘贴上面的 Compose 示例，并把三处改成绝对路径：
+   - `build.context: /share/Container/kuaiying`
+   - `- /share/Container/kuaiying/data:/data`
+   - `- /share/Container/kuaiying/downloads:/downloads`（要下载到别的共享盘就改这里）
+   同时把 `user:` 改成你的 UID:GID（SSH 执行 `id 用户名` 查看）。
+4. 点 **验证（Validate）** → **创建**，等待构建和启动。
+5. 在 File Station 打开 `Container/kuaiying/data/ui-token.txt` 复制密钥，访问 `http://QNAP_IP:8765/?key=密钥`。防火墙需放行 TCP 8765。
+6. 以后更新：SSH 进入 `/share/Container/kuaiying` 执行 `git pull && docker compose up -d --build`。
+
+**SSH 方式（图形界面报找不到 Dockerfile 或构建失败时用这个）：** Container Station 个别版本对 Compose 的 `build` 支持不一致，直接 SSH 登录 QNAP 执行：
+
+```bash
+cd /share/Container
+git clone https://github.com/kaixin88/kuaiying.git
+cd kuaiying
+./install.sh docker
+```
+
+脚本会自动用 `docker compose` 构建并启动，完成后打印访问网址；提示权限不足时在命令前加 `sudo`。
 
 ### Linux 原生（不用 Docker）
 
@@ -213,14 +329,14 @@ echo "已授权：$TARGET（回到快影设置页，点「检测当前可用目�
 
 原生安装时，也可以用环境变量 `KUAIYING_ALLOWED_DOWNLOAD_BASES` 声明允许访问的挂载盘根路径（多个路径用 `:` 分隔）。
 
-Docker 安装的容器默认只挂载 `./downloads`，看不到 `/vol2`。要换盘，先在宿主机授权目标目录，再改 `compose.yaml`：
+Docker 安装的容器默认只挂载 `./downloads`，看不到其他盘或目录。要换盘，把 `compose.yaml`（或群晖 Container Manager 项目 / 威联通 Container Station 应用程序里对应的 Compose 配置）的下载目录改成宿主机目标路径，容器内仍是 `/downloads`：
 
 ```yaml
 volumes:
   - /vol2/影视:/downloads
 ```
 
-然后执行 `docker compose up -d`。宿主机目录属主要和 `.env` 里的 `PUID:PGID` 一致。
+改完执行 `docker compose up -d`；群晖在项目页点「构建 → 启动」，威联通重新应用该应用程序。宿主机目录属主要和 `PUID:PGID`（图形界面示例里是 `user:`）一致。
 
 不建议直接 `chmod 777` 整块盘；只授权真正要用的目录最安全。
 
