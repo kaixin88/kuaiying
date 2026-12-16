@@ -1,10 +1,40 @@
-# 快影自动追剧
+<div align="center">
 
-装在自己 NAS 上的影视聚合搜索与自动追剧工具，把豆瓣影片、多个网盘资源和下载任务放在一个网页里。
+<img src="fnos/package/ICON_256.PNG" width="104" alt="快影自动追剧" />
 
-**支持的网盘：夸克、百度、光鸭。**夸克和百度用扫码或 Cookie 授权（百度只支持扫码与 Cookie，官方账号密码登录会被验证码/绑定手机拦截，已移除）；光鸭需要 NAS 上有 Node.js 20+，用官方客户端扫码。三个盘都能当接收盘，光鸭暂不支持删除云端文件，需要去客户端手动删。
+<h1>快影自动追剧 · KuaiyingAuto</h1>
 
-打开网页就能完成：**搜豆瓣 → 看可用网盘资源 → 转存或下载 → 追剧自动补新集**。不需要在手机或电脑上装客户端，配置、授权和任务记录都留在 NAS 本机。
+<p><strong>装在 NAS 上的影视聚合搜索与自动追剧助手。</strong><br />
+豆瓣找片，多网盘聚合，转存、下载、定时巡检一个网页全搞定。<br />
+免客户端，数据与密钥都留在 NAS 本机。</p>
+
+<p>
+  <a href="https://github.com/kaixin88/kuaiying/releases"><img src="https://img.shields.io/github/v/release/kaixin88/kuaiying?style=flat-square&label=release&color=2ea44f" alt="release"></a>
+  <a href="https://github.com/kaixin88/kuaiying/stargazers"><img src="https://img.shields.io/github/stars/kaixin88/kuaiying?style=flat-square&label=stars" alt="stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-black?style=flat-square" alt="license"></a>
+  <img src="https://img.shields.io/badge/fnOS-1.2.0%2B-111111?style=flat-square" alt="fnOS">
+  <img src="https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
+  <img src="https://img.shields.io/badge/Linux-native-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux">
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
+</p>
+
+<p><sub>支持网盘：夸克网盘 · 百度网盘 · 光鸭云盘　｜　支持安装：飞牛 fnOS 原生 · Docker Compose · Linux 原生</sub></p>
+
+<p>感谢 <a href="https://github.com/fish2018/pansou">Pansou</a> 提供的开源聚合搜索能力。</p>
+
+<p>
+  <a href="#你能用它做什么">功能</a> ·
+  <a href="#3-分钟安装">安装</a> ·
+  <a href="#第一次打开只做-3-件事">第一次打开</a> ·
+  <a href="#日常使用">日常使用</a> ·
+  <a href="#保存位置与多盘-nas">存储</a> ·
+  <a href="#本地-ai-操控可选">AI 操控</a> ·
+  <a href="#常见问题">FAQ</a> ·
+  <a href="MCP.md">MCP 文档</a> ·
+  <a href="https://github.com/kaixin88/kuaiying/releases">更新日志</a>
+</p>
+
+</div>
 
 ## 你能用它做什么
 
@@ -18,11 +48,29 @@
 | 多盘保存 | 下载目录可以选 `/vol1`、`/vol2` 等不同盘，也可以选子目录 |
 | 本地 AI | 本机 OpenClaw、Octop、Claude Code 等可以直接读设置、改目录、加追剧 |
 
+> **网盘支持**：夸克、百度用扫码或 Cookie 授权（百度只支持扫码与 Cookie，官方账号密码登录会被验证码/绑定手机拦截，已移除）；光鸭需要 NAS 上有 Node.js 20+，用官方客户端扫码。三个盘都能当接收盘；光鸭暂不支持删除云端文件，需要去客户端手动删。
+
 ## 3 分钟安装
 
-### Docker / NAS 安装（推荐）
+### 飞牛 fnOS 应用（原生推荐）
 
-一条命令拉取项目并启动网页、自动追剧后台和内置 Pansou：
+适用于飞牛 fnOS 1.2.0 及以上系统。
+
+1. 在 [Releases](https://github.com/kaixin88/kuaiying/releases) 下载最新的 `KuaiyingAuto.fpk`；
+2. 打开飞牛「应用中心 → 手动安装」，上传 `.fpk` 即可安装或覆盖升级；
+3. 也可以在 SSH 终端用飞牛应用中心 CLI 安装/覆盖升级（注意子命令是 `install-fpk`，不是 `install`）：
+
+```bash
+sudo appcenter-cli install-fpk /path/to/KuaiyingAuto.fpk
+```
+
+4. 第三方 FnDepot 用户可在 FnDepot 中添加源 `https://github.com/kaixin88/FnDepot`，然后安装或更新。
+
+飞牛应用版按需启动 Node：未授权光鸭不会启动 Node，点光鸭授权时才检测版本，缺失会提示到应用中心安装 Node.js。
+
+### Docker / Linux NAS（推荐）
+
+适用于任何支持 Docker Compose 的 Linux NAS（群晖、威联通、绿联、极空间、TrueNAS、Unraid、OMV 等）或 Linux 主机。一条命令拉取项目并启动网页、自动追剧后台和内置 Pansou：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kaixin88/kuaiying/main/install.sh -o /tmp/kuaiying-install.sh
@@ -41,7 +89,7 @@ cd kuaiying
 
 默认数据在 `./data`，下载目录在 `./downloads`。首次构建需要下载 Python、Node 和 Pansou 镜像，时间取决于网络。
 
-### 不用 Docker 的 Linux / NAS
+### Linux 原生（不用 Docker）
 
 需要 Python 3.10+：
 
@@ -57,12 +105,6 @@ Node.js 20+ 只有使用光鸭网盘时才需要，默认不下载、不启动�
 
 ```bash
 INSTALL_GUANGYA=1 ./install.sh native
-```
-
-飞牛应用版同样按需：未授权光鸭不会启动 Node，点光鸭授权时才检测版本，缺失会提示到应用中心安装 Node.js。飞牛 fnOS 除网页「应用中心 → 手动安装」上传 `.fpk` 外，若需在 SSH 终端命令行安装或覆盖升级离线包，请使用飞牛应用中心 CLI 的 `install-fpk` 子命令（不是 `install`）：
-
-```bash
-sudo appcenter-cli install-fpk /path/to/KuaiyingAuto.fpk
 ```
 
 如果本机没有 Pansou，或已经有自己的 Pansou：
@@ -105,6 +147,7 @@ PANSOU_URL=http://192.168.1.10:8888 ./install.sh native
 自动追剧默认按设置里的「巡检间隔」检查，有新集就补；同一集不会重复入库。
 
 为避免整点请求扎堆、也避免凌晨白跑被风控，两项目默认开启、可在「设置 → 自动追剧」调整：
+
 - **夜间免打扰**：默认 0–7 点不自动巡检（起止小时可改，支持跨零点），刚添加追剧时的立即检查不受影响；
 - **随机分钟巡检**：每台 NAS 在 0–59 里固定抽一个分钟，小时级巡检落在该分钟（如每小时第 37 分），不再整点触发。
 
@@ -252,8 +295,12 @@ AI 推断的集号仅作建议，不参与自动删除或已拥有集数统计�
 - [nas/MAINTAIN.md](nas/MAINTAIN.md)：开发维护、数据模型和 API
 - [LICENSE](LICENSE)：原创代码 MIT；第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
-本次验证使用临时数据库、临时文件和模拟网盘；Docker 与真实 NAS/网盘验收需在对应环境执行。CI 为全量测试，覆盖 Python 3.10/3.11/3.14 与 Docker 默认挂载烟测。
+---
 
+<div align="center">
 
+<sub>本次验证使用临时数据库、临时文件和模拟网盘；Docker 与真实 NAS/网盘验收需在对应环境执行。CI 为全量测试，覆盖 Python 3.10/3.11/3.14 与 Docker 默认挂载烟测。</sub>
 
+<sub>快影自动追剧 KuaiyingAuto · MIT License · <a href="https://github.com/kaixin88/kuaiying">GitHub</a></sub>
 
+</div>
