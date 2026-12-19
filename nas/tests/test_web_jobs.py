@@ -373,15 +373,27 @@ class JobTests(unittest.TestCase):
         def cleanup(drive, folder):
             events.append("cleanup")
             self.assertTrue(folder.startswith(jobs.TEMP_REMOTE_ROOT + "/"))
+        before = time.time()
         with mock.patch.object(core, "save_to_drive", side_effect=save), \
              mock.patch.object(jobs.downloads, "download_remote", side_effect=download), \
-             mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=cleanup):
+             mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=cleanup) as clean_mock:
             jobs.run_job(job_id)
         result = core.get_transfer_job(job_id)
-        self.assertEqual(events, ["save", "download", "cleanup"])
+        self.assertEqual(events, ["save", "download"])
+        clean_mock.assert_not_called()
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["cleanup_status"], "done")
+        self.assertEqual(result["cleanup_status"], "pending")
+        self.assertGreaterEqual(result["cleanup_due_at"], before + 600 - 1)
+        self.assertLessEqual(result["cleanup_due_at"], time.time() + 3600 + 1)
+        self.assertIn("自动清理", result["message"])
         self.assertTrue(Path(result["local_path"]).is_dir())
+        core.update_transfer_job(job_id, cleanup_due_at=time.time() - 1)
+        with mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=cleanup):
+            self.assertTrue(jobs._run_delayed_cleanup(job_id))
+        result = core.get_transfer_job(job_id)
+        self.assertEqual(events, ["save", "download", "cleanup"])
+        self.assertEqual(result["cleanup_status"], "done")
+        self.assertFalse(result["error"])
 
     def test_transfer_completes_without_share(self):
         """转存只落盘到网盘，不再生成分享；任务按转存结果正常完成。"""
@@ -422,12 +434,67 @@ class JobTests(unittest.TestCase):
             return localfiles.save_manifest(target, [{"id": "video-1", "relative": "video.mkv", "size": 2}])
         with mock.patch.object(core, "save_to_drive", return_value=own), \
              mock.patch.object(jobs.downloads, "download_remote", side_effect=download), \
-             mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=RuntimeError("网盘繁忙")):
+             mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=RuntimeError("网盘繁忙")) as cleanup:
             jobs.run_job(job_id)
+        cleanup.assert_not_called()
+        result = core.get_transfer_job(job_id)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["cleanup_status"], "pending")
+        core.update_transfer_job(job_id, cleanup_due_at=time.time() - 1)
+        with mock.patch.object(jobs.downloads, "cleanup_remote", side_effect=RuntimeError("网盘繁忙")):
+            self.assertFalse(jobs._run_delayed_cleanup(job_id))
         result = core.get_transfer_job(job_id)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["cleanup_status"], "failed")
+        self.assertIn("网盘繁忙", result["error"])
         self.assertTrue(Path(result["local_path"]).is_dir())
+
+    def test_delayed_cleanup_only_runs_at_due_time_and_schedules_legacy_pending(self):
+        job_id = self.make_job()
+        own = {"ok": True, "share_url": "https://own.invalid/s/1", "folder": jobs.TEMP_REMOTE_ROOT + "/定时清理 1"}
+        def download(drive, folder, root, title, progress):
+            target = root / "定时清理"
+            target.mkdir(parents=True)
+            (target / "video.mkv").write_bytes(b"ok")
+            return localfiles.save_manifest(target, [{"id": "v1", "relative": "video.mkv", "size": 2}])
+        with mock.patch.object(jobs, "cleanup_delay_seconds", return_value=900), \
+             mock.patch.object(core, "save_to_drive", return_value=own), \
+             mock.patch.object(jobs.downloads, "download_remote", side_effect=download), \
+             mock.patch.object(jobs.downloads, "cleanup_remote") as cleanup:
+            jobs.run_job(job_id)
+        cleanup.assert_not_called()
+        result = core.get_transfer_job(job_id)
+        due = result["cleanup_due_at"]
+        self.assertGreaterEqual(due, time.time() + 900 - 5)
+        self.assertLessEqual(due, time.time() + 900 + 5)
+        with mock.patch.object(jobs.downloads, "cleanup_remote") as cleanup:
+            self.assertEqual(jobs.process_due_cleanups(now=due - 1, background=False), 0)
+            cleanup.assert_not_called()
+            self.assertEqual(jobs.process_due_cleanups(now=due + 1, background=False), 1)
+            cleanup.assert_called_once()
+        self.assertEqual(core.get_transfer_job(job_id)["cleanup_status"], "done")
+
+        # 升级前遗留的 pending 且没有 due_at：补排期 10–60 分钟，不能立刻删除
+        legacy_id = self.make_job()
+        folder = jobs.TEMP_REMOTE_ROOT + "/遗留任务 1"
+        core.update_transfer_job(legacy_id, status="completed", remote_folder=folder,
+                                 local_path=str(self.temp.root / "legacy"), cleanup_status="pending")
+        legacy_dir = self.temp.root / "legacy"
+        legacy_dir.mkdir()
+        (legacy_dir / "video.mkv").write_bytes(b"ok")
+        localfiles.save_manifest(legacy_dir, [{"id": "l1", "relative": "video.mkv", "size": 2}])
+        now = time.time()
+        with mock.patch.object(jobs, "cleanup_delay_seconds", return_value=1200), \
+             mock.patch.object(jobs.downloads, "cleanup_remote") as cleanup:
+            self.assertEqual(jobs.process_due_cleanups(now=now, background=False), 0)
+            cleanup.assert_not_called()
+        legacy = core.get_transfer_job(legacy_id)
+        self.assertGreaterEqual(legacy["cleanup_due_at"], now + 1200 - 5)
+        self.assertLessEqual(legacy["cleanup_due_at"], now + 1200 + 5)
+        with mock.patch.object(jobs.downloads, "cleanup_remote") as cleanup:
+            self.assertEqual(jobs.process_due_cleanups(now=legacy["cleanup_due_at"] + 1, background=False), 1)
+            cleanup.assert_called_once()
+        self.assertEqual(core.get_transfer_job(legacy_id)["cleanup_status"], "done")
 
     def test_guangya_cleanup_is_rejected_and_unsafe_path_is_blocked(self):
         with self.assertRaises(ValueError):

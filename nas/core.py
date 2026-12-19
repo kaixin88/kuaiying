@@ -27,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.63"
+VERSION = "1.0.64"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -1047,6 +1047,7 @@ _SCHEMA_SQL = """
       own_url TEXT NOT NULL DEFAULT '', own_passcode TEXT NOT NULL DEFAULT '', remote_folder TEXT NOT NULL DEFAULT '',
       download_root TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '',
       cleanup_requested INTEGER NOT NULL DEFAULT 0, cleanup_status TEXT NOT NULL DEFAULT 'not_requested',
+      cleanup_due_at REAL NOT NULL DEFAULT 0,
       cancel_requested INTEGER NOT NULL DEFAULT 0, subscription_id INTEGER,
       progress INTEGER NOT NULL DEFAULT 0, downloaded_bytes INTEGER NOT NULL DEFAULT 0,
       total_bytes INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
@@ -1090,7 +1091,8 @@ def _upgrade_columns(db: sqlite3.Connection) -> bool:
                             ("heartbeat", "REAL NOT NULL DEFAULT 0"),
                             ("attempts", "INTEGER NOT NULL DEFAULT 0"),
                             ("config_json", "TEXT NOT NULL DEFAULT '{}'"),
-                            ("sync_pending", "INTEGER NOT NULL DEFAULT 0"))),
+                            ("sync_pending", "INTEGER NOT NULL DEFAULT 0"),
+                            ("cleanup_due_at", "REAL NOT NULL DEFAULT 0"))),
     ):
         columns = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
         for name, ddl in specs:
@@ -1699,7 +1701,7 @@ def content_version(candidate: dict) -> str:
 
 def update_transfer_job(job_id: int, allow_canceled: bool = False, **fields) -> None:
     allowed = {"status", "own_url", "own_passcode", "remote_folder", "local_path", "cleanup_status",
-               "progress", "downloaded_bytes", "total_bytes", "message", "error", "download_root",
+               "cleanup_due_at", "progress", "downloaded_bytes", "total_bytes", "message", "error", "download_root",
                "source_label", "sync_pending", "cancel_requested"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if not values:

@@ -1,7 +1,7 @@
 appname = KuaiyingAuto
-version = 1.0.63
+version = 1.0.64
 display_name = 快影自动追剧-影视助手
-changelog = 提升转存稳定性，更新转存逻辑。
+changelog = 下载后清理临时转存改为延迟 10–60 分钟执行。
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：支持夸克网盘、百度网盘、光鸭云盘，搜豆瓣片源并校验后转存或下载，点「追剧」后定时巡检、有新集自动更新。夸克与百度用扫码或 Cookie 授权，光鸭用官方客户端扫码授权。
 source = thirdparty
 platform = all

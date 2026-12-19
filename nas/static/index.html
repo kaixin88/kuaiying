@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=1.0.63">
+<link rel="stylesheet" href="static/style.css?v=1.0.64">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -127,8 +127,8 @@
                   <button id="copyStorageCmd" type="button" class="text-btn">复制授权命令</button>
                 </div>
               </div>
-              <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
-              <div class="notice compact">只有文件完整下载并核对后才会清理。光鸭暂不支持自动清理普通转存文件。</div>
+              <label class="switch-line"><span><b>下载后清理本次转存</b><small>默认对所有下载生效；只清理任务新建的临时目录，下载完成后延迟 10–60 分钟再清理</small></span><input id="settingCleanup" type="checkbox" role="switch"></label>
+              <div class="notice compact">只有文件完整下载并核对后才会清理；为避免刚转存就被删除，默认延迟 10–60 分钟执行。光鸭暂不支持自动清理普通转存文件。</div>
             </section>
           </div>
         </div>
@@ -212,7 +212,7 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.63</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.64</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
@@ -292,7 +292,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=1.0.63"></script>
+<script src="static/app.js?v=1.0.64"></script>
 </body></html>
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import random
 import threading
 import time
 import uuid
@@ -16,7 +17,14 @@ import localfiles
 from filelock import FileLock
 
 TEMP_REMOTE_ROOT = "/快影自动追剧/临时下载"
+# 下载完成后的网盘临时目录不立即删除，随机延迟 10–60 分钟再清理。
+CLEANUP_DELAY_MIN_SECONDS = 10 * 60
+CLEANUP_DELAY_MAX_SECONDS = 60 * 60
 _last_progress = {}
+
+
+def cleanup_delay_seconds() -> int:
+    return random.randint(CLEANUP_DELAY_MIN_SECONDS, CLEANUP_DELAY_MAX_SECONDS)
 
 
 def _job_lock(job_id):
@@ -109,6 +117,7 @@ def start_recovery_service():
         while True:
             try:
                 recover_interrupted()
+                process_due_cleanups()
                 with closing(core.db_connect()) as db:
                     pending = db.execute("""SELECT id,subscription_id FROM transfer_jobs WHERE
                         sync_pending=1 AND status='completed' AND subscription_id IS NOT NULL""").fetchall()
@@ -306,6 +315,97 @@ def _has_verified_local_episodes(sub_id: int, cfg: dict) -> bool:
         except OSError:
             continue
     return False
+
+
+def _cleanup_all_owned_for_job(job: dict) -> bool:
+    """延迟清理时重新判断：本地无新增文件、但既有剧集已经核验通过。"""
+    local_path = Path(str(job.get("local_path") or ""))
+    if not str(job.get("local_path") or "").strip():
+        return False
+    manifest_root = local_path.parent if local_path.is_file() else local_path
+    if localfiles.verify_manifest(manifest_root, job_uuid=str(job.get("job_uuid") or "")):
+        return False
+    if job.get("subscription_id"):
+        return _has_verified_local_episodes(int(job["subscription_id"]), core.load_config())
+    return False
+
+
+def _schedule_delayed_cleanup(job_id: int, delay: int | None = None) -> tuple[float, int]:
+    seconds = cleanup_delay_seconds() if delay is None else int(delay)
+    due_at = round(time.time() + seconds, 3)
+    core.update_transfer_job(job_id, cleanup_status="pending", cleanup_due_at=due_at)
+    return due_at, seconds
+
+
+def _run_delayed_cleanup(job_id: int, now: float | None = None) -> bool:
+    """到点后复用 _cleanup 的清单核验与安全路径保护，清理本次任务的临时网盘目录。"""
+    lock = _job_lock(job_id)
+    if not lock.acquire(blocking=False):
+        return False
+    try:
+        current = core.get_transfer_job(job_id)
+        if not current:
+            return False
+        due_at = float(current.get("cleanup_due_at") or 0)
+        if (current.get("status") != "completed" or not current.get("cleanup_requested")
+                or current.get("cleanup_status") != "pending"
+                or not str(current.get("remote_folder") or "").strip()
+                or due_at <= 0 or due_at > (time.time() if now is None else now)):
+            return False
+        worker_id = uuid.uuid4().hex
+        with closing(core.db_connect()) as db:
+            db.execute("UPDATE transfer_jobs SET worker_id=?,heartbeat=? WHERE id=? AND job_uuid=?",
+                       (worker_id, time.time(), job_id, current["job_uuid"]))
+        core._job_context.identity = (job_id, current["job_uuid"], worker_id)
+        try:
+            ok, message = _cleanup(job_id, current["target_drive"], current["remote_folder"],
+                                   all_owned=_cleanup_all_owned_for_job(current))
+            if ok:
+                core.update_transfer_job(job_id, status="completed", cleanup_status="done", error="",
+                                         message="下载完成；已自动清理网盘临时目录")
+                core.log_activity(f"已延迟清理网盘临时目录：{current['title']}")
+            else:
+                core.update_transfer_job(job_id, status="completed", cleanup_status="failed",
+                                         error=message, message="本地文件仍在，但网盘清理失败：" + message)
+                core.log_activity(f"延迟清理网盘临时目录失败：{current['title']}，{message}")
+            return bool(ok)
+        finally:
+            core._job_context.identity = None
+    finally:
+        lock.release()
+
+
+def _ensure_cleanup_schedules(now: float | None = None) -> None:
+    """兼容升级前已下载完成但还没排期的任务：补一个 10–60 分钟后的清理时间，绝不立即删除。"""
+    now = time.time() if now is None else now
+    with closing(core.db_connect()) as db:
+        rows = db.execute("""SELECT id FROM transfer_jobs WHERE action='download' AND status='completed'
+            AND cleanup_requested=1 AND cleanup_status='pending' AND remote_folder<>''
+            AND COALESCE(cleanup_due_at,0)<=0""").fetchall()
+        for row in rows:
+            due_at = round(now + cleanup_delay_seconds(), 3)
+            db.execute("""UPDATE transfer_jobs SET cleanup_due_at=? WHERE id=?
+                AND COALESCE(cleanup_due_at,0)<=0""", (due_at, int(row["id"])))
+
+
+def process_due_cleanups(now: float | None = None, background: bool = True) -> int:
+    """由后台恢复服务每 10 秒调用：只处理已到期的延迟清理任务。"""
+    now = time.time() if now is None else now
+    _ensure_cleanup_schedules(now)
+    with closing(core.db_connect()) as db:
+        rows = db.execute("""SELECT id FROM transfer_jobs WHERE action='download' AND status='completed'
+            AND cleanup_requested=1 AND cleanup_status='pending' AND remote_folder<>''
+            AND cleanup_due_at>0 AND cleanup_due_at<=? ORDER BY id ASC LIMIT 20""", (now,)).fetchall()
+    started = 0
+    for row in rows:
+        jid = int(row["id"])
+        if background:
+            threading.Thread(target=_run_delayed_cleanup, args=(jid, now),
+                             name=f"delayed-cleanup-{jid}", daemon=True).start()
+            started += 1
+        elif _run_delayed_cleanup(jid, now=now):
+            started += 1
+    return started
 
 
 def _cleanup(job_id: int, drive: str, folder: str, all_owned: bool = False) -> tuple[bool, str]:
@@ -534,14 +634,15 @@ def run_job(job_id: int) -> None:
         cleanup_ok = None
         cleanup_message = "网盘转存已保留"
         if cleanup:
-            cleanup_ok, cleanup_message = _cleanup(job_id, job["target_drive"], transfer["folder"],
-                                                   all_owned=all_owned)
-            core.update_transfer_job(job_id, cleanup_status="done" if cleanup_ok else "failed")
+            due_at, delay = _schedule_delayed_cleanup(job_id)
+            minutes = max(1, round(delay / 60))
+            due_text = time.strftime("%H:%M", time.localtime(due_at))
+            cleanup_message = f"将在约 {minutes} 分钟后（{due_text}）自动清理网盘临时目录"
         if all_owned:
             message = f"本地已有全部 {local.get('skipped_files') or 0} 集，已跳过重复下载。{cleanup_message}"
         else:
             message = f"下载完成：{local['files']} 个文件。{cleanup_message}"
-        core.update_transfer_job(job_id, status="completed", progress=100, error="" if cleanup_ok is not False else cleanup_message,
+        core.update_transfer_job(job_id, status="completed", progress=100, error="",
             message=message)
         core.log_activity(f"网页下载成功：{job['title']}，{local.get('files') or 0} 个新增文件；{cleanup_message}")
     except Exception as exc:
@@ -871,7 +972,8 @@ def retry_cleanup(job_id: int) -> dict:
                 db.execute("UPDATE transfer_jobs SET worker_id=?,heartbeat=? WHERE id=? AND job_uuid=?",
                            (worker_id, time.time(), job_id, job["job_uuid"]))
             core._job_context.identity = (job_id, job["job_uuid"], worker_id)
-            ok, message = _cleanup(job_id, job["target_drive"], job["remote_folder"])
+            ok, message = _cleanup(job_id, current["target_drive"], current["remote_folder"],
+                                   all_owned=_cleanup_all_owned_for_job(current))
             core.update_transfer_job(job_id, status="completed", cleanup_status="done" if ok else "failed",
                 error="" if ok else message, message=("清理完成" if ok else "本地文件仍在，但网盘清理失败：" + message))
         finally:
