@@ -200,12 +200,12 @@ class V1042FixesTests(unittest.TestCase):
         self.assertIn("容量不足", core.humanize_drive_error('百度转存失败（errno=-32，空间不足）'))
         self.assertIn("容量不足", core.humanize_drive_error('{"code":23018,"message":"capacity limit"}'))
 
-        # 2) 百度短链 /s/19vWrCFOeXhG2LoagmZv-6w?pwd=s3ep 校验去除前导 1，且列根目录传 root=1 不传 dir=/
-        surl, pwd = baidu_share.parse_share("https://pan.baidu.com/s/19vWrCFOeXhG2LoagmZv-6w?pwd=s3ep")
-        self.assertEqual(pwd, "s3ep")
+        # 2) 百度短链 /s/1ALHofUbw1FAbWQfcJwxK-Q?pwd=9ecf 校验去除前导 1，且列根目录传 root=1 不传 dir=/
+        surl, pwd = baidu_share.parse_share("https://pan.baidu.com/s/1ALHofUbw1FAbWQfcJwxK-Q?pwd=9ecf")
+        self.assertEqual(pwd, "9ecf")
         page_surl, verify_surl = baidu_share._split_surl(surl)
-        self.assertEqual(page_surl, "19vWrCFOeXhG2LoagmZv-6w")
-        self.assertEqual(verify_surl, "9vWrCFOeXhG2LoagmZv-6w")
+        self.assertEqual(page_surl, "1ALHofUbw1FAbWQfcJwxK-Q")
+        self.assertEqual(verify_surl, "ALHofUbw1FAbWQfcJwxK-Q")
 
         called_reqs = []
 
@@ -335,10 +335,10 @@ class V1042FixesTests(unittest.TestCase):
         self.assertTrue(auth.configured("quark") and auth.configured("baidu"))
 
     def test_auth_saves_permanent_test_file_for_quark_and_baidu(self):
-        self.assertEqual(auth.AUTH_TEST_SHARES["quark"]["share_url"], "https://pan.quark.cn/s/8709a1ef96f4")
+        self.assertEqual(auth.AUTH_TEST_SHARES["quark"]["share_url"], "https://pan.quark.cn/s/7a3b5cb256f2")
         self.assertEqual(auth.AUTH_TEST_SHARES["baidu"]["share_url"],
-                         "https://pan.baidu.com/s/19vWrCFOeXhG2LoagmZv-6w?pwd=s3ep")
-        self.assertEqual(auth.AUTH_TEST_SHARES["baidu"]["passcode"], "s3ep")
+                         "https://pan.baidu.com/s/1ALHofUbw1FAbWQfcJwxK-Q?pwd=9ecf")
+        self.assertEqual(auth.AUTH_TEST_SHARES["baidu"]["passcode"], "9ecf")
 
         core.save_drive_cookie("quark", "__pus=q1")
         core.save_drive_cookie("baidu", "BDUSS=b1")
@@ -356,8 +356,8 @@ class V1042FixesTests(unittest.TestCase):
         self.assertTrue(r_q["ok"] and r_b["ok"])
         cleanup_mock.assert_not_called()  # 百度和夸克的测试文件永久保留，不执行删除
         self.assertEqual(saved_calls, [
-            ("quark", "https://pan.quark.cn/s/8709a1ef96f4", "", "授权连通测试"),
-            ("baidu", "https://pan.baidu.com/s/19vWrCFOeXhG2LoagmZv-6w?pwd=s3ep", "s3ep", "授权连通测试"),
+            ("quark", "https://pan.quark.cn/s/7a3b5cb256f2", "", "授权连通测试"),
+            ("baidu", "https://pan.baidu.com/s/1ALHofUbw1FAbWQfcJwxK-Q?pwd=9ecf", "9ecf", "授权连通测试"),
         ])
         # 不在任务列表里产生多余任务卡片
         self.assertEqual(core.list_transfer_jobs(), [])
@@ -384,9 +384,9 @@ class V1042FixesTests(unittest.TestCase):
         manifest = (Path(core.BASE_DIR).parent / "fnos" / "package" / "manifest").read_text(encoding="utf-8")
         m_ver = next(line.split("=", 1)[1].strip() for line in manifest.splitlines()
                      if line.strip().startswith("version"))
-        self.assertEqual(core.VERSION, "1.0.62")
-        self.assertEqual(mcp_server.VERSION, "1.0.62")
-        self.assertEqual(m_ver, "1.0.62")
+        self.assertEqual(core.VERSION, "1.0.63")
+        self.assertEqual(mcp_server.VERSION, "1.0.63")
+        self.assertEqual(m_ver, "1.0.63")
 
         html = (Path(core.BASE_DIR) / "static" / "index.html").read_text(encoding="utf-8")
         js = (Path(core.BASE_DIR) / "static" / "app.js").read_text(encoding="utf-8")
@@ -402,9 +402,9 @@ class V1042FixesTests(unittest.TestCase):
         try:
             key = web.ui_token()
             fake_release = json.dumps({
-                "tag_name": "v1.0.63",
+                "tag_name": "v1.0.64",
                 "body": "每日更新修复体验问题",
-                "html_url": "https://github.com/kaixin88/kuaiying/releases/tag/v1.0.63",
+                "html_url": "https://github.com/kaixin88/kuaiying/releases/tag/v1.0.64",
             }).encode("utf-8")
 
             class FakeResp:
@@ -421,8 +421,8 @@ class V1042FixesTests(unittest.TestCase):
                 info = web.check_app_update()
             self.assertTrue(info["ok"])
             self.assertTrue(info["has_update"])
-            self.assertEqual(info["current_version"], "1.0.62")
-            self.assertEqual(info["latest_version"], "1.0.63")
+            self.assertEqual(info["current_version"], "1.0.63")
+            self.assertEqual(info["latest_version"], "1.0.64")
         finally:
             server.shutdown()
             server.server_close()

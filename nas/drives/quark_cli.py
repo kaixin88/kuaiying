@@ -24,6 +24,11 @@ except ImportError:
     print("请安装 httpx: pip install httpx")
     sys.exit(1)
 
+try:
+    from drives import quark_web as _qweb
+except ImportError:
+    import quark_web as _qweb  # type: ignore[no-redef]
+
 # ============================================================
 # 常量定义
 # ============================================================
@@ -199,34 +204,54 @@ class CookieManager:
 # ============================================================
 
 class QuarkClient:
-    """夸克网盘客户端"""
+    """夸克网盘客户端（日常网页/目录/分享采用真实 Windows Chrome 指纹，仅下载接口使用官方客户端 UA）"""
     
     def __init__(self, cookie: Optional[str] = None, timeout: float = 30.0):
         self.cookie = cookie or CookieManager.get_cookie()
         if not self.cookie:
             raise ValueError("未配置 Cookie，请先运行 login 命令或设置 QUARK_COOKIE 环境变量")
+        self._initial_pus = ""
         
         self.client = httpx.Client(
             timeout=timeout,
             follow_redirects=True,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/120.0.0.0 Safari/537.36",
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "zh-CN,zh;q=0.9",
-                "Content-Type": "application/json",
-                "Origin": "https://pan.quark.cn",
-                "Referer": "https://pan.quark.cn/",
-            }
+            headers=_qweb.drive_cors_headers(json_content=True),
         )
         self._set_cookies()
     
     def _set_cookies(self):
-        """设置 Cookie"""
+        """设置 Cookie 并补充持久化浏览器设备标识"""
+        device = _qweb.load_or_create_browser_device()
+        self.client.cookies.set("b-user-id", device["b_user_id"], domain=".quark.cn")
+        self.client.cookies.set("xlly_s", "1", domain=".quark.cn")
+        for k, v in (device.get("web_cookies") or {}).items():
+            if k and v:
+                dom = "pan.quark.cn" if k in ("web-grey-id", "web-grey-id.sig", "grey-id",
+                                              "grey-id.sig", "isQuark", "isQuark.sig") else ".quark.cn"
+                self.client.cookies.set(k, str(v), domain=dom)
         for part in self.cookie.split(";"):
             part = part.strip()
             if "=" in part:
                 name, value = part.split("=", 1)
-                self.client.cookies.set(name.strip(), value.strip(), domain=".quark.cn")
+                cname, cval = name.strip(), value.strip()
+                if cname == "__pus":
+                    self._initial_pus = cval
+                self.client.cookies.set(cname, cval, domain=".quark.cn")
+
+    def _sync_rotated_cookies(self) -> None:
+        jar_pairs: Dict[str, str] = {}
+        web_subset: Dict[str, str] = {}
+        web_keys = {"__sdid", "ctoken", "web-grey-id", "web-grey-id.sig",
+                    "grey-id", "grey-id.sig", "isQuark", "isQuark.sig", "b-user-id", "xlly_s"}
+        for c in self.client.cookies.jar:
+            if c.domain and "quark.cn" in c.domain and c.name and c.value is not None:
+                jar_pairs[c.name] = c.value
+                if c.name in web_keys and c.value:
+                    web_subset[c.name] = c.value
+        if web_subset:
+            _qweb.save_browser_web_cookies(web_subset)
+        if self._initial_pus and jar_pairs.get("__puus"):
+            _qweb.persist_rotated_auth_cookies(jar_pairs, self._initial_pus)
     
     def _get_full_url(self, domain: str, path: str, params: Optional[Dict] = None) -> str:
         """构造完整 URL"""
@@ -255,16 +280,25 @@ class QuarkClient:
             else:
                 raise ValueError(f"不支持的请求方法: {method}")
             
+            self._sync_rotated_cookies()
             response.raise_for_status()
-            return response.json()
+            payload = response.json()
+            _qweb.inspect_quark_error(payload)
+            return payload
         except httpx.HTTPStatusError as e:
             # httpx 默认的错误信息只有状态码和 URL，看不到夸克拒绝的原因；
             # 把响应体（夸克的 code/message）并进异常文本，任务卡片和日志里才能看出到底为什么失败。
             body = ""
             try:
                 body = (e.response.text or "").strip()
+                if body.startswith("{"):
+                    _qweb.inspect_quark_error(json.loads(body))
+            except _qweb.QuarkRiskControlError:
+                raise
             except Exception:
-                body = ""
+                pass
+            if e.response.status_code == 429:
+                _qweb.record_risk_cooldown(429, "夸克接口触发频率限制（HTTP 429）")
             print(f"HTTP 错误: {e.response.status_code} {body[:300]}")
             raise httpx.HTTPStatusError(
                 f"Client error '{e.response.status_code} {body[:300]}' for url '{e.response.url}'",
@@ -291,13 +325,15 @@ class QuarkClient:
     
     def list_files(self, folder_id: str = "0", page: int = 1, size: int = 50, 
                    sort: str = "file_name:asc") -> Dict:
-        """列出文件"""
+        """列出文件（附带 fetch_all_file 与 fetch_risk_file_name，防止敏感片名被脱敏成 *** 导致集数漏认）"""
         params = {
             "pdir_fid": folder_id,
             "_page": str(page),
             "_size": str(size),
             "_sort": sort,
             "_fetch_total": "1",
+            "fetch_all_file": "1",
+            "fetch_risk_file_name": "1",
         }
         return self._request("GET", DRIVE_DOMAIN, API_ENDPOINTS["file_sort"], params)
     
@@ -742,12 +778,19 @@ class QRLogin:
         self.timeout = timeout
         self.client = httpx.Client(
             timeout=30.0,
+            follow_redirects=True,
             headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "User-Agent": _qweb.CHROME_UA,
                 "Accept": "application/json, text/plain, */*",
                 "Accept-Language": "zh-CN,zh;q=0.9",
+                "Sec-CH-UA": _qweb.SEC_CH_UA,
+                "Sec-CH-UA-Mobile": "?0",
+                "Sec-CH-UA-Platform": '"Windows"',
             }
         )
+        device = _qweb.load_or_create_browser_device()
+        self.client.cookies.set("b-user-id", device["b_user_id"], domain=".quark.cn")
+        self.client.cookies.set("xlly_s", "1", domain=".quark.cn")
     
     def get_qr_token(self) -> tuple:
         """获取二维码 token"""
@@ -849,20 +892,37 @@ class QRLogin:
             return None
     
     def _get_cookie_by_ticket(self, service_ticket: str) -> str:
-        """使用 service ticket 获取 Cookie"""
-        # 访问用户信息 API 获取 cookie
-        response = self.client.get(
+        """使用 service ticket 获取完整网页会话 Cookie（含 __pus 与滚动 __puus）"""
+        self.client.get(
             f"{PAN_DOMAIN}/account/info",
-            params={"st": service_ticket, "lw": "scan"}
+            params={"st": service_ticket, "lw": "scan"},
+            headers=_qweb.pan_same_origin_headers(f"{PAN_DOMAIN}/"),
         )
-        
-        # 提取 cookie
-        cookies = []
+        # 紧接着像真实网页登录成功一样初始化 clouddrive/config，立即拿到 __puus 与灰度 Cookie
+        try:
+            self.client.get(
+                f"{DRIVE_DOMAIN}/1/clouddrive/config",
+                params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
+                headers=_qweb.drive_cors_headers(json_content=False),
+            )
+            self.client.get(
+                f"{PAN_DOMAIN}/api/client_version",
+                params={"fr": "pc", "platform": "pc"},
+                headers=_qweb.pan_same_origin_headers(f"{PAN_DOMAIN}/"),
+            )
+        except Exception:
+            pass
+        _qweb.clear_risk_cooldown()
+
+        # 按名字去重合并，保留最新值
+        pairs: Dict[str, str] = {}
+        order: List[str] = []
         for cookie in self.client.cookies.jar:
-            if cookie.domain and "quark.cn" in cookie.domain:
-                cookies.append(f"{cookie.name}={cookie.value}")
-        
-        return "; ".join(cookies)
+            if cookie.domain and "quark.cn" in cookie.domain and cookie.name and cookie.value:
+                if cookie.name not in pairs:
+                    order.append(cookie.name)
+                pairs[cookie.name] = cookie.value
+        return "; ".join(f"{k}={pairs[k]}" for k in order)
     
     def login(self) -> Optional[str]:
         """执行扫码登录"""

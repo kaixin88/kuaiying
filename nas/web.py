@@ -218,7 +218,7 @@ def state_payload() -> dict:
             "activity": core.list_activity()}
 
 
-def verify_candidates(items: list[dict], limit: int = 100, workers: int = 8,
+def verify_candidates(items: list[dict], limit: int = 100, workers: int = 3,
                       progress_key: str = "", timeout: float | None = None,
                       preferred_qualities: list[str] | None = None,
                       preferred_drive: str = "") -> list[dict]:
@@ -1028,6 +1028,7 @@ class Handler(BaseHTTPRequestHandler):
         previous_target = cfg["target_drive"]
         allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
                    "download_root", "download_threads", "cleanup_after_download", "subscription_save_mode",
+                   "quark_human_sim", "quark_dwell_min", "quark_dwell_max",
                    "interval_minutes", "verify_sample", "auto_clean_partials", "partial_min_age_hours",
                    "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
                    "random_minute_enabled", "random_minute",
@@ -1042,8 +1043,15 @@ class Handler(BaseHTTPRequestHandler):
                 value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
                 value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
             elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled",
-                         "quiet_hours_enabled", "random_minute_enabled"):
+                         "quiet_hours_enabled", "random_minute_enabled", "quark_human_sim"):
                 value = bool(value)
+            elif key in ("quark_dwell_min", "quark_dwell_max"):
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    raise ValueError("夸克浏览停留时间必须是整数秒")
+                if not 5 <= value <= 240:
+                    raise ValueError("夸克浏览停留时间必须在 5–240 秒之间")
             elif key in ("quiet_hours_start", "quiet_hours_end"):
                 try:
                     value = int(value)
@@ -1101,6 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("至少选择一个有效清晰度")
         if cfg.get("subscription_save_mode") not in ("cloud", "local"):
             raise ValueError("追剧默认保存位置不正确")
+        if int(cfg.get("quark_dwell_max") or 60) < int(cfg.get("quark_dwell_min") or 30):
+            raise ValueError("夸克最长浏览停留秒数不能小于最短浏览停留秒数")
         base = str(cfg.get("ai_base_url") or "").strip().rstrip("/")
         if base and not base.startswith(("http://", "https://")):
             raise ValueError("AI 接口地址必须以 http:// 或 https:// 开头")

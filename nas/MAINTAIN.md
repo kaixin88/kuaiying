@@ -64,10 +64,11 @@ nas/
 ├── auth.py              # 扫码会话、Cookie 登录、授权状态
 ├── account.py           # 已绑定网盘的昵称/头像，短时缓存，失败不影响授权
 ├── baidu_auth.py        # 百度扫码授权（passport）
-├── qshare.py            # 夸克：转存公开分享 → 建自有分享（CLI/JSON）
+├── qshare.py            # 夸克：转存公开分享（含真实网页协议拟真会话与差量选集）
 ├── gy_share.py          # 光鸭：调用 vendor 客户端完成转存与分享
 ├── baidu_share.py       # 百度：Cookie 直连转存与建分享，另含 Baidu 客户端
-├── drives/quark_cli.py  # 夸克客户端（上传、下载、分享、二维码登录）
+├── drives/quark_cli.py  # 夸克客户端（文件/目录/分片下载/二维码登录，自动同步滚动 Cookie）
+├── drives/quark_web.py  # 夸克 Web 4.6.11 协议级真实浏览器模拟层（零依赖：域名矩阵/Client Hints/ACS签名/停留埋点/风控熔断）
 ├── vendor/guangyapan/   # 光鸭官方客户端运行包（第三方，勿改）
 ├── tests/               # 全量 unittest 回归（含报告整改与跨进程场景）
 ├── systemd/             # 两个 user service 样例
@@ -109,6 +110,12 @@ nas/
 | `internal_search_services` | `[]` | 应用自带 Pansou 的运行时地址，由生命周期脚本通过环境变量注入，不写入配置文件 |
 | `save_root` | `/快影自动追剧` | 网盘保存根目录，必须 `/` 开头且不含 `..` 段 |
 | `interval_minutes` | `60` | 自动追剧间隔，读取时下限 20 |
+| `quiet_hours_enabled` | `true` | 夜间免打扰开关（默认 0–7 点不自动巡检，降低风控风险） |
+| `quiet_hours_start` / `quiet_hours_end` | `0` / `7` | 免打扰起止整点（0–23，支持跨零点如 23–7） |
+| `random_minute_enabled` / `random_minute` | `true` / `-1` | 固定巡检分钟错峰（`-1` 表示首次自动随机抽取 0–59 并写回配置） |
+| `quark_human_sim` | `true` | **1.0.63** 夸克真实网页协议级拟人保护开关（默认开启，零外部依赖） |
+| `quark_dwell_min` / `quark_dwell_max` | `30` / `60` | **1.0.63** 每次夸克转存前的拟人浏览停留窗口（秒，范围 5–180 / `min`–240，默认 30–60 秒） |
+| `subscription_save_mode` | `"cloud"` | 自动追剧默认保存位置：`"cloud"`（仅网盘）或 `"local"`（转存后下载到 NAS） |
 | `request_timeout` | `25` | 单次搜索请求超时，仅配置文件可改 |
 | `verify_links` | `true` | 追剧落库时是否验活，仅配置文件可改 |
 | `verify_sample` | `40` | 每轮复核条数，下限 1 |
@@ -161,7 +168,10 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 | 路径 | 内容 | 权限/说明 |
 | --- | --- | --- |
-| `data/auth/cookies.json` | 夸克、百度 Cookie | 写入时 `chmod 600` |
+| `data/auth/cookies.json` | 夸克、百度 Cookie（夸克含自动滚动刷新的 `__puus`/`__sdid`/`ctoken`） | 写入时 `chmod 600` |
+| `data/auth/quark-web-state.json` | 夸克本机固定模拟浏览器指纹（`b-user-id`、Canvas/WebGL/Audio 哈希及灰度 Cookie） | 写入时 `chmod 600`，勿入库 |
+| `data/auth/quark-transfer-pace.json` | 夸克最近一次成功转存时间戳（用于多剧连续转存时强制 20–40s 错峰） | 写入时 `chmod 600`，勿入库 |
+| `data/auth/quark-cooldown.json` | 夸克命中 `41029/41030/41031/45058/429` 风控时的冷却熔断截止时间 | 写入时 `chmod 600`，恢复后自动清除 |
 | `data/auth/guangya-state/` | 光鸭客户端访问令牌状态 | 由 vendor 客户端维护 |
 | `data/auth/guangya-profile/` | 光鸭客户端 profile | 同上 |
 | `data/ui-token.txt` | 网页访问密钥 | 文件权限 0600；文件存在且长度 ≥32 时复用；删除即轮换 |
@@ -339,7 +349,7 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度只保留�
 - 子进程把最后一行 stdout 输出为 JSON；`core` 解析最后一行，失败取 `error/stage`。
 - 子进程失败必须 `ok: false` 并给出可读原因；`core.save_to_drive()` 负责抛异常。
 - **`core.save_to_drive()` 成功时只返回 `drive/share_url/passcode/folder`，没有 `ok` 字段。** 调用方判断成功要看 `share_url` 或直接依赖异常，不能查 `ok`（`jobs.py` 曾因此把所有真实任务误判失败，已修复并有回归测试）。
-- 超时 600 秒；`qshare` 等转存任务完成后再建分享，`baidu_share` 等待文件出现在目标目录后再建分享。
+- 超时 900 秒（1.0.63 上调以容纳默认 30–60 秒拟人停留与多批次差量转存）；固定传 `--no-share` 只转存不建分享。
 - `candidate` 至少包含 `share_url`、`pan_type`、`passcode`、`quality`、`raw_title`。
 
 ### 5.3 下载与清理能力矩阵
@@ -361,6 +371,67 @@ Cookie 保存校验：必须有 `=`；百度必须含 `BDUSS`。百度只保留�
 - 百度：`list_own(..., with_dlink=True)` 取下载地址，请求头需 `netdisk` UA 和 `pan.baidu.com` Referer；同样 `.part` + 大小核对。清理 `/api/filemanager` 只接受 `errno == 0`。
 - 光鸭：下载到 `.` 开头的 staging 目录，要求批次出现 `SUCCEEDED` 且有文件，再把唯一顶层项移动到目标；失败保留 staging 供排查。`cleanup_remote("guangya")` 永远抛错，这是客户端能力限制，不是遗漏。
 - 所有下载拒绝网盘根目录（夸克 `fid == "0"`、百度空路径、光鸭空 parent）。
+
+### 5.4 夸克真实网页协议级拟人模拟与风控治理契约（1.0.63 新增，后续改动必读）
+
+> **架构铁律**：**严禁**引入 Playwright / Patchright / Chromium / Xvfb 或外部 Docker 浏览器容器（实测镜像高达 1.42 GB，无官方 Linux ARM64 Chrome，且飞牛受限应用账号 `kuaiyingauto (uid=999)` 无 Docker 控制权限）。夸克防风控一律通过 `drives/quark_web.py` 在纯 Python + `httpx` 层完整复现真实 Windows Chrome 网页会话（安装包零外部依赖，体积保持 ~20.9 MB）。
+
+后续维护者修改夸克相关代码时，**必须严守以下 7 条不变量（均已由 `tests/test_v1063_quark_web_sim.py` 锁死）**：
+
+1. **无痕探盘隔离（最核心防风控红线）**
+   - `core.verify_link("quark", ...)`（链接验活）和 `core.probe_quark_share(...)`（递归探查分享目录体积与真实集数）**必须使用 `quark_web.anonymous_probe_headers()` 发起无痕访客请求，严禁携带用户的夸克登录 Cookie，严禁发送 `kuaiying-nas/1.0` UA**。
+   - 公开分享的 `token` 与 `detail` 在未登录态下完全可读（且会自动复用访客 `__sdid` Cookie）。这保证了日常搜剧和每小时自动巡检对用户真实账号产生 **0 次请求暴露**，只有真正发现缺集需要转存时才动用账号。
+
+2. **真实网页域名与参数矩阵（对齐 `cloud-drive-web 4.6.11`）**
+   - **分享域 `https://drive-h.quark.cn`**：承接全部三个分享接口——`POST /1/clouddrive/share/sharepage/token`、`GET /1/clouddrive/share/sharepage/detail`（必须带 `ver=2&_size=50&_sort=file_type:asc,file_name:asc`）、`POST /1/clouddrive/share/sharepage/save`。不要再改回旧版的 `drive.quark.cn` 或 `drive-pc.quark.cn` 调 `save`！
+   - **网盘域 `https://drive-pc.quark.cn`**：承接 `/1/clouddrive/config`、`/1/clouddrive/share/sharepage/dir?aver=1`、`/1/clouddrive/file/sort`、`/1/clouddrive/file`、`/1/clouddrive/task`（轮询间隔遵循响应 `metadata.tq_gap` + 随机抖动）。
+   - **会员域 `https://drive-member-h.quark.cn`**：承接 `/1/clouddrive/member?fetch_subscribe=true&_ch=home&fetch_identity=true`。
+   - **`file/sort` 必带防脱敏参数**：`QuarkClient.list_files()` 必须保留 `fetch_all_file=1` 与 `fetch_risk_file_name=1`，否则夸克会把部分敏感剧名脱敏成 `***.mkv`，导致集数识别失败并触发死循环重存。
+
+3. **读写/下载双 UA 严格隔离（严禁混用）**
+   - 网页、分享、目录、账号接口统一使用 `quark_web.CHROME_UA` 及配套高熵 Client Hints（`Sec-CH-UA*`、`Sec-Fetch-*`、`Priority: u=1, i`）。
+   - **唯独 `QuarkClient.get_download_url()` 及分片下载流保留 `DOWNLOAD_UA`（`quark-cloud-drive/3.14.2` 客户端 UA）**——这是绕过非 SVIP/大文件下载 `code 23018 (download file size limit)` 的必要条件，绝不能把下载接口也改成浏览器 UA，也绝不能把客户端 UA 泄漏回网页分享接口。
+
+4. **完整网页握手、ACS 反作弊环境签名与时间自洽**
+   - 每次真实转存由 `QuarkSharePageSession` 执行：先 `GET https://pan.quark.cn/s/<id>` 文档导航 → 同源 `/api/computerinfo`、`/api/config`、`/api/client_version`、`/api/desktop_buwang_config`、`/api/ab`、`/account/info` → `/clouddrive/config` 与 `/member` → `devices/ever_login`、`file/category`、`account/usercode` → `drive-h` `token` & `detail` → `share/mypage/detail` + `update_list` → `api-album` POST 预热 → `dw-data-channel.quark.cn/api/v1/web/report?type=acs&app=6`（签名算法：`SHA256("POST/api/v1/web/reportapp=6&type=acs" + MD5(body) + _ts + _nonce)`，载荷固定 `wdr=false,hle=0` 及本机持久化的 `quark-web-state.json` 设备哈希）→ `track.lc.quark.cn/collect` 的 `pageview` → **真实停留浏览 `30–60 秒`（可配置）** → 上报 `function_savefolder` 点击与 `onlinetime (page_time)` → `drive-pc` 目录选择器请求 → `drive-h` `save`（整包 payload 与真机 Chrome 158 完全一致：`pwd_id/stoken/pdir_fid/to_pdir_fid/pdir_save_all:true/scene:"link"`，不带空数组）→ `drive-pc` `/task?task_id=...&retry_index=N` 按 `metadata.tq_gap` 轮询。
+   - **时间参数以真机 Chrome 4.6.11 抓包为准**：网页端 `token/detail/save` 均**不携带** `__dt/__t`（`__dt` 仅出现在第三方脚本中，已被 1.0.63 移除）；拟人停留真实发生在浏览阶段并由 `track.lc` 的 `page_time` 反映。
+
+5. **滚动 Cookie 自动续期安全边界**
+   - 夸克服务端在 `/clouddrive/config`、`/member`、`token` 等响应中通过 `Set-Cookie` 滚动刷新 `__puus`、`__sdid`、`ctoken`。`persist_rotated_auth_cookies()` 会原子合并回写到 `data/auth/cookies.json`，但**仅在当前 `cookies.json` 的 `__pus` 与会话启动时一致时才允许写回**，防止用户已解绑或换号后被后台旧任务覆盖。
+
+6. **全局错峰与风控熔断保护**
+   - 两次真实夸克转存之间通过 `quark-transfer-pace.json` 自动保持 `20–40 秒` 间隔；
+   - 一旦响应命中 `41029 / 41030 (USER_SAVE_ILLEGAL) / 41031 / 45058 (VISIT_LIMIT) / HTTP 429`，立即写入 `quark-cooldown.json` 冷却 30 分钟，且 **`qshare.py` 严禁在命中风控错误时降级为 10 个一批分片连刷**。
+
+7. **后续夸克网页前端改版时的 5 分钟维护方法**
+   - 若未来夸克网页包从 `4.6.11` 大版本升级：只需在桌面 Chrome 打开任意 `https://pan.quark.cn/s/<id>`，在 DevTools Network 中核对 `WEB_BUNDLE_VERSION`、`BAXIA_VERSION`、`sharepage/*` 域名及 `dw-data-channel` 签名逻辑，按需更新 `drives/quark_web.py` 顶部常量并运行 `python -m unittest tests.test_v1063_quark_web_sim -v` 验证即可。
+
+8. **设备环境指纹固化（逐机唯一）与 Windows 真机采集导入流程**
+   - `quark-web-state.json` 中的 `profile` 固定保存全部 34 段 ACS 环境字段（`uss`/`dpr`/`ua`/`wglr`/`wglext`/`cfp`/`afp`/`mfp`/`estr`/`fts`/`dtf`/`owih`/`tse`/`umidtoken` 等）；`build_acs_body()` 只把 `dtm`（探测耗时）、`ucid`、`guid` 设为会话动态值，其余全部取自固化 `profile`，并按浏览器真实 `encodeURIComponent` 规则编码（保留 `!'()*` 不转义）。
+   - **禁止全量安装共用同一套设备指纹**：`load_or_create_browser_device()` 在首次运行时以本机随机 `b_user_id` 为种子调用 `generate_device_profile()`，从常见真实 Windows 屏幕分辨率/缩放（10 种）× GPU 型号/显存（15 种）池中抽取组合，并用 HMAC-SHA256 为 `cfp/afp/mfp/estr/fts/dtf/wglext` 和 `umidtoken` 各派生唯一 64 位哈希；同一台 NAS 永久稳定，不同 NAS 互不相同。旧版（所有安装共用同一 `DEFAULT_DEVICE_PROFILE`）升级后会自动换发本机唯一画像。
+   - **推荐上线前执行一次 Windows 真机采集，让指纹与目标硬件完全一致**：
+     1. 在任一 Windows 电脑（已装 Google Chrome 与 `pip install playwright`）运行：
+        ```powershell
+        python tools/capture_windows_chrome_profile.py --out quark-web-state.windows.json --wait-seconds 12
+        ```
+        脚本会用真实桌面 Chrome 打开分享页、截获 `dw-data-channel.quark.cn/api/v1/web/report?type=acs` 报文并解析出真实的 `cfp/afp/...` 字段（不导出用户登录 Cookie）。
+     2. 把采集 JSON 与合并脚本一起上传到 NAS，再执行合并（自动保留 NAS 现有 `web_cookies` 与登录态）：
+        ```powershell
+        scp E:\opencode\kuaiying\tools\merge_quark_device_profile.py C:\temp\quark-web-state.windows.json root@<NAS_IP>:/tmp/
+        ```
+        ```bash
+        python3 /tmp/merge_quark_device_profile.py /tmp/quark-web-state.windows.json \
+          --target /vol1/@appdata/KuaiyingAuto/data/auth/quark-web-state.json
+        chown kuaiyingauto:kuaiyingauto /vol1/@appdata/KuaiyingAuto/data/auth/quark-web-state.json
+        chmod 600 /vol1/@appdata/KuaiyingAuto/data/auth/quark-web-state.json
+        appcenter-cli stop KuaiyingAuto && appcenter-cli start KuaiyingAuto
+        ```
+        > 说明：`tools/` 仅开发/维护机工具，不打入飞牛安装包，按需 scp 到 NAS `/tmp` 执行即可。
+     3. 重启后新建一次转存即会用采集到的真实 Windows Chrome 设备画像上报。
+
+9. **与真实浏览器仍存在但不影响主交易的边界（运维知悉即可）**
+   - Python 模拟已覆盖真实网页的核心请求链（文档导航、全部环境自检/配置/会员/设备/分类/预热/目录选择器请求、ACS 签名报告、track 曝光/点击/停留埋点、完整 token/detail/save/task 交易）。
+   - 仍不执行网页静态 JS/图片资源，也不实时运行霸下/永炎（`fireyejs`、`baxiaCommon`、`sufei_data` 对 `pc-unet.quark.cn/web/security` 动态生成的 `bx-ua/bx-umidtoken/bx_et`）、`px.wpk.quark.cn` JS SDK 签名上报、未登录 `uop.quark.cn` 登录 iframe 与阿里云验证码 SDK。上述请求属于浏览器 JS 运行时产物，不参与分享转存接口鉴权；强行伪造无效签名反而会暴露异常，故保持现状不伪造。
 
 ---
 
@@ -506,8 +577,10 @@ Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同�
 | `test_local_download_guard.py`（3） | 本地模式一轮只提交一条下载、已有下载在跑时整轮跳过且不搜索、转存模式同范围不重复转存 |
 | `test_web_cleanup.py`（3） | 四个清理接口：任务清理要 confirm、残留检查/清理字段齐全、重置先拒错短语再清空订阅 |
 | `test_report_fixes.py`（24） | 1.0.21 测试报告回归：下载根不再被 env 覆盖、`..`/`/etc` 拒绝、目录越权 403 基础、语句级自动提交、重复 ALTER 容错、`Top074` 不判集、搜索超时给错误且受预算限制、并发 atomic_json、threads 写回、取消清 `.part`、state 隐藏搜索服务、非法任务 id |
+| `test_v1062_download_dir.py`（13） | 1.0.62 下载目录权限引导、授权命令生成与白名单登记、飞牛环境可写探测 |
+| `test_v1063_quark_web_sim.py`（5） | 1.0.63 夸克真实网页协议模拟：无痕探盘零账号 Cookie 泄漏、ACS 签名逐字节对账、完整分享页会话与埋点链路、滚动 `__puus` 自动续期与换号隔离、下载客户端 UA 隔离、`41030` 风控熔断禁降级、设置接口停留秒数校验 |
 
-测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
+测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。全量共 **413 项**用例（含 2 项按平台条件跳过）。
 
 ### 9.2 部署后
 
@@ -602,7 +675,7 @@ loginctl enable-linger $USER
 
 1. 读本文 §0、§3、§7，确认改动不越界、不破坏安全不变量。
 2. `git -C <repo> log --oneline -5` 和 `status`，确认工作区干净、没有未推送提交。
-3. 跑本地 221 项测试，记录基线。
+3. 跑本地全量 **413 项**测试（`python -m unittest discover -s tests -q`），记录基线；飞牛打包使用 `powershell -File fnos/build.ps1`（自动先跑全量测试再打 `.fpk`）。
 4. 需要看真实配置时通过 SSH 读 NAS 的 `config.json` 和 `data/`，**不要复制进仓库**。
 5. 改代码：业务规则进 `core/jobs/downloads`，协议进 `web`，展示进 `static`。
 6. 加/改测试；至少覆盖失败路径和清理保护。

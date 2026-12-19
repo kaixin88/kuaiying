@@ -27,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.62"
+VERSION = "1.0.63"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -214,6 +214,10 @@ DEFAULT_CONFIG = {
     "download_threads": 4,
     "cleanup_after_download": False,
     "subscription_save_mode": "cloud",
+    # 1.0.63：夸克真实网页协议级拟人模拟（零外部依赖，默认开启，转存前浏览停留 30–60 秒）
+    "quark_human_sim": True,
+    "quark_dwell_min": 30,
+    "quark_dwell_max": 60,
     "auto_clean_partials": True,
     "partial_min_age_hours": 24,
     "ai_base_url": "",
@@ -337,9 +341,16 @@ def humanize_drive_error(text: str) -> str:
             or "disk full" in low or "storage full" in low or "over quota" in low
             or re.search(r'["\']?errno["\']?\s*[:=]\s*-32\b', low)):
         return "网盘容量不足，请清理空间或换个接收盘后再试"
+    if ("41029" in raw or "41030" in raw or "41031" in raw or "45058" in raw
+            or "风控" in raw or "冷却" in raw or "save_forbidden" in low or "visit_limit" in low):
+        if "冷却" in raw or "夸克提示" in raw:
+            return raw[:220]
+        return "夸克提示当前操作触发风控或访问频率限制，已自动暂停重试保护账号，请稍后再试"
     if ("41023" in raw or "41027" in raw or "转存文件数" in raw or "数量超出" in raw
             or "file count limit" in low or re.search(r'["\']?errno["\']?\s*[:=]\s*120\b', low)):
         return "单次转存文件数量超出普通账号限制，系统将优先按小批次转存，请稍后重试"
+    if "429" in raw or "too many requests" in low:
+        return "网盘接口提示请求过于频繁（HTTP 429），已自动限流，请稍后再试"
     if re.search(r'["\']?errno["\']?\s*[:=]\s*(?:105|-9|-12)\b', low):
         return "分享链接已失效或提取码不正确"
     if "401" in raw or "403" in raw or "login" in low or "cookie" in low or "auth" in low:
@@ -488,6 +499,17 @@ def load_config() -> dict:
     cfg["kuaisou_max_items"] = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
     if cfg.get("subscription_save_mode") not in ("cloud", "local"):
         cfg["subscription_save_mode"] = "cloud"
+    cfg["quark_human_sim"] = bool(cfg.get("quark_human_sim", True))
+    try:
+        dmin = int(cfg.get("quark_dwell_min") if cfg.get("quark_dwell_min") is not None else 30)
+    except (TypeError, ValueError):
+        dmin = 30
+    try:
+        dmax = int(cfg.get("quark_dwell_max") if cfg.get("quark_dwell_max") is not None else 60)
+    except (TypeError, ValueError):
+        dmax = 60
+    cfg["quark_dwell_min"] = max(5, min(180, dmin))
+    cfg["quark_dwell_max"] = max(cfg["quark_dwell_min"], min(240, dmax))
     return cfg
 
 
@@ -499,6 +521,17 @@ def save_config(cfg: dict) -> None:
         clean["download_threads"] = max(4, min(6, int(clean.get("download_threads") or 4)))
     except (TypeError, ValueError):
         clean["download_threads"] = 4
+    if "quark_dwell_min" in clean or "quark_dwell_max" in clean:
+        try:
+            qmin = max(5, min(180, int(clean.get("quark_dwell_min") or 30)))
+        except (TypeError, ValueError):
+            qmin = 30
+        try:
+            qmax = max(qmin, min(240, int(clean.get("quark_dwell_max") or 60)))
+        except (TypeError, ValueError):
+            qmax = max(qmin, 60)
+        clean["quark_dwell_min"] = qmin
+        clean["quark_dwell_max"] = qmax
     with CONFIG_LOCK:
         existing = {}
         if CONFIG_FILE.exists():
@@ -946,6 +979,7 @@ def auth_env() -> dict:
     auth = load_auth()
     env["KUAIYING_DATA_DIR"] = str(DATA_DIR)
     env["KUAIYING_AUTH_FILE"] = str(AUTH_FILE)
+    env["KUAIYING_CONFIG_FILE"] = str(CONFIG_FILE)
     if (auth.get("quark") or {}).get("cookie"):
         env["QUARK_COOKIE"] = auth["quark"]["cookie"]
     if (auth.get("baidu") or {}).get("cookie"):
@@ -2864,11 +2898,24 @@ def candidates_from_response(data: dict, title: str, loose: bool = False) -> lis
 def http_json(url: str, method: str = "GET", body: dict | None = None,
               headers: dict | None = None, timeout: int = 25) -> dict:
     payload = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=payload, method=method, headers=headers or {})
-    if payload:
+    hdrs = dict(headers or {})
+    has_ua = any(k.lower() == "user-agent" for k in hdrs)
+    req = urllib.request.Request(url, data=payload, method=method, headers=hdrs)
+    if payload and not any(k.lower() == "content-type" for k in hdrs):
         req.add_header("Content-Type", "application/json")
-    req.add_header("User-Agent", "kuaiying-nas/1.0")
+    if not has_ua:
+        req.add_header("User-Agent", "kuaiying-nas/1.0")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # 若是匿名访问夸克分享接口返回了 __sdid 访客设备 Cookie，缓存起来供后续无痕探盘复用
+        if "quark.cn" in url:
+            try:
+                from drives import quark_web as _qweb
+                for sc in (resp.headers.get_all("Set-Cookie") or []):
+                    m = re.match(r"\s*(__sdid)=([^;]+)", sc)
+                    if m:
+                        _qweb.remember_anon_cookie(m.group(1), m.group(2))
+            except Exception:
+                pass
         raw = resp.read().decode("utf-8", "replace")
     return json.loads(raw) if raw.strip() else {}
 
@@ -2881,7 +2928,11 @@ _VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv", ".m4v"
 def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
                       include_episodes: bool = False, sub_season: int | None = None,
                       qualities: list[str] | None = None, is_movie: bool = False) -> dict:
-    """递归读夸克分享目录，返回真实总大小和文件数（可选附带真实集数覆盖）；读不到返回空字典。"""
+    """递归读夸克分享目录，返回真实总大小和文件数（可选附带真实集数覆盖）；读不到返回空字典。
+
+    1.0.63 风控治理：公开分享探盘走 drive-h.quark.cn 无痕访客请求（ver=2, _size=50, 真实 Chrome 头），
+    绝不携带用户登录 Cookie，彻底消除每小时巡检探盘给用户账号造成的爬虫画像暴露。
+    """
     q_key = ",".join(qualities or [])
     key = f"{url or ''}|q={q_key}|m={int(bool(is_movie))}" if qualities or is_movie else str(url or "")
     now = time.time()
@@ -2897,10 +2948,16 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
     if not match or not cookie:
         return {}
     share_id = match.group(1)
-    headers = {"Cookie": cookie, "Referer": "https://pan.quark.cn/"}
+    from drives import quark_web as _qweb
+    headers = _qweb.anonymous_probe_headers()
+    detail_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
     try:
-        token = http_json("https://drive.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc",
-                          "POST", {"pwd_id": share_id, "passcode": passcode or ""}, headers, 12)
+        token = http_json(
+            "https://drive-h.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
+            "POST",
+            {"pwd_id": share_id, "passcode": passcode or "", "support_visit_limit_private_share": True},
+            headers, 12,
+        )
         stoken = str((token.get("data") or {}).get("stoken") or "")
         if not stoken:
             return {}
@@ -2913,14 +2970,18 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
             if depth > 5 or fid in visited:
                 return
             visited.add(fid)
-            for page in range(1, 6):
+            is_root = "1" if fid == "0" else "0"
+            for page in range(1, 12):
                 params = urllib.parse.urlencode({
-                    "pr": "ucpro", "fr": "pc", "pwd_id": share_id, "stoken": stoken,
-                    "pdir_fid": fid, "force": "0", "_page": str(page), "_size": "200",
-                    "_fetch_share": "1", "_fetch_total": "1",
+                    "pr": "ucpro", "fr": "pc", "uc_param_str": "", "ver": "2",
+                    "pwd_id": share_id, "stoken": stoken,
+                    "pdir_fid": fid, "force": "0", "_page": str(page), "_size": "50",
+                    "_fetch_banner": is_root, "_fetch_share": is_root,
+                    "fetch_relate_conversation": is_root, "_fetch_total": "1",
+                    "_sort": "file_type:asc,file_name:asc",
                 })
-                data = http_json("https://drive.quark.cn/1/clouddrive/share/sharepage/detail?" + params,
-                                 headers=headers, timeout=12)
+                data = http_json("https://drive-h.quark.cn/1/clouddrive/share/sharepage/detail?" + params,
+                                 headers=detail_headers, timeout=12)
                 rows = (data.get("data") or {}).get("list") or []
                 for row in rows:
                     name = str(row.get("file_name") or "")
@@ -2932,7 +2993,7 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
                         sz = int(row.get("size") or 0)
                         total += sz
                         entries.append({"relative": rel, "name": name, "size": sz})
-                if len(rows) < 200:
+                if len(rows) < 50:
                     break
         walk("0", 0)
         if not entries:
@@ -3036,7 +3097,7 @@ def enrich_candidate_sizes(items: list[dict], limit: int = 8,
                                  ttl=ttl, include_episodes=include_episodes,
                                  sub_season=sub_season, qualities=qualities, is_movie=is_movie)
 
-    with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+    with ThreadPoolExecutor(max_workers=min(2, len(targets))) as pool:
         metas = list(pool.map(_probe, targets))
     for item, meta in zip(targets, metas):
         if not meta:
@@ -3461,21 +3522,25 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
 def verify_link(pan: str, url: str, passcode: str = "") -> bool:
     if pan not in DRIVES or detect_pan(url) != pan or urllib.parse.urlparse(url).scheme not in ("http", "https"):
         return False
+    from drives import quark_web as _qweb
     if pan == "quark":
-        match = re.search(r"/s/([A-Za-z0-9]+)", url or "")
+        match = re.search(r"/s/([A-Za-z0-9_-]+)", url or "")
         if not match:
             return False
         try:
-            data = http_json("https://drive.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc",
-                             "POST", {"pwd_id": match.group(1), "passcode": passcode or ""},
-                             {"User-Agent": "Mozilla/5.0"}, 12)
+            data = http_json(
+                "https://drive-h.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
+                "POST",
+                {"pwd_id": match.group(1), "passcode": passcode or "", "support_visit_limit_private_share": True},
+                _qweb.anonymous_probe_headers(), 12,
+            )
             expired = (data.get("data") or {}).get("expired_at")
             return data.get("code") == 0 and bool(data.get("data")) and not (
                 isinstance(expired, (int, float)) and expired < time.time() * 1000)
         except Exception:
             return False
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": _qweb.CHROME_UA})
         with urllib.request.urlopen(req, timeout=12) as resp:
             final_url = str(resp.geturl() or "")
             html = resp.read(30000).decode("utf-8", "replace")
@@ -3520,8 +3585,15 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     filter_spec = cfg.get("_filter_spec")
     if filter_spec and drive in ("quark", "baidu"):
         cmd += ["--filter-json", json.dumps(filter_spec, ensure_ascii=False)]
-    proc = subprocess.run(cmd, cwd=BASE_DIR, env=auth_env(), capture_output=True,
-                          text=True, encoding="utf-8", errors="replace", timeout=600)
+    sub_env = auth_env()
+    if drive == "quark":
+        sub_env["KUAIYING_QUARK_HUMAN_SIM"] = "1" if cfg.get("quark_human_sim", True) else "0"
+        if cfg.get("quark_dwell_min") is not None:
+            sub_env["KUAIYING_QUARK_DWELL_MIN"] = str(cfg["quark_dwell_min"])
+        if cfg.get("quark_dwell_max") is not None:
+            sub_env["KUAIYING_QUARK_DWELL_MAX"] = str(cfg["quark_dwell_max"])
+    proc = subprocess.run(cmd, cwd=BASE_DIR, env=sub_env, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=900)
     lines = [x for x in proc.stdout.splitlines() if x.strip()]
     try:
         result = json.loads(lines[-1]) if lines else {"ok": False, "error": proc.stderr[-1000:]}
@@ -3562,7 +3634,7 @@ def store_resources(db: sqlite3.Connection, sub_id: int, candidates: list[dict],
             return False
 
     if verify and len(valid_items) > 1:
-        with ThreadPoolExecutor(max_workers=min(6, len(valid_items))) as pool:
+        with ThreadPoolExecutor(max_workers=min(3, len(valid_items))) as pool:
             statuses = list(pool.map(_check_one, valid_items))
     else:
         statuses = [_check_one(item) for item in valid_items]

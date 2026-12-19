@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>快影自动追剧</title>
-<link rel="stylesheet" href="static/style.css?v=1.0.62">
+<link rel="stylesheet" href="static/style.css?v=1.0.63">
 </head>
 <body>
 <div id="login" class="login-screen hidden">
@@ -146,6 +146,12 @@
             <label>巡检分钟（0–59，留空 = 自动随机抽取）</label><input id="settingMinute" type="number" min="0" max="59" placeholder="自动抽取">
             <small class="field-help">同一个分钟会一直沿用（例如固定在每小时第 37 分）；改了分钟或清空后保存会重新排期，下一轮巡检起生效。</small>
             <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
+            <label class="switch-line"><span><b>夸克转存稳定性保护（默认开启）</b><small>探盘与登录账号隔离，转存前按正常浏览节奏查看分享内容并选择保存目录，降低触发风控的概率</small></span><input id="settingQuarkHuman" type="checkbox" role="switch"></label>
+            <div class="time-range">
+              <div><label>最短浏览停留（秒）</label><input id="settingQuarkDwellMin" type="number" min="5" max="180" value="30"></div>
+              <div><label>最长浏览停留（秒）</label><input id="settingQuarkDwellMax" type="number" min="5" max="240" value="60"></div>
+            </div>
+            <small class="field-help">默认每次夸克转存前浏览查看 30–60 秒再保存，多部剧连续更新时自动错峰间隔；遇到风控提示自动冷却保护账号。</small>
             <div class="notice compact"><b>自动追剧按「搜索与下载 → 自动追剧默认保存位置」执行。</b><br>选云端：只转存到网盘；选本地：转存后再自动下载到「NAS 下载目录」。手动「下载到 NAS」不受影响。</div>
           </section>
         </div>
@@ -206,7 +212,7 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.62</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.63</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
@@ -286,7 +292,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=1.0.62"></script>
+<script src="static/app.js?v=1.0.63"></script>
 </body></html>
 
 

@@ -23,12 +23,12 @@ from core import (AUTH_FILE, BASE_DIR, DATA_DIR, DRIVE_NAMES, auth_env, clear_dr
 # 不同网盘授权完成后自动转存一份测试文件，验证转存链路连通并建好快影目录；测试文件保留不删除。
 AUTH_TEST_SHARES: dict[str, dict[str, str]] = {
     "quark": {
-        "share_url": "https://pan.quark.cn/s/8709a1ef96f4",
+        "share_url": "https://pan.quark.cn/s/7a3b5cb256f2",
         "passcode": "",
     },
     "baidu": {
-        "share_url": "https://pan.baidu.com/s/19vWrCFOeXhG2LoagmZv-6w?pwd=s3ep",
-        "passcode": "s3ep",
+        "share_url": "https://pan.baidu.com/s/1ALHofUbw1FAbWQfcJwxK-Q?pwd=9ecf",
+        "passcode": "9ecf",
     },
 }
 

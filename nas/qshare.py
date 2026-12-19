@@ -3,12 +3,19 @@
 import argparse
 import json
 import os
+import random
 import re
 import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "drives"))
-from quark_cli import QuarkClient, DRIVE_DOMAIN, API_ENDPOINTS, parse_share_url  # noqa: E402
+from quark_cli import QuarkClient, DRIVE_DOMAIN, DRIVE_H_DOMAIN, API_ENDPOINTS, parse_share_url  # noqa: E402
+try:
+    from drives import quark_web as _qweb  # noqa: E402
+except ImportError:
+    import quark_web as _qweb  # type: ignore[no-redef]  # noqa: E402
+
+_REAL_QUARK_CLIENT = QuarkClient
 
 
 def all_files(client, fid):
@@ -31,7 +38,7 @@ def _find_child(client, parent_fid, name):
     return None
 
 
-def ensure_dir(client, path, cache=None):
+def ensure_dir(client, path, cache=None, human_sim=False):
     """逐级定位（必要时创建）目录并返回 fid。
 
     根因（1.0.40 测试报告 BUG-140-02）：夸克在「同名目录刚建好、列表还没同步出来」时，
@@ -60,8 +67,12 @@ def ensure_dir(client, path, cache=None):
     while depth < len(parts):
         part = parts[depth]
         prefix = "/" + "/".join(parts[:depth + 1])
+        if human_sim:
+            time.sleep(random.uniform(0.55, 1.35))
         found = _find_child(client, fid, part)
         if not found:
+            if human_sim:
+                time.sleep(random.uniform(0.7, 1.5))
             found = _create_with_retry(client, part, fid, prefix)
         cache[prefix] = found
         fid, depth = found, depth + 1
@@ -183,8 +194,9 @@ def collect_share_files(client, share_id, stoken, max_depth=5):
     return files
 
 
-def wait_save_task(client, task_id):
-    for index in range(40):
+def wait_save_task(client, task_id, tq_gap_ms=0, human_sim=False):
+    base_sleep = max(0.45, min(5.0, float(tq_gap_ms) / 1000.0)) if tq_gap_ms else 1.2
+    for index in range(50):
         result = client._request("GET", DRIVE_DOMAIN, "/1/clouddrive/task",
                                  params={"task_id": task_id, "retry_index": index})
         data = result.get("data") or {}
@@ -192,7 +204,14 @@ def wait_save_task(client, task_id):
             return True
         if data.get("status") not in (0, 1, None):
             raise RuntimeError("夸克转存任务失败：" + json.dumps(result, ensure_ascii=False)[:500])
-        time.sleep(2)
+        meta_gap = (result.get("metadata") or {}).get("tq_gap")
+        if meta_gap:
+            try:
+                base_sleep = max(0.45, min(5.0, float(meta_gap) / 1000.0))
+            except (TypeError, ValueError):
+                pass
+        sleep_s = base_sleep + (random.uniform(0.08, 0.35) if human_sim else 0.0)
+        time.sleep(sleep_s)
     return False
 
 
@@ -234,15 +253,17 @@ def _is_real_capacity_error(text: str) -> bool:
             or "insufficient storage" in low or "not enough space" in low)
 
 
-def _save_entries_chunked(client, share_id, stoken, folder, needed, dir_cache=None):
+def _save_entries_chunked(client, share_id, stoken, folder, needed, dir_cache=None, session=None):
     dir_cache = dir_cache if dir_cache is not None else {}
-    fid = ensure_dir(client, folder, dir_cache)
+    human_sim = bool(session and session.human_sim)
+    fid = ensure_dir(client, folder, dir_cache, human_sim=human_sim)
     groups = {}
     for item in needed:
         if item.get("fid"):
             groups.setdefault((item["pdir_fid"], item["rel_dir"]), []).append(item)
     saved_count = 0
     flattened = []
+    batch_idx = 0
     for (share_pdir_fid, rel_dir), group in groups.items():
         rel_parts = [p for p in rel_dir.split("/") if p]
         dest_fid, used_parts, flat_parts = ensure_share_subdir(
@@ -257,25 +278,33 @@ def _save_entries_chunked(client, share_id, stoken, folder, needed, dir_cache=No
         }
         todo = [x for x in group if (x["name"], x["size"]) not in existing]
         for start in range(0, len(todo), QUARK_SAVE_BATCH):
+            if batch_idx > 0 and human_sim:
+                time.sleep(random.uniform(2.8, 5.8))
+            batch_idx += 1
             chunk = todo[start:start + QUARK_SAVE_BATCH]
-            save = client._request(
-                "POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
-                json_data={
-                    "fid_list": [x["fid"] for x in chunk],
-                    "fid_token_list": [x["share_fid_token"] for x in chunk],
-                    "to_pdir_fid": dest_fid,
-                    "pwd_id": share_id,
-                    "stoken": stoken,
-                    "pdir_fid": share_pdir_fid,
-                    "pdir_save_all": False,
-                    "exclude_fids": [],
-                    "scene": "link",
-                },
-            )
+            payload = {
+                "fid_list": [x["fid"] for x in chunk],
+                "fid_token_list": [x["share_fid_token"] for x in chunk],
+                "to_pdir_fid": dest_fid,
+                "pwd_id": share_id,
+                "stoken": stoken,
+                "pdir_fid": share_pdir_fid,
+                "pdir_save_all": False,
+                "exclude_fids": [],
+                "scene": "link",
+            }
+            if session is not None:
+                save = session.save_share(payload)
+            else:
+                save = client._request(
+                    "POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
+                    json_data=payload,
+                )
             if save.get("status") != 200:
                 raise RuntimeError(f"夸克分批转存失败：{json.dumps(save, ensure_ascii=False)[:300]}")
             task_id = (save.get("data") or {}).get("task_id")
-            if task_id and not wait_save_task(client, task_id):
+            tq_gap = (save.get("metadata") or {}).get("tq_gap") or 0
+            if task_id and not wait_save_task(client, task_id, tq_gap_ms=tq_gap, human_sim=human_sim):
                 raise RuntimeError("夸克差量转存任务未完成，请稍后重试")
             saved_count += len(chunk)
     return saved_count, flattened, fid
@@ -291,6 +320,9 @@ def main():
     parser.add_argument("--filter-json", default="")
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--space", action="store_true")
+    parser.add_argument("--dwell-min", type=float, default=-1.0)
+    parser.add_argument("--dwell-max", type=float, default=-1.0)
+    parser.add_argument("--no-human-sim", action="store_true")
     args = parser.parse_args()
     try:
         client = QuarkClient()
@@ -308,8 +340,29 @@ def main():
         if not args.url:
             print(json.dumps({"ok": False, "error": "missing url"}, ensure_ascii=False))
             return
+
         share_id, parsed = parse_share_url(args.url)
-        stoken, raw_title = detail_of(client, share_id, args.passcode or parsed)
+        eff_passcode = args.passcode or parsed or ""
+        is_real_client = isinstance(client, _REAL_QUARK_CLIENT) or type(client).__name__ == "QuarkClient"
+        session = None
+        dwell_seconds = 0.0
+
+        if is_real_client:
+            sim_enabled, cfg_min, cfg_max = _qweb.human_sim_settings()
+            if args.no_human_sim:
+                sim_enabled = False
+            d_min = args.dwell_min if args.dwell_min >= 0 else cfg_min
+            d_max = args.dwell_max if args.dwell_max >= 0 else max(d_min, cfg_max)
+            if sim_enabled:
+                _qweb.enforce_inter_transfer_gap(20.0, 40.0)
+            session = _qweb.QuarkSharePageSession(
+                client, share_id, eff_passcode,
+                human_sim=sim_enabled, dwell_min=d_min, dwell_max=d_max,
+            )
+            stoken, raw_title = session.open_and_verify()
+        else:
+            stoken, raw_title = detail_of(client, share_id, eff_passcode)
+
         if not stoken:
             print(json.dumps({"ok": False, "error": "分享校验失败，请检查链接和提取码"}, ensure_ascii=False))
             return
@@ -320,67 +373,98 @@ def main():
         all_share_files = None
         if args.filter_json and args.no_share:
             filter_spec = json.loads(args.filter_json)
-            all_share_files = collect_share_files(client, share_id, stoken)
+            all_share_files = session.collect_files() if session is not None else collect_share_files(client, share_id, stoken)
             if all_share_files:
                 needed, meta = filter_share_entries(all_share_files, filter_spec)
                 real_coverage = meta.get("real_coverage") or []
                 if meta.get("no_valid_episodes"):
+                    if session is not None:
+                        session.finish_without_save()
                     print(json.dumps({"ok": True, "skipped_all_owned": True, "no_valid_episodes": True,
                                       "title": name, "folder": "", "files": 0,
                                       "real_coverage": []},
                                      ensure_ascii=False))
                     return
                 if meta.get("all_owned"):
+                    if session is not None:
+                        session.finish_without_save()
                     print(json.dumps({"ok": True, "skipped_all_owned": True, "title": name,
                                       "folder": "", "files": 0,
                                       "real_coverage": real_coverage},
                                      ensure_ascii=False))
                     return
                 if len(needed) < len(all_share_files) or len(all_share_files) > QUARK_SAVE_BATCH:
+                    if session is not None:
+                        dwell_seconds = session.wait_human_browsing_before_save()
                     dir_cache = {}
                     saved_count, flattened, _ = _save_entries_chunked(
-                        client, share_id, stoken, folder, needed, dir_cache)
+                        client, share_id, stoken, folder, needed, dir_cache, session=session)
                     if saved_count == 0:
+                        if session is not None:
+                            session.finish_without_save()
                         print(json.dumps({"ok": True, "skipped_all_owned": True, "title": name,
                                           "folder": folder, "files": 0,
                                           "real_coverage": real_coverage},
                                          ensure_ascii=False))
                         return
+                    if session is not None and session.human_sim:
+                        _qweb.mark_transfer_completed()
+                        _qweb.clear_risk_cooldown()
                     print(json.dumps({"ok": True, "title": name, "folder": folder,
                                       "files": saved_count, "selective": len(needed) < len(all_share_files),
                                       "flattened": flattened,
+                                      "dwell_seconds": dwell_seconds,
                                       "real_coverage": real_coverage},
                                      ensure_ascii=False))
                     return
+
+        if session is not None:
+            dwell_seconds = session.wait_human_browsing_before_save()
         dir_cache = {}
-        fid = ensure_dir(client, folder, dir_cache)
+        fid = ensure_dir(client, folder, dir_cache, human_sim=bool(session and session.human_sim))
         try:
-            save = client._request("POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
-                                   json_data={"fid_list": [], "fid_token_list": [], "to_pdir_fid": fid,
-                                              "pwd_id": share_id, "stoken": stoken, "pdir_fid": "0",
-                                              "pdir_save_all": True, "exclude_fids": [], "scene": "link"})
+            whole_payload = {"pwd_id": share_id, "stoken": stoken, "pdir_fid": "0",
+                             "to_pdir_fid": fid, "pdir_save_all": True, "scene": "link"}
+            if session is not None:
+                save = session.save_share(whole_payload)
+            else:
+                save = client._request("POST", DRIVE_DOMAIN, "/1/clouddrive/share/sharepage/save",
+                                       json_data=whole_payload)
             if save.get("status") != 200:
                 raise RuntimeError("save failed: " + json.dumps(save, ensure_ascii=False)[:300])
             task_id = (save.get("data") or {}).get("task_id")
-            if task_id and not wait_save_task(client, task_id):
+            tq_gap = (save.get("metadata") or {}).get("tq_gap") or 0
+            if task_id and not wait_save_task(client, task_id, tq_gap_ms=tq_gap,
+                                              human_sim=bool(session and session.human_sim)):
                 raise RuntimeError("夸克转存任务未完成，请稍后重试")
         except Exception as whole_exc:
-            # 非会员账号整包转存多集目录常因单次文件数限制报错：自动降级为 10 个一批分片转存。
-            if not args.no_share or _is_real_capacity_error(whole_exc):
+            # 非会员账号整包转存多集目录常因单次文件数限制报错：自动降级为 10 个一批分片转存；
+            # 但风控拦截与真实满盘严禁继续降级连刷。
+            if (isinstance(whole_exc, _qweb.QuarkRiskControlError)
+                    or getattr(whole_exc, "code", 0) in _qweb.RISK_CONTROL_CODES
+                    or not args.no_share
+                    or _is_real_capacity_error(whole_exc)):
                 raise
             if all_share_files is None:
-                all_share_files = collect_share_files(client, share_id, stoken)
+                all_share_files = session.collect_files() if session is not None else collect_share_files(client, share_id, stoken)
             if not all_share_files:
                 raise whole_exc
             saved_count, flattened, _ = _save_entries_chunked(
-                client, share_id, stoken, folder, all_share_files, dir_cache)
+                client, share_id, stoken, folder, all_share_files, dir_cache, session=session)
             if saved_count <= 0:
                 raise whole_exc
+            if session is not None and session.human_sim:
+                _qweb.mark_transfer_completed()
+                _qweb.clear_risk_cooldown()
             print(json.dumps({"ok": True, "title": name, "folder": folder,
                               "files": saved_count, "flattened": flattened,
+                              "dwell_seconds": dwell_seconds,
                               "real_coverage": real_coverage},
                              ensure_ascii=False))
             return
+        if session is not None and session.human_sim:
+            _qweb.mark_transfer_completed()
+            _qweb.clear_risk_cooldown()
         items = []
         for _ in range(24):
             items = all_files(client, fid)
@@ -391,7 +475,8 @@ def main():
             print(json.dumps({"ok": False, "error": "saved but empty", "folder": folder}, ensure_ascii=False))
             return
         if args.no_share:
-            out = {"ok": True, "title": name, "folder": folder, "files": len(items)}
+            out = {"ok": True, "title": name, "folder": folder, "files": len(items),
+                   "dwell_seconds": dwell_seconds}
             if real_coverage:
                 out["real_coverage"] = real_coverage
             print(json.dumps(out, ensure_ascii=False))

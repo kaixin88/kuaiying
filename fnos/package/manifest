@@ -1,7 +1,7 @@
 appname = KuaiyingAuto
-version = 1.0.62
+version = 1.0.63
 display_name = 快影自动追剧-影视助手
-changelog = 下载目录权限设置引导：设置页显示下载目录可用/不可用状态，新增「授权命令」一键复制（改第一行路径即可）；开启飞牛「授权目录」；无法写入时给出可操作提示。
+changelog = 提升转存稳定性，更新转存逻辑。
 desc = 装在飞牛 NAS 上的影视聚合搜索与自动追剧助手：支持夸克网盘、百度网盘、光鸭云盘，搜豆瓣片源并校验后转存或下载，点「追剧」后定时巡检、有新集自动更新。夸克与百度用扫码或 Cookie 授权，光鸭用官方客户端扫码授权。
 source = thirdparty
 platform = all

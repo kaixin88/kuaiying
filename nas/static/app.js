@@ -112,6 +112,9 @@ function renderSettings(){
   $('settingRandomMinute').checked=c.random_minute_enabled!==false;
   $('settingMinute').value=(Number.isInteger(Number(c.random_minute))&&Number(c.random_minute)>=0&&Number(c.random_minute)<=59)?Number(c.random_minute):'';
   $('settingMinute').placeholder=(c.random_minute_enabled!==false&&$('settingMinute').value==='')?'自动抽取（保存后固定）':'0–59，留空自动抽取';
+  if($('settingQuarkHuman'))$('settingQuarkHuman').checked=c.quark_human_sim!==false;
+  if($('settingQuarkDwellMin'))$('settingQuarkDwellMin').value=c.quark_dwell_min??30;
+  if($('settingQuarkDwellMax'))$('settingQuarkDwellMax').value=c.quark_dwell_max??60;
   $('settingAutoClean').checked=c.auto_clean_partials!==false;$('settingPartialAge').value=c.partial_min_age_hours||24;
   $('settingAiEnabled').checked=!!c.ai_clean_enabled;$('settingAiBase').value=c.ai_base_url||'';$('settingAiModel').value=c.ai_model||'';
   $('settingAiKey').value='';$('settingAiKey').placeholder=c.ai_api_key_set?'已保存，留空不修改':'未保存';
@@ -899,7 +902,7 @@ $('cleanSubBtn').onclick=async()=>{
 };
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,download_threads:$('settingThreads').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,quiet_hours_enabled:$('settingQuiet').checked,quiet_hours_start:$('settingQuietStart').value,quiet_hours_end:$('settingQuietEnd').value,random_minute_enabled:$('settingRandomMinute').checked,random_minute:$('settingMinute').value===''?'auto':$('settingMinute').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,download_threads:$('settingThreads').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,quiet_hours_enabled:$('settingQuiet').checked,quiet_hours_start:$('settingQuietStart').value,quiet_hours_end:$('settingQuietEnd').value,random_minute_enabled:$('settingRandomMinute').checked,random_minute:$('settingMinute').value===''?'auto':$('settingMinute').value,quark_human_sim:$('settingQuarkHuman')?$('settingQuarkHuman').checked:true,quark_dwell_min:$('settingQuarkDwellMin')?$('settingQuarkDwellMin').value:30,quark_dwell_max:$('settingQuarkDwellMax')?$('settingQuarkDwellMax').value:60,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
   try{await api('/api/settings',{method:'POST',body});settingsDirty=false;$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){
     toast(err.message,true);
     if(/下载目录|授权命令|应用可访问/.test(err.message||'')){
