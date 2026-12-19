@@ -106,7 +106,10 @@ def public_config(cfg: dict) -> dict:
     value.pop("search_services", None)
     value.pop("search_services_configured", None)
     for name in list(value):
-        if name.startswith("kuaisou_"):
+        if name.startswith("kuaisou_") or name in (
+            "quark_human_sim", "quark_dwell_min", "quark_dwell_max",
+            "baidu_human_sim", "baidu_dwell_min", "baidu_dwell_max",
+        ):
             value.pop(name, None)
     return value
 
@@ -437,29 +440,24 @@ def pool_page(title: str, page: int, cfg: dict | None = None, mode="full") -> tu
     return result, {"page": page, "total": total, "page_size": PAGE_SIZE, "has_more": has_more}
 
 def storage_overview() -> dict:
-    """列出当前进程允许且可用于下载的目录（与 validate_download_root 白名单严格一致）。"""
+    """列出当前进程允许且可用于下载的目录（仅应用自有目录与用户明确授权目录，不含系统临时目录）。"""
     docker = Path("/.dockerenv").exists()
+    hint = core.fnos_authorization_hint()
     roots, unauthorized_mounts, seen = [], [], set()
     allowed_bases = core.allowed_download_bases()
 
-    def is_allowed(target: Path) -> bool:
-        for base in allowed_bases:
-            try:
-                target.relative_to(base)
-                return True
-            except ValueError:
-                continue
-        return False
-
     def add(path: str | Path, allow_unlisted: bool = False) -> None:
         try:
-            p = core._safe_resolve(Path(path))
+            raw_p = Path(path)
+            if core._is_link_or_junction(raw_p):
+                return
+            p = core._safe_resolve(raw_p)
             key = str(p)
-            if key in seen or not p.is_dir():
+            if key in seen or not p.is_dir() or core._is_forbidden_download_base(p, fnos=hint["fnos"]):
                 return
             seen.add(key)
             writable = os.access(key, os.W_OK)
-            if is_allowed(p):
+            if core.is_path_allowed(raw_p, bases=allowed_bases):
                 roots.append({"path": key, "writable": writable})
             elif allow_unlisted:
                 unauthorized_mounts.append(key)
@@ -468,14 +466,14 @@ def storage_overview() -> dict:
 
     try:
         add(core.download_root_path())
-    except (OSError, ValueError):
-        # 旧版本可能存了非法下载目录；存储列表仍要能用，方便用户进去改回正常目录。
+    except (OSError, ValueError, PermissionError):
+        # 旧版本可能存了失效下载目录；存储列表仍要能正常展示可用白名单目录供用户改回。
         pass
     for base in allowed_bases:
         add(base)
     add(core.DATA_DIR)
     if os.name == "nt":
-        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
             add(f"{letter}:\\", allow_unlisted=True)
     else:
         try:
@@ -489,28 +487,33 @@ def storage_overview() -> dict:
                               "debugfs", "tracefs", "pstore", "bpf", "configfs", "fusectl",
                               "mqueue", "hugetlbfs"}:
                     continue
-                if mount == "/" or mount.startswith(("/proc", "/sys", "/dev", "/run", "/snap", "/boot",
-                                     "/usr", "/var/lib", "/var/run", "/etc")):
-                    continue
-                if mount.count("/") > 3:
-                    continue
+                if hint["fnos"]:
+                    # 飞牛环境下只识别真实的 /vol<数字> 存储卷，绝不扫描宿主机系统或临时目录
+                    if not re.fullmatch(r"/vol[1-9]\d*", mount):
+                        continue
+                else:
+                    if mount == "/" or mount.startswith((
+                        "/proc", "/sys", "/dev", "/run", "/snap", "/boot",
+                        "/usr", "/var", "/etc", "/tmp", "/private", "/root", "/lib", "/bin", "/sbin",
+                    )):
+                        continue
+                    if mount.count("/") > 3:
+                        continue
                 add(mount, allow_unlisted=True)
         except OSError:
             pass
     roots = sorted(roots, key=lambda x: (not x["writable"], x["path"].count("/"), x["path"]))
     uid = getattr(os, "getuid", lambda: 1000)()
     gid = getattr(os, "getgid", lambda: 1000)()
-    hint = core.fnos_authorization_hint()
-    # 1.0.62：给网页「授权命令」用的示例路径：用户授权的目录优先，其次不受限的挂载盘，最后才是默认位置。
     sample = ""
     for candidate in list(hint.get("accessible_paths") or []) + sorted(unauthorized_mounts):
-        if candidate and candidate not in ("/", "/tmp", "/root"):
-            sample = candidate
+        if candidate and candidate not in ("/", "/tmp", "/var/tmp", "/root", "/etc"):
+            sample = candidate.rstrip("/") + ("/快影下载" if re.fullmatch(r"/vol[1-9]\d*", candidate) else "")
             break
     current = ""
     try:
         current = str(core.download_root_path())
-    except (OSError, ValueError):
+    except (OSError, ValueError, PermissionError):
         pass
     return {"docker": docker, "uid": uid, "gid": gid, "roots": roots[:30],
             "unauthorized_mounts": sorted(unauthorized_mounts)[:20],
@@ -661,18 +664,31 @@ class Handler(BaseHTTPRequestHandler):
                 port = int(self.server.server_address[1])
                 self.json(mcp_config(f"http://127.0.0.1:{port}", ui_token()))
             elif route == "/api/fs":
-                requested = parse_qs(parsed.query).get("path", [""])[0]
-                path = Path(requested).expanduser() if requested else core.download_root_path()
-                path = core.assert_path_allowed(path)
-                if not path.is_dir():
+                if re.search(r"%25(?:2e|2f|5c|00)", parsed.query or "", re.I):
+                    raise PermissionError("路径参数包含不支持的编码序列")
+                requested = parse_qs(parsed.query).get("path", [""])[0].strip()
+                allowed_bases = core.allowed_download_bases()
+                path = core.assert_path_allowed(requested, bases=allowed_bases) if requested else core.download_root_path()
+                if not path.is_dir() or core._is_link_or_junction(path):
                     raise ValueError("目录不存在")
+                if not os.access(path, os.R_OK):
+                    raise PermissionError("这个目录没有读取权限")
                 try:
                     children = list(path.iterdir())
                 except PermissionError:
                     raise PermissionError("这个目录没有读取权限")
-                entries = [{"name": x.name, "path": str(x)} for x in children if x.is_dir()]
+                entries = [
+                    {"name": x.name, "path": str(x)}
+                    for x in children
+                    if not core._is_link_or_junction(x) and x.is_dir() and core.is_path_allowed(x, bases=allowed_bases)
+                ]
                 entries.sort(key=lambda x: x["name"].lower())
-                self.json({"path": str(path), "parent": str(path.parent) if path.parent != path else "",
+                parent_str = (
+                    str(path.parent)
+                    if (path.parent != path and core.is_path_allowed(path.parent, bases=allowed_bases))
+                    else ""
+                )
+                self.json({"path": str(path), "parent": parent_str,
                            "directories": entries[:300]})
             else:
                 self.error("接口不存在", 404)
@@ -958,13 +974,29 @@ class Handler(BaseHTTPRequestHandler):
                 with core.CONFIG_LOCK:
                     self.save_settings(data)
             elif route == "/api/fs/mkdir":
-                parent = core.assert_path_allowed(Path(str(data.get("parent") or "")).expanduser())
-                name = core.safe_filename(str(data.get("name") or ""), "")
-                if not parent.is_dir() or not name:
+                raw_parent = str(data.get("parent") or "").strip()
+                if not raw_parent:
+                    raise ValueError("缺少父目录路径")
+                allowed_bases = core.allowed_download_bases()
+                parent = core.assert_path_allowed(raw_parent, bases=allowed_bases)
+                raw_name = str(data.get("name") or "").strip()
+                if (not raw_name or raw_name in (".", "..")
+                        or any(ch in raw_name for ch in ("/", "\\", "\x00"))
+                        or ".." in raw_name
+                        or re.search(r"%(?:2e|2f|5c|00)", raw_name, re.I)):
+                    raise ValueError("文件夹名称不合法")
+                name = core.safe_filename(raw_name, "")
+                if not parent.is_dir() or core._is_link_or_junction(parent) or not name:
                     raise ValueError("父目录或文件夹名称不正确")
+                if not os.access(parent, os.W_OK):
+                    raise PermissionError("当前目录没有写入权限")
                 target = parent / name
+                if core._is_link_or_junction(target):
+                    raise PermissionError("不允许操作符号链接")
+                core.assert_path_allowed(target, bases=allowed_bases)
                 target.mkdir(exist_ok=False)
-                self.json({"ok": True, "path": str(target)})
+                resolved_target = core.assert_path_allowed(target, bases=allowed_bases)
+                self.json({"ok": True, "path": str(resolved_target)})
             elif route == "/api/subscriptions":
                 if data.get("action") == "remove":
                     core.remove_subscription(int(data["id"]))
@@ -1028,7 +1060,6 @@ class Handler(BaseHTTPRequestHandler):
         previous_target = cfg["target_drive"]
         allowed = {"source_drives", "target_drive", "qualities", "search_services", "save_root",
                    "download_root", "download_threads", "cleanup_after_download", "subscription_save_mode",
-                   "quark_human_sim", "quark_dwell_min", "quark_dwell_max",
                    "interval_minutes", "verify_sample", "auto_clean_partials", "partial_min_age_hours",
                    "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
                    "random_minute_enabled", "random_minute",
@@ -1043,15 +1074,8 @@ class Handler(BaseHTTPRequestHandler):
                 value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
                 value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
             elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled",
-                         "quiet_hours_enabled", "random_minute_enabled", "quark_human_sim"):
+                         "quiet_hours_enabled", "random_minute_enabled"):
                 value = bool(value)
-            elif key in ("quark_dwell_min", "quark_dwell_max"):
-                try:
-                    value = int(value)
-                except (TypeError, ValueError):
-                    raise ValueError("夸克浏览停留时间必须是整数秒")
-                if not 5 <= value <= 240:
-                    raise ValueError("夸克浏览停留时间必须在 5–240 秒之间")
             elif key in ("quiet_hours_start", "quiet_hours_end"):
                 try:
                     value = int(value)
@@ -1109,8 +1133,6 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("至少选择一个有效清晰度")
         if cfg.get("subscription_save_mode") not in ("cloud", "local"):
             raise ValueError("追剧默认保存位置不正确")
-        if int(cfg.get("quark_dwell_max") or 60) < int(cfg.get("quark_dwell_min") or 30):
-            raise ValueError("夸克最长浏览停留秒数不能小于最短浏览停留秒数")
         base = str(cfg.get("ai_base_url") or "").strip().rstrip("/")
         if base and not base.startswith(("http://", "https://")):
             raise ValueError("AI 接口地址必须以 http:// 或 https:// 开头")
@@ -1125,13 +1147,10 @@ class Handler(BaseHTTPRequestHandler):
         cfg["save_root"] = save_root.rstrip("/") or "/快影自动追剧"
         if cfg.get("download_root"):
             cfg["download_root"] = core.validate_download_root(cfg["download_root"])
-            root = Path(cfg["download_root"]).expanduser()
-            if not root.is_absolute():
-                root = core.HOME_DIR / root
             try:
-                root.mkdir(parents=True, exist_ok=True)
+                core.resolve_download_root_dir(cfg["download_root"], cfg=cfg, create=True)
             except OSError as exc:
-                raise ValueError(f"下载目录无法使用：{root}。请确认这个目录存在，且允许本应用写入（{exc.strerror or exc}）")
+                raise ValueError(f"下载目录无法使用：{cfg['download_root']}。请确认这个目录存在，且允许本应用写入（{exc.strerror or exc}）")
         # 刚开启随机分钟但还没抽过号：保存时就抽好并写进配置，页面马上能显示具体分钟。
         if cfg.get("random_minute_enabled", True) and core._minute_or_auto(cfg.get("random_minute")) < 0:
             cfg["random_minute"] = core.patrol_minute(dict(cfg), persist=False)

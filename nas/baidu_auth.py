@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""百度网盘授权：官方 passport 扫码；也支持手动粘贴 Cookie。"""
+"""百度网盘授权：官方 passport 扫码（自动补齐网盘子域 SSO 换票，隔离 passport/pan STOKEN）；也支持手动粘贴 Cookie。"""
 from __future__ import annotations
 
 import base64
@@ -7,13 +7,21 @@ import http.cookiejar
 import io
 import json
 import re
+import sys
 import time
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE / "drives"))
+try:
+    from drives import baidu_web as _bweb  # noqa: E402
+except ImportError:  # pragma: no cover
+    import baidu_web as _bweb  # type: ignore[no-redef]  # noqa: E402
+
+UA = _bweb.EDGE_UA
 
 
 def qr_data_uri(payload: str) -> str:
@@ -58,13 +66,25 @@ def jsonp(text: str) -> dict:
     return _loose_json(text)
 
 
-
 def start_qr(session: dict) -> None:
-    """在线程中运行，session 由调用方持有；成功时写入 cookie。"""
+    """在线程中运行，session 由调用方持有；成功时完成网盘 SSO 换票并写入干净 Cookie。"""
     from core import save_drive_cookie
+    device = _bweb.load_or_create_baidu_device()
     jar = http.cookiejar.CookieJar()
+    init_cookies = {"PANWEB": "1"}
+    if device.get("baiduid"):
+        init_cookies["BAIDUID"] = device["baiduid"]
+        init_cookies["BAIDUID_BFESS"] = device["baiduid"]
+    _bweb.apply_cookies_to_cookiejar(jar, init_cookies)
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    opener.addheaders = [("User-Agent", UA), ("Referer", "https://pan.baidu.com/")]
+    opener.addheaders = [
+        ("User-Agent", UA),
+        ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"),
+        ("Sec-CH-UA", _bweb.SEC_CH_UA),
+        ("Sec-CH-UA-Mobile", "?0"),
+        ("Sec-CH-UA-Platform", '"Windows"'),
+        ("Referer", "https://pan.baidu.com/"),
+    ]
 
     def get(url: str, params: dict | None = None):
         if params:
@@ -107,12 +127,22 @@ def start_qr(session: dict) -> None:
         get("https://passport.baidu.com/v3/login/main/qrbdusslogin", {
             "bduss": bduss, "loginVersion": "v4", "qrcode": 1, "tpl": "netdisk", "apiver": "v3",
             "tt": int(time.time() * 1000), "v": int(time.time() * 1000)})
-        opener.open("https://pan.baidu.com/disk/main", timeout=35).read(1000)
-        cookies = [c for c in jar if "baidu.com" in (c.domain or "")]
-        cookie = "; ".join(f"{c.name}={c.value}" for c in cookies)
-        if "BDUSS=" not in cookie:
-            cookie = "BDUSS=" + bduss + ("; " + cookie if cookie else "")
+        # 触发 passport -> pan.baidu.com 的完整 SSO 换票链，补齐 .pan.baidu.com 专属 STOKEN 与 PANPSC
+        try:
+            opener.open(
+                "https://passport.baidu.com/v3/login/api/auth/?return_type=5&tpl=netdisk"
+                "&u=https%3A%2F%2Fpan.baidu.com%2Fdisk%2Fmain",
+                timeout=35,
+            ).read(2000)
+        except Exception:
+            pass
+        try:
+            opener.open("https://pan.baidu.com/disk/main", timeout=35).read(2000)
+        except Exception:
+            pass
+        cookie = _bweb.extract_clean_cookie_from_jar(jar, fallback_bduss=bduss)
         save_drive_cookie("baidu", cookie)
+        _bweb.persist_rotated_baidu_cookies(jar, bduss)
         try:
             import account
             import auth
@@ -125,5 +155,3 @@ def start_qr(session: dict) -> None:
         session.update(state="success", message="百度网盘授权成功", qr=None, payload=None)
     except Exception as exc:
         session.update(state="error", message=str(exc))
-
-

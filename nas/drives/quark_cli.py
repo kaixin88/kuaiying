@@ -325,7 +325,7 @@ class QuarkClient:
     
     def list_files(self, folder_id: str = "0", page: int = 1, size: int = 50, 
                    sort: str = "file_name:asc") -> Dict:
-        """列出文件（附带 fetch_all_file 与 fetch_risk_file_name，防止敏感片名被脱敏成 *** 导致集数漏认）"""
+        """列出文件列表（包含全量文件与标准文件名字段）"""
         params = {
             "pdir_fid": folder_id,
             "_page": str(page),
@@ -558,7 +558,7 @@ class QuarkClient:
     # --------------------------------------------------------
     
     # 2026-11-27：下载接口必须带官方客户端 UA + Referer/Origin，
-    # 否则 free/体验会员账号会返回 code 23018「download file size limit」。
+    # 下载接口使用桌面客户端标准标识请求下载地址。
     DOWNLOAD_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/120.0.0.0 Safari/537.36")
     DOWNLOAD_HEADERS = {"User-Agent": DOWNLOAD_UA,

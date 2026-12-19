@@ -17,12 +17,12 @@ UI_PORT="${KUAIYING_UI_PORT:-18765}"
 GATEWAY_PREFIX="/app/KuaiyingAuto"
 
 export HOME="${TRIM_PKGHOME:-${DATA_ROOT}}"
-export TMPDIR="${TRIM_PKGTMP:-/tmp}"
+export TMPDIR="${TRIM_PKGTMP:-${DATA_ROOT}/tmp}"
 export PYTHONPATH="${CODE_DIR}:${APP_DIR}/pylib"
 export PYTHONUNBUFFERED=1
 PYTHON_BIN=""
 
-mkdir -p "${DATA_ROOT}/data" "${TRIM_PKGTMP:-/tmp}"
+mkdir -p "${DATA_ROOT}/data" "${TMPDIR}"
 # 1.0.50：启动时把超过 5MB 的旧日志滚动成 kuaiying.log.1（只留一份），避免系统盘被日志写满。
 if [ -f "$LOG_FILE" ]; then
     _log_size="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d '[:space:]')"

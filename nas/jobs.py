@@ -678,13 +678,8 @@ def start_job(candidate: dict, title: str, action: str, drive: str, cleanup: boo
     if candidate.get("pan_type") != drive or core.detect_pan(candidate.get("share_url") or "") != drive:
         raise ValueError("分享所属网盘与接收网盘不一致")
     if action == "download":
-        if download_root:
-            download_root = core.validate_download_root(download_root)
-        root = Path(download_root).expanduser() if download_root else core.download_root_path()
-        if not root.is_absolute():
-            root = core.HOME_DIR / root
-        root.mkdir(parents=True, exist_ok=True)
-        download_root = str(root.resolve())
+        root = core.resolve_download_root_dir(download_root, create=True)
+        download_root = str(root)
     else:
         cleanup = False
         download_root = ""
@@ -771,14 +766,9 @@ def start_fetch(drive: str, remote_path: str, mode: str, title: str, download_ro
     if not remote_path:
         raise ValueError("缺少网盘文件路径")
     mode = "folder" if mode == "folder" else "file"
-    if download_root:
-        download_root = core.validate_download_root(download_root)
-    root = Path(download_root).expanduser() if download_root else core.download_root_path()
-    if not root.is_absolute():
-        root = core.HOME_DIR / root
-    root.mkdir(parents=True, exist_ok=True)
+    root = core.resolve_download_root_dir(download_root, create=True)
     candidate = {"pan_type": drive, "share_url": remote_path, "raw_title": title, "quality": mode}
-    return _submit(candidate, title, "fetch", drive, False, str(root.resolve()), subscription_id, run_fetch)
+    return _submit(candidate, title, "fetch", drive, False, str(root), subscription_id, run_fetch)
 
 
 def cancel_job(job_id: int) -> dict:

@@ -31,8 +31,8 @@ def _clean_avatar(value) -> str:
     url = str(value or "").strip()
     if not url.startswith(("http://", "https://")) or len(url) > 600:
         return ""
-    # 设置页可能通过 HTTPS 反向代理访问，统一把夸克头像升级到 HTTPS，避免混合内容拦截。
-    if url.startswith("http://") and "image.quark.cn/" in url:
+    # 设置页可能通过 HTTPS 反向代理访问，统一把夸克/百度头像升级到 HTTPS，避免混合内容拦截。
+    if url.startswith("http://") and any(h in url for h in ("image.quark.cn/", "bdimg.com/", "bdstatic.com/")):
         url = "https://" + url[len("http://"):]
     return url
 

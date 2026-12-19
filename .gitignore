@@ -33,3 +33,4 @@ fnos/*.fpk
 *优化升级*.md
 # 本机设备指纹采集产物（避免硬件画像入库）
 tools/quark-web-state*.json
+tools/baidu-web-state*.json

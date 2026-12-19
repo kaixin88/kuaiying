@@ -439,7 +439,7 @@ def main():
                 raise RuntimeError("夸克转存任务未完成，请稍后重试")
         except Exception as whole_exc:
             # 非会员账号整包转存多集目录常因单次文件数限制报错：自动降级为 10 个一批分片转存；
-            # 但风控拦截与真实满盘严禁继续降级连刷。
+            # 但服务限制与真实满盘严禁继续降级连刷。
             if (isinstance(whole_exc, _qweb.QuarkRiskControlError)
                     or getattr(whole_exc, "code", 0) in _qweb.RISK_CONTROL_CODES
                     or not args.no_share

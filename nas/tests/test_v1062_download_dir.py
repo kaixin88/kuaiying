@@ -163,7 +163,8 @@ class ApiStorageTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.temp.name)
-        self.old = (core.CONFIG_FILE, core.DB_FILE, core.DATA_DIR)
+        self.old = (core.HOME_DIR, core.CONFIG_FILE, core.DB_FILE, core.DATA_DIR)
+        core.HOME_DIR = self.root
         core.CONFIG_FILE = self.root / "config.json"
         core.DB_FILE = self.root / "test.db"
         core.DATA_DIR = self.root / "data"
@@ -171,7 +172,7 @@ class ApiStorageTests(unittest.TestCase):
                               search_services=[], verify_links=False))
 
     def tearDown(self):
-        core.CONFIG_FILE, core.DB_FILE, core.DATA_DIR = self.old
+        core.HOME_DIR, core.CONFIG_FILE, core.DB_FILE, core.DATA_DIR = self.old
         self.temp.cleanup()
 
     def test_storage_overview_carries_permission_command(self):

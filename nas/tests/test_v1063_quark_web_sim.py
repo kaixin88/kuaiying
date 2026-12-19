@@ -343,42 +343,16 @@ class QuarkWebProtocolTests(TempEnvMixin, unittest.TestCase):
         self.assertEqual(len(save_attempts), 1, "触发 41030 风控后严禁继续降级分批连刷 save")
         self.assertIsNotNone(quark_web.check_risk_cooldown())
 
-    def test_settings_api_persists_and_validates_quark_dwell_window(self):
-        """设置接口默认 30–60s，支持保存自定义拟人浏览窗口，并拒绝 min > max 的非法配置。"""
-        cfg = core.load_config()
-        self.assertTrue(cfg["quark_human_sim"])
-        self.assertEqual(cfg["quark_dwell_min"], 30)
-        self.assertEqual(cfg["quark_dwell_max"], 60)
+    def test_internal_pacing_defaults_active_and_hidden_from_public_config(self):
+        """内部会话节奏默认启用（30–60s），且不对前端 public_config 暴露内部实现字段。"""
+        enabled, dmin, dmax = quark_web.human_sim_settings()
+        self.assertTrue(enabled)
+        self.assertEqual((dmin, dmax), (30.0, 60.0))
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
-        t = threading.Thread(target=server.serve_forever, daemon=True)
-        t.start()
-        try:
-            token = web.ui_token()
-            base = f"http://127.0.0.1:{server.server_port}"
-
-            def post_settings(payload):
-                req = urllib.request.Request(
-                    f"{base}/api/settings",
-                    data=json.dumps(payload).encode("utf-8"),
-                    method="POST",
-                    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                )
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    return resp.status, json.loads(resp.read().decode("utf-8"))
-
-            st, body = post_settings({"quark_human_sim": True, "quark_dwell_min": 35, "quark_dwell_max": 55})
-            self.assertEqual(st, 200)
-            saved = core.load_config()
-            self.assertEqual((saved["quark_dwell_min"], saved["quark_dwell_max"]), (35, 55))
-
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                post_settings({"quark_dwell_min": 80, "quark_dwell_max": 40})
-            self.assertEqual(ctx.exception.code, 400)
-        finally:
-            server.shutdown()
-            server.server_close()
-            t.join(timeout=2)
+        pub = web.public_config(core.load_config())
+        self.assertNotIn("quark_human_sim", pub)
+        self.assertNotIn("quark_dwell_min", pub)
+        self.assertNotIn("quark_dwell_max", pub)
 
 
 if __name__ == "__main__":

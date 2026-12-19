@@ -98,7 +98,7 @@ class DownloadQueueTests(unittest.TestCase):
             self.assertEqual(events[index][1], events[index + 1][1])
 
     def test_waiting_job_shows_queued_then_downloads(self):
-        job_id = core.create_transfer_job(_candidate(), "排队测试", "fetch", "quark", False, "/tmp")
+        job_id = core.create_transfer_job(_candidate(), "排队测试", "fetch", "quark", False, str(core.HOME_DIR / "downloads"))
         held = downloads.DOWNLOAD_LOCK.acquire(blocking=False)
         self.assertTrue(held)
         result: dict = {}

@@ -35,9 +35,10 @@ class DownloadRootEnvTests(ReportFixesBase):
     """1.0.21 实测：设置页改了下载根，被生命周期脚本的 env 又覆盖回去。"""
 
     def test_saved_root_wins_over_env(self):
-        core.CONFIG_FILE.write_text(json.dumps({"download_root": "/tmp/small2"}), encoding="utf-8")
+        custom = str(core.HOME_DIR / "custom_dl")
+        core.CONFIG_FILE.write_text(json.dumps({"download_root": custom}), encoding="utf-8")
         with mock.patch.dict(os.environ, {"KUAIYING_DOWNLOAD_ROOT": "/vol1/@appshare/KuaiyingAuto/downloads"}):
-            self.assertEqual(core.load_config()["download_root"], "/tmp/small2")
+            self.assertEqual(core.load_config()["download_root"], custom)
 
     def test_default_root_still_follows_env(self):
         core.CONFIG_FILE.write_text(json.dumps({"download_root": "downloads"}), encoding="utf-8")
@@ -59,6 +60,8 @@ class DownloadRootValidationTests(ReportFixesBase):
     def test_rejects_system_dir(self):
         with self.assertRaises(ValueError):
             core.validate_download_root("/etc")
+        with self.assertRaises(ValueError):
+            core.validate_download_root("/tmp")
 
     def test_accepts_temp_and_plain_name(self):
         self.assertEqual(core.validate_download_root("downloads"), "downloads")

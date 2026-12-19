@@ -27,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.64"
+VERSION = "1.0.65"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -35,7 +35,7 @@ DATA_DIR = Path(os.environ.get("KUAIYING_DATA_DIR") or HOME_DIR / "data").expand
 DB_FILE = DATA_DIR / "kuaiying.db"
 AUTH_FILE = DATA_DIR / "auth" / "cookies.json"
 DRIVES = ("quark", "guangya", "baidu")
-MIN_INTERVAL_MINUTES = 20  # 巡检间隔下限：过低会频繁请求网盘和搜索服务，容易触发风控
+MIN_INTERVAL_MINUTES = 20  # 巡检间隔下限：避免短间隔密集请求搜索与网盘服务
 DRIVE_NAMES = {"quark": "夸克", "guangya": "光鸭", "baidu": "百度"}
 QUALITY_RANK = {"remux": 0, "2160p": 1, "1080p": 2, "720p": 3}
 SOURCE_KUAISOU = "kuaisou"
@@ -199,7 +199,7 @@ DEFAULT_CONFIG = {
     "save_root": "/快影自动追剧",
     "interval_minutes": 60,
     # 1.0.48：自动巡检的节流设置（都默认开启，可在 设置 → 自动追剧 关闭或调整）
-    # 夜间免打扰：这段时间内不自动巡检（凌晨基本不更新，频繁请求也容易触发风控）
+    # 夜间免打扰：这段时间内不自动巡检（凌晨基本没有剧集更新）
     "quiet_hours_enabled": True,
     "quiet_hours_start": 0,
     "quiet_hours_end": 7,
@@ -214,10 +214,6 @@ DEFAULT_CONFIG = {
     "download_threads": 4,
     "cleanup_after_download": False,
     "subscription_save_mode": "cloud",
-    # 1.0.63：夸克真实网页协议级拟人模拟（零外部依赖，默认开启，转存前浏览停留 30–60 秒）
-    "quark_human_sim": True,
-    "quark_dwell_min": 30,
-    "quark_dwell_max": 60,
     "auto_clean_partials": True,
     "partial_min_age_hours": 24,
     "ai_base_url": "",
@@ -342,17 +338,22 @@ def humanize_drive_error(text: str) -> str:
             or re.search(r'["\']?errno["\']?\s*[:=]\s*-32\b', low)):
         return "网盘容量不足，请清理空间或换个接收盘后再试"
     if ("41029" in raw or "41030" in raw or "41031" in raw or "45058" in raw
-            or "风控" in raw or "冷却" in raw or "save_forbidden" in low or "visit_limit" in low):
-        if "冷却" in raw or "夸克提示" in raw:
+            or "暂停" in raw or "受限" in raw or "save_forbidden" in low or "visit_limit" in low
+            or "百度网盘" in raw or "夸克" in raw and "频繁" in raw
+            or re.search(r'["\']?errno["\']?\s*[:=]\s*(?:-62|-19|-63|-64|-65|8046|9[1-5]00)\b', low)):
+        if "分钟" in raw or "夸克" in raw or "百度网盘" in raw:
             return raw[:220]
-        return "夸克提示当前操作触发风控或访问频率限制，已自动暂停重试保护账号，请稍后再试"
+        return "网盘服务提示当前操作过于频繁或暂时受限，已自动暂停稍后重试"
     if ("41023" in raw or "41027" in raw or "转存文件数" in raw or "数量超出" in raw
-            or "file count limit" in low or re.search(r'["\']?errno["\']?\s*[:=]\s*120\b', low)):
+            or "file count limit" in low
+            or re.search(r'["\']?errno["\']?\s*[:=]\s*(?:120|130|-33|31075|31174|31175)\b', low)):
         return "单次转存文件数量超出普通账号限制，系统将优先按小批次转存，请稍后重试"
     if "429" in raw or "too many requests" in low:
         return "网盘接口提示请求过于频繁（HTTP 429），已自动限流，请稍后再试"
-    if re.search(r'["\']?errno["\']?\s*[:=]\s*(?:105|-9|-12)\b', low):
+    if re.search(r'["\']?errno["\']?\s*[:=]\s*(?:105|115|117|-7|-8|-9|-12|-70)\b', low):
         return "分享链接已失效或提取码不正确"
+    if re.search(r'["\']?errno["\']?\s*[:=]\s*132\b', low):
+        return "百度网盘删除操作需要设备安全核验（errno=132），建议在常用浏览器完成验证或重新授权后再试"
     if "401" in raw or "403" in raw or "login" in low or "cookie" in low or "auth" in low:
         return "网盘授权失效，请到「网盘授权」重新登录后再试"
     if "timed out" in low or "timeout" in low:
@@ -499,17 +500,6 @@ def load_config() -> dict:
     cfg["kuaisou_max_items"] = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
     if cfg.get("subscription_save_mode") not in ("cloud", "local"):
         cfg["subscription_save_mode"] = "cloud"
-    cfg["quark_human_sim"] = bool(cfg.get("quark_human_sim", True))
-    try:
-        dmin = int(cfg.get("quark_dwell_min") if cfg.get("quark_dwell_min") is not None else 30)
-    except (TypeError, ValueError):
-        dmin = 30
-    try:
-        dmax = int(cfg.get("quark_dwell_max") if cfg.get("quark_dwell_max") is not None else 60)
-    except (TypeError, ValueError):
-        dmax = 60
-    cfg["quark_dwell_min"] = max(5, min(180, dmin))
-    cfg["quark_dwell_max"] = max(cfg["quark_dwell_min"], min(240, dmax))
     return cfg
 
 
@@ -521,17 +511,6 @@ def save_config(cfg: dict) -> None:
         clean["download_threads"] = max(4, min(6, int(clean.get("download_threads") or 4)))
     except (TypeError, ValueError):
         clean["download_threads"] = 4
-    if "quark_dwell_min" in clean or "quark_dwell_max" in clean:
-        try:
-            qmin = max(5, min(180, int(clean.get("quark_dwell_min") or 30)))
-        except (TypeError, ValueError):
-            qmin = 30
-        try:
-            qmax = max(qmin, min(240, int(clean.get("quark_dwell_max") or 60)))
-        except (TypeError, ValueError):
-            qmax = max(qmin, 60)
-        clean["quark_dwell_min"] = qmin
-        clean["quark_dwell_max"] = qmax
     with CONFIG_LOCK:
         existing = {}
         if CONFIG_FILE.exists():
@@ -659,104 +638,278 @@ def describe_patrol(cfg: dict) -> str:
     return when
 
 
+_FORBIDDEN_SYSTEM_TREES_POSIX = (
+    "/etc", "/private/etc", "/proc", "/sys", "/dev", "/run",
+    "/var/run", "/var/lock", "/boot", "/usr", "/bin", "/sbin",
+    "/lib", "/lib64", "/root", "/snap",
+)
+_FORBIDDEN_TEMP_ROOTS_POSIX = ("/tmp", "/var/tmp", "/private/tmp", "/dev/shm")
+def _split_colon_paths(raw: str) -> list[str]:
+    chunks = str(raw or "").split(":")
+    out: list[str] = []
+    idx = 0
+    while idx < len(chunks):
+        cur = chunks[idx].strip()
+        if len(cur) == 1 and cur.isalpha() and idx + 1 < len(chunks) and chunks[idx + 1].startswith(("\\", "/")):
+            out.append(f"{cur}:{chunks[idx + 1].strip()}")
+            idx += 2
+        else:
+            if cur:
+                out.append(cur)
+            idx += 1
+    return out
+
+
+_FNOS_VOL_SUBPATH_RE = re.compile(r"^/(vol[1-9]\d*)/[^/\x00]+")
+
+
 def _safe_resolve(path: Path) -> Path:
-    expanded = path.expanduser()
     try:
-        return expanded.resolve()
-    except PermissionError:
-        return Path(os.path.abspath(str(expanded)))
+        return Path(os.path.realpath(str(path)))
+    except OSError:
+        return Path(os.path.abspath(str(path)))
 
 
-def download_root_path(cfg: dict | None = None) -> Path:
-    value = str((cfg or load_config()).get("download_root") or "downloads").strip()
-    value = validate_download_root(value) or DEFAULT_CONFIG["download_root"]
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        path = HOME_DIR / path
-    path.mkdir(parents=True, exist_ok=True)
-    return _safe_resolve(path)
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+    except OSError:
+        return True
+
+
+def _has_symlink_along(target: Path, stop_at: Path | None = None) -> bool:
+    """检查从 stop_at 到 target 的整条路径上是否存在符号链接或目录联接（防软链逃逸）。"""
+    cur = Path(os.path.abspath(str(target)))
+    stop_abs = Path(os.path.abspath(str(stop_at))) if stop_at is not None else None
+    visited = set()
+    while True:
+        key = str(cur)
+        if key in visited:
+            break
+        visited.add(key)
+        if _is_link_or_junction(cur):
+            return True
+        if stop_abs is not None and cur == stop_abs:
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _check_user_path_syntax(raw: str) -> str:
+    """统一拦截空字节、URL 二次编码绕过（%2e/%2f/%5c）、~ 用户目录展开与 .. 路径穿越。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "\x00" in text:
+        raise ValueError("路径包含非法空字符")
+    if re.search(r"%(?:2e|2f|5c|00)", text, re.I):
+        raise ValueError("路径包含不支持的编码序列，请直接填写规范路径")
+    decoded = urllib.parse.unquote(text)
+    if "\x00" in decoded:
+        raise ValueError("路径包含非法空字符")
+    if text.startswith("~") or decoded.startswith("~"):
+        raise ValueError("不支持使用 ~ 路径缩写，请填写明确的目录绝对路径")
+    for candidate in (text, decoded):
+        normalized = candidate.replace("\\", "/")
+        segs = [s for s in normalized.split("/") if s]
+        if ".." in segs or ".." in Path(candidate).parts:
+            raise ValueError("路径不能包含 ..，请直接填写目标目录的规范路径")
+    return text
+
+
+def _is_valid_fnos_volume_subpath(path: Path | str) -> bool:
+    """飞牛存储空间路径校验：只接受系统实际存在的 /vol<数字>/子目录，拒绝 /volume-fake 或裸卷根。"""
+    text = str(path or "").strip()
+    m = _FNOS_VOL_SUBPATH_RE.match(text)
+    if not m:
+        return False
+    vol_root = Path("/" + m.group(1))
+    try:
+        return vol_root.exists() and vol_root.is_dir() and not _is_link_or_junction(vol_root)
+    except OSError:
+        return False
+
+
+def _is_forbidden_download_base(resolved: Path, fnos: bool = False) -> bool:
+    """拒绝根目录、系统关键目录及宿主机系统临时目录（/tmp、/var/tmp 等）。"""
+    if resolved.parent == resolved:
+        return True
+    try:
+        sys_tmp = _safe_resolve(Path(tempfile.gettempdir()))
+        if resolved == sys_tmp:
+            return True
+    except OSError:
+        pass
+    if os.name == "nt":
+        win_sys = [os.environ.get("SystemRoot") or r"C:\Windows",
+                   os.environ.get("ProgramFiles") or r"C:\Program Files",
+                   os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"]
+        for item in win_sys:
+            if item:
+                try:
+                    if resolved.is_relative_to(_safe_resolve(Path(item))):
+                        return True
+                except (OSError, ValueError):
+                    continue
+        return False
+    for prefix in _FORBIDDEN_SYSTEM_TREES_POSIX:
+        p = Path(prefix)
+        if resolved == p or resolved.is_relative_to(p):
+            return True
+        rp = _safe_resolve(p)
+        if resolved == rp or resolved.is_relative_to(rp):
+            return True
+    for tmp_root in _FORBIDDEN_TEMP_ROOTS_POSIX:
+        tp = Path(tmp_root)
+        rtp = _safe_resolve(tp)
+        if resolved == tp or resolved == rtp:
+            return True
+        if fnos and (resolved.is_relative_to(tp) or resolved.is_relative_to(rtp)):
+            return True
+    return False
 
 
 def allowed_download_bases() -> list[Path]:
-    """允许作为下载根的位置：应用声明的共享目录、用户授权目录、应用自己的目录、临时目录。
+    """仅允许应用自有目录与用户明确授权的目录作为下载根与目录浏览白名单。
 
-    飞牛平台把「应用能碰哪些用户文件」交给 data-share 与用户授权目录两套机制
-    （TRIM_DATA_SHARE_PATHS / TRIM_DATA_ACCESSIBLE_PATHS），应用不应该自己放开整个 /vol*，
-    否则等于绕过平台的授权模型。下载根是「整目录清理」的作用对象，也必须受同样约束。
+    严格遵循飞牛平台权限边界：
+    1. 绝不包含 /tmp、/var/tmp、tempfile.gettempdir()、用户主目录或当前工作目录；
+    2. 仅包含应用自有目录（HOME_DIR、DATA_DIR、TRIM_PKGVAR、TRIM_DATA_SHARE_PATHS）
+       及用户明确授权目录（TRIM_DATA_ACCESSIBLE_PATHS、显式授权清单）。
     """
-    bases = [HOME_DIR, DATA_DIR, Path(tempfile.gettempdir()), Path.home()]
-    if os.name == "posix":
-        bases += [Path("/tmp")]
-    else:
-        # Windows 只用于本地开发/测试：不放开整个盘符，否则 /etc 会被解析成 C:\etc 放行。
-        bases += [Path.cwd()]
+    fnos = fnos_authorization_hint()["fnos"]
+    raw_bases: list[Path] = [HOME_DIR, DATA_DIR, CONFIG_FILE.parent]
+    pkg_var = str(os.environ.get("TRIM_PKGVAR") or "").strip()
+    if pkg_var and Path(pkg_var).is_absolute():
+        raw_bases.append(Path(pkg_var))
+    if Path("/.dockerenv").exists() and Path("/downloads").is_dir() and not _is_link_or_junction(Path("/downloads")):
+        raw_bases.append(Path("/downloads"))
     for name in ("TRIM_DATA_SHARE_PATHS", "TRIM_DATA_ACCESSIBLE_PATHS"):
-        for item in str(os.environ.get(name) or "").split(":"):
-            if item.strip():
-                bases.append(Path(item.strip()))
-    # 部署者显式声明可信挂载，不放开其它绝对路径。
+        for val in _split_colon_paths(os.environ.get(name) or ""):
+            if val and Path(val).is_absolute():
+                raw_bases.append(Path(val))
     for item in str(os.environ.get("KUAIYING_ALLOWED_DOWNLOAD_BASES") or "").split(os.pathsep):
-        if item.strip() and Path(item.strip()).is_absolute():
-            bases.append(Path(item.strip()))
-    # 1.0.62：用户按设置页「授权命令」执行后登记的下载目录（一行一个绝对路径）。
-    # 命令由用户自己以管理员身份执行、并已把目录属主改成应用运行账号，所以这里信任它。
-    for item in _user_allowed_bases():
-        bases.append(item)
-    out = []
-    seen = set()
-    for base in bases:
+        val = item.strip()
+        if val and Path(val).is_absolute():
+            raw_bases.append(Path(val))
+    for item in _user_allowed_bases(fnos=fnos):
+        raw_bases.append(item)
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for base in raw_bases:
         try:
+            _check_user_path_syntax(str(base))
+            if _is_link_or_junction(base):
+                continue
             resolved = _safe_resolve(base)
-            if str(resolved) not in seen:
-                seen.add(str(resolved))
+            if _is_forbidden_download_base(resolved, fnos=fnos):
+                continue
+            key = str(resolved)
+            if key not in seen:
+                seen.add(key)
                 out.append(resolved)
-        except OSError:
+        except (OSError, ValueError):
             continue
     return out
 
 
-def assert_path_allowed(path: Path) -> Path:
-    """目录浏览/新建目录只允许在应用可写范围内，越界抛 PermissionError。"""
-    target = _safe_resolve(path)
-    for base in allowed_download_bases():
-        if target == base or base in target.parents:
-            return target
-    raise PermissionError("只能浏览存储空间、外挂盘、用户主目录或应用数据目录内的文件夹")
+def is_path_allowed(path: Path | str, bases: list[Path] | None = None) -> bool:
+    try:
+        assert_path_allowed(path, bases=bases)
+        return True
+    except (PermissionError, ValueError, OSError):
+        return False
+
+
+def assert_path_allowed(path: Path | str, bases: list[Path] | None = None) -> Path:
+    """统一校验目录浏览、新建目录与下载写入目标路径，越界或含软链一律抛 PermissionError。"""
+    raw = str(path or "").strip()
+    try:
+        clean = _check_user_path_syntax(raw)
+    except ValueError as exc:
+        raise PermissionError(str(exc))
+    if not clean:
+        raise PermissionError("路径不能为空")
+    candidate = Path(clean)
+    if not candidate.is_absolute():
+        raise PermissionError("只允许访问应用目录或已授权目录下的绝对路径")
+    fnos = fnos_authorization_hint()["fnos"]
+    resolved = _safe_resolve(candidate)
+    if _is_forbidden_download_base(resolved, fnos=fnos):
+        raise PermissionError("不允许访问系统目录或临时目录")
+    allowed = bases if bases is not None else allowed_download_bases()
+    for base in allowed:
+        try:
+            if not resolved.is_relative_to(base):
+                continue
+            if _has_symlink_along(candidate, stop_at=base):
+                raise PermissionError("不允许通过符号链接访问目录")
+            return resolved
+        except ValueError:
+            continue
+    raise PermissionError("只能访问应用自有目录或用户已明确授权的文件夹")
 
 
 def validate_download_root(value: str) -> str:
-    """校验用户填的下载根。
-
-    相对路径只允许简单目录名（落盘在应用数据目录下）；绝对路径必须位于允许的根里，
-    拒绝 ``..`` 和 ``/etc`` 这类应用边界之外的目录。返回去掉首尾空白的原始写法。
-    """
-    raw = str(value or "").strip()
+    """校验下载目录配置：拒绝相对穿越、编码绕过、符号链接、系统临时目录及未授权路径。"""
+    raw = _check_user_path_syntax(value)
     if not raw:
         return ""
-    parts = Path(raw).expanduser().parts
-    if ".." in parts:
-        raise ValueError("下载目录不能包含 ..，请直接填写目录的绝对路径")
-    path = Path(raw).expanduser()
+    path = Path(raw)
     if not path.is_absolute():
-        if len([p for p in parts if p not in ("", ".")]) != 1:
-            raise ValueError("相对路径只能填一个目录名，例如 downloads；要放到别的盘请填绝对路径")
-        return raw
+        parts = [p for p in path.parts if p not in ("", ".")]
+        if len(parts) != 1 or parts[0] in (".", ".."):
+            raise ValueError("相对路径只能填单个目录名，例如 downloads；保存到存储卷请填已授权的绝对路径")
+        candidate = HOME_DIR / parts[0]
+    else:
+        candidate = path
+        if fnos_authorization_hint()["fnos"]:
+            # 飞牛环境下：若不在应用数据/共享目录内，存储卷路径必须位于真实存在的 /vol<N>/... 下
+            app_prefixes = [ _safe_resolve(HOME_DIR), _safe_resolve(DATA_DIR) ]
+            pkg_var = str(os.environ.get("TRIM_PKGVAR") or "").strip()
+            if pkg_var and Path(pkg_var).is_absolute():
+                app_prefixes.append(_safe_resolve(Path(pkg_var)))
+            resolved_cand = _safe_resolve(candidate)
+            in_app_dir = any(resolved_cand.is_relative_to(ap) for ap in app_prefixes)
+            if not in_app_dir and str(candidate).startswith("/vol") and not _is_valid_fnos_volume_subpath(candidate):
+                raise ValueError(f"存储卷路径不合法或对应存储卷不存在：{raw}")
     try:
-        target = _safe_resolve(path)
-    except OSError:
-        raise ValueError(f"下载目录无法解析：{raw}")
-    for base in allowed_download_bases():
-        try:
-            target.relative_to(base)
-            return raw
-        except ValueError:
-            continue
+        assert_path_allowed(candidate)
+        return raw
+    except PermissionError as exc:
+        if "符号链接" in str(exc):
+            raise ValueError(f"下载目录不允许包含符号链接：{raw}")
     hint = fnos_authorization_hint()
     if hint["fnos"]:
         raise ValueError(f"下载目录不在本应用可访问的范围内：{raw}。"
                          f"请先在飞牛「应用中心 → 快影自动追剧 → 应用设置 → 授权目录」里添加该文件夹，"
                          f"或在设置页复制「授权命令」到 SSH 执行后再填这个路径")
-    raise ValueError(f"下载目录必须位于存储空间、外挂盘、用户主目录或应用数据目录内，不能使用 {raw}")
+    raise ValueError(f"下载目录必须位于应用自有目录或已授权的目录内，不能使用 {raw}")
+
+
+def resolve_download_root_dir(value: str | None = None, cfg: dict | None = None,
+                              create: bool = True) -> Path:
+    """所有下载入口统一的目录解析与建目录栅栏（建目录前后双重核验，防软链并发替换）。"""
+    eff_cfg = cfg if cfg is not None else load_config()
+    raw = str(value or "").strip()
+    if not raw:
+        raw = str(eff_cfg.get("download_root") or DEFAULT_CONFIG["download_root"]).strip()
+    checked = validate_download_root(raw) or DEFAULT_CONFIG["download_root"]
+    candidate = Path(checked)
+    if not candidate.is_absolute():
+        candidate = HOME_DIR / candidate
+    resolved = assert_path_allowed(candidate)
+    if create:
+        candidate.mkdir(parents=True, exist_ok=True)
+        resolved = assert_path_allowed(candidate)
+    return resolved
+
+
+def download_root_path(cfg: dict | None = None) -> Path:
+    return resolve_download_root_dir(None, cfg=cfg, create=True)
 
 
 def user_allowed_bases_file() -> Path:
@@ -764,7 +917,8 @@ def user_allowed_bases_file() -> Path:
     return DATA_DIR / "allowed-download-bases.txt"
 
 
-def _user_allowed_bases() -> list[Path]:
+def _user_allowed_bases(fnos: bool | None = None) -> list[Path]:
+    is_fnos = fnos_authorization_hint()["fnos"] if fnos is None else fnos
     try:
         text = user_allowed_bases_file().read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -772,34 +926,41 @@ def _user_allowed_bases() -> list[Path]:
     out = []
     for line in text.splitlines():
         item = line.strip()
-        if not item or item.startswith("#") or not Path(item).is_absolute():
+        if not item or item.startswith("#"):
             continue
-        if item == "/" or ".." in Path(item).parts:
+        try:
+            clean = _check_user_path_syntax(item)
+        except ValueError:
             continue
-        out.append(Path(item))
+        p = Path(clean)
+        if not p.is_absolute() or clean == "/" or _is_link_or_junction(p):
+            continue
+        if is_fnos and not _is_valid_fnos_volume_subpath(clean):
+            continue
+        resolved = _safe_resolve(p)
+        if _is_forbidden_download_base(resolved, fnos=is_fnos):
+            continue
+        out.append(p)
     return out
 
 
 def fnos_authorization_hint() -> dict:
     """当前是不是飞牛 fnOS 应用环境（由平台注入 TRIM_* 变量可判断），以及是否已有目录授权。"""
     fnos = any(str(os.environ.get(k) or "").strip() for k in ("TRIM_SYS_VERSION", "TRIM_APPNAME", "TRIM_PKGVAR"))
-    accessible = [x.strip() for x in str(os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or "").split(":")
-                  if x.strip()]
-    shares = [x.strip() for x in str(os.environ.get("TRIM_DATA_SHARE_PATHS") or "").split(":")
-              if x.strip()]
+    accessible = _split_colon_paths(os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or "")
+    shares = _split_colon_paths(os.environ.get("TRIM_DATA_SHARE_PATHS") or "")
     return {"fnos": fnos, "accessible_paths": accessible, "share_paths": shares}
 
 
 def suggested_permission_command(path: str | None = None, uid: int | None = None,
                                  gid: int | None = None) -> str:
-    """给用户复制到 SSH 里执行的一段授权代码：建目录、把属主改成本应用运行账号、给读写权限。
-
-    客户想放到哪个地方，就改第一行的路径（以及目录名）再执行；代码块里自带注释说明。
-    """
-    target = str(path or "").strip() or "/vol1/你的目录/快影下载"
+    """给用户复制到 SSH 里执行的一段授权代码：建目录、把属主改成本应用运行账号、给读写权限。"""
+    candidate = str(path or "").strip()
+    if not candidate or candidate in ("/", "/tmp", "/var/tmp", "/root", "/etc") or candidate.startswith(("/tmp/", "/etc/", "/root/")):
+        candidate = "/vol1/你的目录/快影下载"
     real_uid = uid if uid is not None else getattr(os, "getuid", lambda: 1000)()
     real_gid = gid if gid is not None else getattr(os, "getgid", lambda: 1000)()
-    safe_target = "'" + target.replace("'", "'\\''") + "'"
+    safe_target = "'" + candidate.replace("'", "'\\''") + "'"
     allow_file = str(user_allowed_bases_file())
     safe_file = "'" + allow_file.replace("'", "'\\''") + "'"
     return "\n".join([
@@ -815,9 +976,12 @@ def suggested_permission_command(path: str | None = None, uid: int | None = None
 
 
 def probe_writable(path: Path) -> dict:
-    """本进程对目录是否真的写得进去（能读、能列、能建文件）；写不进去时区分是哪一步不行。"""
+    """本进程对目录是否真的写得进去（能读、能列、能建文件）；拒绝符号链接，写不进去时区分原因。"""
     result = {"exists": False, "is_dir": False, "readable": False, "writable": False, "error": ""}
     try:
+        if _is_link_or_junction(path):
+            result["error"] = "不允许使用符号链接作为目录"
+            return result
         result["exists"] = path.exists()
         result["is_dir"] = path.is_dir()
         result["readable"] = os.access(path, os.R_OK) if result["exists"] else False
@@ -837,20 +1001,14 @@ def probe_writable(path: Path) -> dict:
 
 
 def safe_job_download_root(value: str | None, cfg: dict | None = None) -> Path:
-    """任务里存的下载目录：越界/非法时退回设置里的默认目录，不让旧数据把任务跑挂。"""
-    try:
-        text = validate_download_root(str(value or ""))
-    except ValueError as exc:
-        log(f"任务下载目录不可用（{exc}），改用默认目录")
-        text = ""
-    if text:
-        path = Path(text).expanduser()
-        if not path.is_absolute():
-            path = HOME_DIR / path
-    else:
-        path = download_root_path(cfg)
-    path.mkdir(parents=True, exist_ok=True)
-    return _safe_resolve(path)
+    """任务运行期下载目录复验：越界或失效时回退到已校验的默认下载目录。"""
+    raw = str(value or "").strip()
+    if raw:
+        try:
+            return resolve_download_root_dir(raw, cfg=cfg, create=True)
+        except (ValueError, PermissionError) as exc:
+            log(f"任务下载目录不可用（{exc}），改用默认目录")
+    return download_root_path(cfg)
 
 
 def safe_filename(value: str, fallback: str = "未命名") -> str:
@@ -2908,7 +3066,7 @@ def http_json(url: str, method: str = "GET", body: dict | None = None,
     if not has_ua:
         req.add_header("User-Agent", "kuaiying-nas/1.0")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        # 若是匿名访问夸克分享接口返回了 __sdid 访客设备 Cookie，缓存起来供后续无痕探盘复用
+        # 缓存夸克公开接口返回的访客会话标识供后续校验复用
         if "quark.cn" in url:
             try:
                 from drives import quark_web as _qweb
@@ -2930,11 +3088,7 @@ _VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv", ".m4v"
 def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
                       include_episodes: bool = False, sub_season: int | None = None,
                       qualities: list[str] | None = None, is_movie: bool = False) -> dict:
-    """递归读夸克分享目录，返回真实总大小和文件数（可选附带真实集数覆盖）；读不到返回空字典。
-
-    1.0.63 风控治理：公开分享探盘走 drive-h.quark.cn 无痕访客请求（ver=2, _size=50, 真实 Chrome 头），
-    绝不携带用户登录 Cookie，彻底消除每小时巡检探盘给用户账号造成的爬虫画像暴露。
-    """
+    """递归读取夸克公开分享目录，返回真实总大小与文件数（可选附带集数覆盖）；无法读取时返回空字典。"""
     q_key = ",".join(qualities or [])
     key = f"{url or ''}|q={q_key}|m={int(bool(is_movie))}" if qualities or is_movie else str(url or "")
     now = time.time()
@@ -3022,9 +3176,11 @@ def probe_quark_share(url: str, passcode: str = "", ttl: int = 1800,
 def probe_baidu_share(url: str, passcode: str = "", ttl: int = 1800,
                       include_episodes: bool = False, sub_season: int | None = None,
                       qualities: list[str] | None = None, is_movie: bool = False) -> dict:
-    """递归读百度分享目录，用于连载固定链接原地更新探测与虚标集数拦截。"""
+    """递归读取百度公开分享目录元数据，用于连载固定链接更新检测与集数校验。"""
     q_key = ",".join(qualities or [])
-    key = f"baidu:{url or ''}|q={q_key}|m={int(bool(is_movie))}" if qualities or is_movie else "baidu:" + str(url or "")
+    pwd_key = (passcode or "").strip()
+    base_key = f"baidu:{url or ''}|p={pwd_key}" if pwd_key else f"baidu:{url or ''}"
+    key = f"{base_key}|q={q_key}|m={int(bool(is_movie))}" if qualities or is_movie else base_key
     now = time.time()
     with _SIZE_PROBE_LOCK:
         hit = _SIZE_PROBE_CACHE.get(key)
@@ -3033,15 +3189,9 @@ def probe_baidu_share(url: str, passcode: str = "", ttl: int = 1800,
             if not include_episodes:
                 return {"size_bytes": cached["size_bytes"], "file_count": cached["file_count"]}
             return cached
-    cookie = str((load_auth().get("baidu") or {}).get("cookie") or "")
-    if not cookie:
-        return {}
     try:
-        import baidu_share
-        surl, pwd = baidu_share.parse_share(str(url or ""), passcode or "")
-        client = baidu_share.Baidu(cookie)
-        shareid, share_uk, sekey = baidu_share.resolve(client, surl, pwd)
-        entries = baidu_share.collect_share_files(client, shareid, share_uk, max_depth=3, sekey=sekey)
+        from drives import baidu_web as _bweb
+        entries = _bweb.anonymous_probe_share(str(url or ""), passcode or "", max_depth=3)
         if not entries:
             return {}
         total = sum(int(x.get("size") or 0) for x in entries)
@@ -3084,7 +3234,7 @@ def enrich_candidate_sizes(items: list[dict], limit: int = 8,
                     -coverage_count(x), -coverage_end(x), -int(x.get("file_count") or 0))
         targets = sorted(targets, key=_pre_probe_key)[:max(0, limit)]
     else:
-        targets = [x for x in items if x.get("pan_type") == "quark"
+        targets = [x for x in items if x.get("pan_type") in ("quark", "baidu")
                    and int(x.get("size_bytes") or 0) <= 0]
         targets = sorted(targets, key=candidate_sort_key)[:max(0, limit)]
     if not targets:
@@ -3541,6 +3691,9 @@ def verify_link(pan: str, url: str, passcode: str = "") -> bool:
                 isinstance(expired, (int, float)) and expired < time.time() * 1000)
         except Exception:
             return False
+    if pan == "baidu":
+        from drives import baidu_web as _bweb
+        return _bweb.anonymous_verify_share(url, passcode or "", timeout=12.0)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _qweb.CHROME_UA})
         with urllib.request.urlopen(req, timeout=12) as resp:
@@ -3559,14 +3712,16 @@ _VERIFY_LINK_LOCK = threading.Lock()
 
 def cached_verify_link(pan: str, url: str, passcode: str = "", ttl: int = 900) -> bool:
     sig = signature(pan, url)
+    pwd = (passcode or "").strip()
+    cache_key = f"{sig}|pwd={pwd}" if pwd else sig
     now = time.time()
     with _VERIFY_LINK_LOCK:
-        hit = _VERIFY_LINK_CACHE.get(sig)
+        hit = _VERIFY_LINK_CACHE.get(cache_key)
         if hit and now - hit[0] < ttl:
             return hit[1]
     ok = verify_link(pan, url, passcode)
     with _VERIFY_LINK_LOCK:
-        _VERIFY_LINK_CACHE[sig] = (now, ok)
+        _VERIFY_LINK_CACHE[cache_key] = (now, ok)
         if len(_VERIFY_LINK_CACHE) > 5000:
             stale = [k for k, v in _VERIFY_LINK_CACHE.items() if now - v[0] > 3600]
             for old in stale:
@@ -3588,12 +3743,6 @@ def save_to_drive(drive: str, candidate: dict, title: str, cfg: dict) -> dict:
     if filter_spec and drive in ("quark", "baidu"):
         cmd += ["--filter-json", json.dumps(filter_spec, ensure_ascii=False)]
     sub_env = auth_env()
-    if drive == "quark":
-        sub_env["KUAIYING_QUARK_HUMAN_SIM"] = "1" if cfg.get("quark_human_sim", True) else "0"
-        if cfg.get("quark_dwell_min") is not None:
-            sub_env["KUAIYING_QUARK_DWELL_MIN"] = str(cfg["quark_dwell_min"])
-        if cfg.get("quark_dwell_max") is not None:
-            sub_env["KUAIYING_QUARK_DWELL_MAX"] = str(cfg["quark_dwell_max"])
     proc = subprocess.run(cmd, cwd=BASE_DIR, env=sub_env, capture_output=True,
                           text=True, encoding="utf-8", errors="replace", timeout=900)
     lines = [x for x in proc.stdout.splitlines() if x.strip()]

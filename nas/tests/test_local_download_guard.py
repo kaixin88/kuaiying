@@ -62,7 +62,7 @@ class LocalDownloadGuardTests(unittest.TestCase):
 
     def test_pending_download_still_searches_and_reports_found_episodes(self):
         pending = core.create_transfer_job(_candidate("quark:old", 5), "测试剧", "download",
-                                           "quark", False, "/tmp", subscription_id=self.sub_id)
+                                           "quark", False, str(core.HOME_DIR / "downloads"), subscription_id=self.sub_id)
         core.update_transfer_job(pending, status="downloading", progress=40)
         started: list[int] = []
         with mock.patch.object(core, "aggregate_search",
@@ -78,7 +78,7 @@ class LocalDownloadGuardTests(unittest.TestCase):
 
     def test_pending_download_queues_new_episode_range(self):
         pending = core.create_transfer_job(_candidate("quark:old", 5), "测试剧", "download",
-                                           "quark", False, "/tmp", subscription_id=self.sub_id)
+                                           "quark", False, str(core.HOME_DIR / "downloads"), subscription_id=self.sub_id)
         core.update_transfer_job(pending, status="downloading", progress=40)
         started: list[int] = []
         with mock.patch.object(core, "aggregate_search",

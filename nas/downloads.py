@@ -61,6 +61,7 @@ def _find_subscription_dir(root: Path, title: str, sub_id: int) -> Path | None:
 
 
 def _destination(root: Path, title: str) -> Path:
+    root = core.assert_path_allowed(root)
     job = getattr(_context, "job", None)
     sub_id = _active_sub_id()
     destination = _find_subscription_dir(root, title, sub_id) if sub_id else None
@@ -73,6 +74,8 @@ def _destination(root: Path, title: str) -> Path:
                 break
             except FileExistsError:
                 continue
+    if not localfiles.safe_path(destination, root):
+        raise PermissionError("下载目标目录越界或包含符号链接")
     if job:
         localfiles.mark(destination, job)
         core.update_transfer_job(job["id"], local_path=str(destination))
@@ -253,8 +256,13 @@ def _filter_subscription_files(files: list[dict], root: Path | None = None,
 def _prepare_target(destination: Path, item: dict, sub_id: int, strict_manual: bool = True) -> tuple[Path | None, dict | None]:
     """同剧复用单目录时：已有同大小文件直接跳过网络下载；已有海报等附件不重复覆盖；同路径不同体积视频自动分流命名。"""
     import hashlib
-    target = destination.joinpath(*item["relative"].split("/"))
+    rel_parts = [p for p in str(item["relative"]).replace("\\", "/").split("/") if p]
+    if not rel_parts or any(p in (".", "..") for p in rel_parts):
+        raise PermissionError("远端相对路径不合法")
+    target = destination.joinpath(*rel_parts)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not localfiles.safe_path(target, destination):
+        raise PermissionError("下载目标文件路径包含符号链接或超出目录范围")
     if not target.exists():
         return target, item
     if not sub_id:
@@ -785,16 +793,17 @@ def download_any(drive: str, remote_path: str, mode: str, root: Path, title: str
     remote_path = str(remote_path or "").strip()
     if not remote_path:
         raise RuntimeError("缺少网盘文件路径")
+    checked_root = core.assert_path_allowed(root)
     if drive == "quark":
         if mode == "folder":
-            return _download_quark(remote_path, root.resolve(), title, progress)
-        return _download_quark_one(remote_path, root.resolve(), title, progress)
+            return _download_quark(remote_path, checked_root, title, progress)
+        return _download_quark_one(remote_path, checked_root, title, progress)
     if drive == "baidu":
         if mode == "folder":
-            return _download_baidu(remote_path, root.resolve(), title, progress)
-        return _download_baidu_one(remote_path, root.resolve(), title, progress)
+            return _download_baidu(remote_path, checked_root, title, progress)
+        return _download_baidu_one(remote_path, checked_root, title, progress)
     if drive == "guangya":
-        return _download_guangya(remote_path, root.resolve(), title, progress)
+        return _download_guangya(remote_path, checked_root, title, progress)
     raise RuntimeError("未知下载网盘")
 
 
@@ -824,7 +833,8 @@ def download_remote(drive: str, remote_folder: str, root: Path, title: str, prog
     handlers = {"quark": _download_quark, "baidu": _download_baidu, "guangya": _download_guangya}
     if drive not in handlers:
         raise RuntimeError("未知下载网盘")
-    return handlers[drive](remote_folder, root.resolve(), title, progress)
+    checked_root = core.assert_path_allowed(root)
+    return handlers[drive](remote_folder, checked_root, title, progress)
 
 
 def cleanup_remote(drive: str, remote_folder: str) -> None:

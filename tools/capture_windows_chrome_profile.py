@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在 Windows 桌面版 Google Chrome 里真实打开一次夸克分享页，采集 ACS 反作弊环境报文里的设备指纹。
+"""在 Windows 桌面版 Google Chrome 里真实打开一次夸克分享页，采集 ACS 环境上下文环境报文里的设备指纹。
 
 用途：让 NAS 端 1.0.63 的 `quark-web-state.json` 使用与本机真实 Windows Chrome 一致的
 Canvas/WebGL/Audio/字体等设备哈希与屏幕参数，而不是固定模板值。

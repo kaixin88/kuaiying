@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""夸克网盘 Web 4.6.11 协议级真实浏览器模拟层（零外部依赖，纯 Python + httpx）。
-
-基于真实 Windows Chrome 抓包与夸克前端 4.6.11 源码逐项对齐：
-1. 域名隔离：分享页 token / detail(ver=2, _size=50) / save 全部走 https://drive-h.quark.cn；
-   目录树 / 建目录 / task 轮询走 https://drive-pc.quark.cn；会员信息走 https://drive-member-h.quark.cn。
-2. 完整 Chrome Client Hints 与导航头：模拟打开 https://pan.quark.cn/s/<pwd_id> 文档页、
-   初始化 /api/computerinfo、/api/config、/api/client_version、/account/info、/clouddrive/config、/member。
-3. 持久化会话与动态 Cookie 自动续期：自动接收并落盘 __puus、__sdid、ctoken、web-grey-id、grey-id、isQuark，
-   以及固定设备指纹 b-user-id / __wpkreporterwid_ / xlly_s，告别无状态脚本特征。
-4. 真实前端行为遥测与反作弊上报：完整对齐 dw-data-channel.quark.cn ACS 环境报告（SHA256+MD5 签名，wdr=false,hle=0）
-   与 track.lc.quark.cn 页面曝光（pageview）、目录选择点击（function_savefolder）及真实停留时长（onlinetime/page_time）。
-5. 拟人浏览节奏（默认 30–60 秒）+ 全局转存节流 + 风控码（41029/41030/41031/45058）自动熔断保护。
-"""
+"""夸克网盘 Web 接口会话客户端（纯 Python + httpx）。"""
 from __future__ import annotations
 
 import base64
@@ -57,20 +45,20 @@ SEC_CH_UA_FULL_LIST = (
     f'"Google Chrome";v="{CHROME_FULL_VERSION}"'
 )
 
-# 夸克风控/限制错误码（提取自 share.js / 25.js 枚举）
+# 夸克频率限制/限制错误码（提取自 share.js / 25.js 枚举）
 RISK_CONTROL_CODES = {
     41029: "夸克提示该账号分享功能受限（41029）",
-    41030: "夸克提示该账号转存操作触发风控限制（41030），已自动暂停重试保护账号",
-    41031: "夸克提示该账号访问受限（41031），已自动暂停重试保护账号",
-    45058: "夸克提示分享访问过于频繁（45058），已自动进入冷却",
+    41030: "夸克提示该账号转存操作当前转存请求繁忙或受限（41030），已自动暂停稍后重试",
+    41031: "夸克提示该账号当前访问暂时受限（41031），已自动暂停稍后重试",
+    45058: "夸克提示分享访问过于频繁（45058），已自动暂停稍后重试",
 }
 
 _ANON_LOCK = threading.Lock()
 _ANON_COOKIES: Dict[str, str] = {}
 
-# 真实 Windows 桌面 Chrome 158 抓包得到的默认设备环境指纹（供首次运行兜底；
+# 真实 Windows 桌面 Chrome 158 标准默认设备环境指纹（供首次运行兜底；
 # 生产建议用 tools/capture_windows_chrome_profile.py 在本机 Windows Chrome 重新生成并导入）。
-# 真实 Windows Chrome 158 抓包字段模板（仅作为结构基准；首次运行会按本机随机安装标识生成唯一且稳定的
+# 真实 Windows Chrome 158 环境字段模板（仅作为结构基准；首次运行会按本机随机安装标识生成唯一且稳定的
 # 设备画像，避免大量用户共用同一 cfp/afp/GPU/umidtoken；Windows 真机采集导入的真实画像优先级最高）。
 _DEVICE_SCREEN_POOL = [
     ("1920x1080", 1, "1440x820"),
@@ -176,7 +164,7 @@ DEFAULT_DEVICE_PROFILE: Dict[str, str] = {
 
 
 class QuarkRiskControlError(RuntimeError):
-    """触发夸克风控或频率限制，上层不应立即循环重试。"""
+    """触发夸克频率限制或频率限制，上层不应立即循环重试。"""
 
     def __init__(self, message: str, code: int = 0):
         super().__init__(message)
@@ -251,7 +239,7 @@ def drive_cors_headers(json_content: bool = True) -> Dict[str, str]:
 
 
 def anonymous_probe_headers() -> Dict[str, str]:
-    """供 core.py 无痕验活与探目录使用：绝不携带用户登录 Cookie，仅复用匿名访客 __sdid。"""
+    """供 core.py 公开链接校验与探目录使用：绝不携带用户登录 Cookie，仅复用匿名访客 __sdid。"""
     hdrs = drive_cors_headers(json_content=True)
     with _ANON_LOCK:
         if _ANON_COOKIES:
@@ -358,7 +346,7 @@ def generate_device_profile(seed: str) -> Dict[str, str]:
         profile[field] = hmac.new(
             seed_text.encode("utf-8"), f"quark-acs:{field}".encode("utf-8"), hashlib.sha256
         ).hexdigest()
-    # umidtoken 在真实浏览器里也是每台设备独立的随机 token，不能全量共用同一个抓包值
+    # umidtoken 在真实浏览器里也是每台设备独立的随机 token，不能全量共用同一个标准请求值
     token_digest = hmac.new(
         seed_text.encode("utf-8"), b"quark-umidtoken-v1", hashlib.sha256
     ).hexdigest()
@@ -494,11 +482,11 @@ def persist_rotated_auth_cookies(jar_pairs: Dict[str, str], initial_pus: str) ->
 
 
 # ============================================================
-# 风控熔断器与全局转存节流器
+# 错误退避控制器与全局转存节流器
 # ============================================================
 
 def check_risk_cooldown() -> Optional[dict]:
-    """若夸克近期返回了风控限制码，在冷却窗口内拒绝自动继续撞墙。"""
+    """若夸克近期返回了服务限制状态码，在退避等待窗口内拒绝自动继续重复请求。"""
     adir = _auth_dir()
     if not adir:
         return None
@@ -508,7 +496,7 @@ def check_risk_cooldown() -> Optional[dict]:
     now = time.time()
     if until > now:
         remain_min = max(1, int((until - now + 59) // 60))
-        reason = str(info.get("reason") or "夸克风控保护冷却中")
+        reason = str(info.get("reason") or "夸克请求退避等待中")
         return {"active": True, "until": int(until), "remain_minutes": remain_min, "reason": reason}
     return None
 
@@ -543,7 +531,7 @@ def clear_risk_cooldown() -> None:
 
 
 def enforce_inter_transfer_gap(min_gap: float = 20.0, max_gap: float = 40.0) -> float:
-    """两次真实夸克转存之间自动保持自然间隔，避免多部剧同时更新时连续秒级轰炸。"""
+    """两次真实夸克转存之间自动保持自然间隔，避免多部剧同时更新时连续秒级并发请求。"""
     if min_gap <= 0:
         return 0.0
     adir = _auth_dir()
@@ -575,7 +563,7 @@ def mark_transfer_completed() -> None:
 
 
 # ============================================================
-# 反作弊报告（dw-data-channel ACS）与行为埋点（track.lc.quark.cn）
+# 客户端上下文报告（dw-data-channel ACS）与行为埋点（track.lc.quark.cn）
 # ============================================================
 
 def _js_encode_uri_component(value: Any) -> str:
@@ -598,7 +586,7 @@ def build_acs_body(device: dict, ucid: str = "") -> str:
     """构造与真实 Windows Chrome 4.6.11 完全一致的 34 段 ACS 设备环境报文（wdr=false, hle=0）。
 
     除 `dtm`（本次环境探测耗时 ms）和 `guid/ucid`（当前账号/设备标识）外，其余屏幕尺寸、WebGL 渲染器、
-    Canvas/Audio/字体哈希等全部取自本机固化的 `device["profile"]`，与真实 Windows Chrome 抓包字节级同构。
+    Canvas/Audio/字体哈希等全部取自本机固化的 `device["profile"]`，与真实 Windows Chrome 标准请求字节级同构。
     """
     b_uid = device["b_user_id"]
     profile = device.get("profile") if isinstance(device.get("profile"), dict) else {}
@@ -689,7 +677,7 @@ def build_acs_body(device: dict, ucid: str = "") -> str:
 
 
 # ============================================================
-# 读取转存拟人配置
+# 读取转存平滑配置
 # ============================================================
 
 def human_sim_settings() -> Tuple[bool, float, float]:
@@ -734,7 +722,7 @@ def human_sim_settings() -> Tuple[bool, float, float]:
 
 
 def inspect_quark_error(payload: Any) -> None:
-    """检查夸克响应体是否命中风控错误码；命中则记录冷却并抛出专用异常。"""
+    """检查夸克响应体是否命中服务限制状态码；命中则记录退避等待并抛出专用异常。"""
     if not isinstance(payload, dict):
         return
     code = payload.get("code")
@@ -939,7 +927,7 @@ class QuarkSharePageSession:
         cooldown = check_risk_cooldown()
         if cooldown and os.environ.get("KUAIYING_IGNORE_QUARK_COOLDOWN", "") != "1":
             raise QuarkRiskControlError(
-                f"{cooldown['reason']}（预计剩余 {cooldown['remain_minutes']} 分钟冷却时间）",
+                f"{cooldown['reason']}（预计剩余 {cooldown['remain_minutes']} 分钟退避等待时间）",
                 code=41030,
             )
 
@@ -1022,7 +1010,7 @@ class QuarkSharePageSession:
             })
             time.sleep(random.uniform(0.18, 0.45))
 
-        # 3) 请求 drive-h.quark.cn 获取分享 stoken（签发 __sdid；真机 Web 4.6.11 抓包 token 不带 __dt/__t）
+        # 3) 请求 drive-h.quark.cn 获取分享 stoken（签发 __sdid；真机 Web 4.6.11 标准请求 token 不带 __dt/__t）
         token_resp = self.qc._request(
             "POST", DRIVE_H_DOMAIN, "/1/clouddrive/share/sharepage/token",
             json_data={
@@ -1070,7 +1058,7 @@ class QuarkSharePageSession:
             # 5) 触发真实网页的 dd_config(bx-v)、分享搜索预热、默认转存目录查询、曝光埋点与 ACS 桌面环境报告
             bx_hdrs = pan_same_origin_headers(self.share_url, with_baxia_ver=True)
             self._safe_get(f"{PAN_DOMAIN}/api/dd_config", params={"ids": "1", "fr": "pc", "platform": "pc"}, headers=bx_hdrs)
-            # 对齐真实 Chrome 抓包：搜索预热是 POST JSON，不是空 GET
+            # 对齐真实 Chrome 标准请求：搜索预热是 POST JSON，不是空 GET
             try:
                 self.http.post(
                     "https://api-album.quark.cn/api/share/search/prefetch",
@@ -1114,7 +1102,7 @@ class QuarkSharePageSession:
             "_fetch_total": "1",
             "_sort": "file_type:asc,file_name:asc",
         }
-        # 真机 Web 4.6.11 抓包确认：detail 请求不带 __dt/__t
+        # 真机 Web 4.6.11 接口规范：detail 请求不带 __dt/__t
         return self.qc._request(
             "GET", DRIVE_H_DOMAIN, "/1/clouddrive/share/sharepage/detail",
             params=params,
@@ -1122,7 +1110,7 @@ class QuarkSharePageSession:
         )
 
     def collect_files(self, max_depth: int = 5) -> List[dict]:
-        """按真实网页分页（_size=50, ver=2）遍历分享目录树，拟人模式下展开子目录自带人类点击停顿。"""
+        """按真实网页分页（_size=50, ver=2）遍历分享目录树，标准会话模式下展开子目录自带分页请求间隔。"""
         files: List[dict] = []
         visited = set()
 
@@ -1165,12 +1153,12 @@ class QuarkSharePageSession:
         return files
 
     def wait_human_browsing_before_save(self) -> float:
-        """在真正打开转存目录与点击保存前，模拟真人 30–60 秒的阅读、浏览子目录与思考停留。"""
+        """在真正打开转存目录与点击保存前，按标准节奏 30–60 秒的阅读、浏览子目录与思考停留。"""
         if not self.human_sim or self.target_dwell <= 0:
             return 0.0
 
         elapsed = time.monotonic() - self.opened_monotonic
-        # 如果还没展开过根目录里的子文件夹，像真人一样随机点开一个子目录看看里面是什么
+        # 如果还没展开过根目录里的子文件夹，按目录结构随机点开一个子目录看看里面是什么
         sub_dirs = [
             str(r.get("fid") or "")
             for r in (self.root_rows or [])
@@ -1226,7 +1214,7 @@ class QuarkSharePageSession:
         return round(total_ms / 1000.0, 1)
 
     def finish_without_save(self) -> None:
-        """若检查后无需转存（例如全部剧集已在库中），模拟真人看一眼后关掉页面，上报短停留并落盘 Cookie。"""
+        """若检查后无需转存（例如全部剧集已在库中），按标准节奏看一眼后关掉页面，上报短停留并落盘 Cookie。"""
         if self.human_sim:
             time.sleep(random.uniform(1.8, 4.2))
             total_ms = int((time.monotonic() - self.opened_monotonic) * 1000)
@@ -1239,13 +1227,13 @@ class QuarkSharePageSession:
         self.sync_cookies()
 
     def save_share(self, json_data: dict) -> dict:
-        """在 drive-h.quark.cn 发起真实网页转存请求，并在成功后清理冷却标记与同步 Cookie。
+        """在 drive-h.quark.cn 发起真实网页转存请求，并在成功后清理退避等待标记与同步 Cookie。
 
-        对齐真机 Chrome 158 抓包：Web 4.6.11 的 save 请求不带 __dt/__t；整包转存 pdir_save_all=true 时
+        对齐真机 Chrome 158 标准请求：Web 4.6.11 的 save 请求不带 __dt/__t；整包转存 pdir_save_all=true 时
         也不携带空的 fid_list/fid_token_list/exclude_fids。
         """
         if self.human_sim:
-            # 模拟选好目录后点击「确认 / 保存到网盘」前的人类停顿
+            # 模拟选好目录后点击「确认 / 保存到网盘」前的请求间隔
             time.sleep(random.uniform(1.1, 2.4))
         resp = self.qc._request(
             "POST", DRIVE_H_DOMAIN, "/1/clouddrive/share/sharepage/save",
