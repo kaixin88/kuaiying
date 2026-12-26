@@ -211,6 +211,7 @@ def normalize_resource(item: dict, resource: dict) -> dict | None:
     raw_title = " ".join(x for x in [title, quality_text or quality, label] if x).strip()
     return {
         "title": title,
+        "douban_id": str((item or {}).get("douban_id") or "").strip(),
         "signature": core.signature(pan, link),
         "pan_type": pan,
         "share_url": link,
@@ -259,13 +260,14 @@ def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dic
         return list(cached)
 
     candidates = []
+    strict = not bool((cfg or {}).get("same_name_sync", False))
     try:
         if douban_id:
             item = _item(douban_id, cfg)
             if item and _norm_title(item.get("title") or "") == _norm_title(title):
-                candidates = _collect(item)
+                candidates = _collect(dict(item, douban_id=str(item.get("douban_id") or douban_id)))
             elif item and not title:
-                candidates = _collect(item)
+                candidates = _collect(dict(item, douban_id=str(item.get("douban_id") or douban_id)))
         if not candidates and title:
             limit = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
             # 从严格到宽松：「逆徒 漫剧」→「逆徒」，逐个查目录，哪个先出结果就用哪个。
@@ -273,13 +275,20 @@ def search(title: str, douban_id: str = "", cfg: dict | None = None) -> list[dic
                 wanted = _norm_title(query)
                 entries = [x for x in _search_catalog(query, cfg)
                            if x.get("has_resources") or int(x.get("resource_count") or 0)]
-                picks = [x for x in entries if _norm_title(x.get("title") or "") == wanted]
-                if not picks:
-                    picks = [x for x in entries if _title_hit(x.get("title") or "", wanted)][:limit]
+                if douban_id and strict:
+                    # 1.0.66：追剧已指定豆瓣条目时，目录兜底只认同一个条目（同一个 douban_id）。
+                    # 以前这里按片名挑，会把同名但不同作品的短剧/老版/动画条目也倒出来，直接追错剧。
+                    entries = [x for x in entries if str(x.get("douban_id") or "").strip() == douban_id]
+                    picks = entries
+                else:
+                    picks = [x for x in entries if _norm_title(x.get("title") or "") == wanted]
+                    if not picks:
+                        picks = [x for x in entries if _title_hit(x.get("title") or "", wanted)][:limit]
                 for entry in picks[:limit]:
-                    item = _item(str(entry.get("douban_id") or ""), cfg) if entry.get("douban_id") else None
+                    entry_douban_id = str(entry.get("douban_id") or "").strip()
+                    item = _item(entry_douban_id, cfg) if entry_douban_id else None
                     if item:
-                        candidates.extend(_collect(item))
+                        candidates.extend(_collect(dict(item, douban_id=str(item.get("douban_id") or entry_douban_id))))
                     if len(candidates) >= limit * 3:
                         break
                 if candidates:

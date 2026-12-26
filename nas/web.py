@@ -1063,6 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
                    "interval_minutes", "verify_sample", "auto_clean_partials", "partial_min_age_hours",
                    "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
                    "random_minute_enabled", "random_minute",
+                   "same_name_sync",
                    "ai_base_url", "ai_model", "ai_clean_enabled", "ai_api_key", "ai_min_candidates", "ai_timeout"}
         for key in allowed:
             if key not in data:
@@ -1074,7 +1075,7 @@ class Handler(BaseHTTPRequestHandler):
                 value = [str(x).strip() for x in (value if isinstance(value, list) else str(value).splitlines()) if str(x).strip()]
                 value = core.dedupe_search_services([x for x in value if not core.is_local_search_service(x)])
             elif key in ("cleanup_after_download", "auto_clean_partials", "ai_clean_enabled",
-                         "quiet_hours_enabled", "random_minute_enabled"):
+                         "quiet_hours_enabled", "random_minute_enabled", "same_name_sync"):
                 value = bool(value)
             elif key in ("quiet_hours_start", "quiet_hours_end"):
                 try:

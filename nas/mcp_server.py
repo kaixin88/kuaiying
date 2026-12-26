@@ -14,7 +14,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.0.65"
+VERSION = "1.0.66"
 PROTOCOL = "2024-11-05"
 MAX_TITLE_LENGTH = 60
 
@@ -128,7 +128,7 @@ def tool_update_settings(settings: dict) -> dict:
     allowed = {"target_drive", "save_root", "download_root", "subscription_save_mode",
                "qualities", "cleanup_after_download", "interval_minutes", "verify_sample",
                "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
-               "random_minute_enabled", "random_minute"}
+               "random_minute_enabled", "random_minute", "same_name_sync"}
     unknown = sorted(set(settings) - allowed)
     if unknown:
         raise ValueError("不支持的设置项：" + ", ".join(unknown))
@@ -223,6 +223,7 @@ TOOLS = [
                         "quiet_hours_end": {"type": "integer", "minimum": 0, "maximum": 23, "description": "免打扰结束小时（不含），默认 7"},
                         "random_minute_enabled": {"type": "boolean", "description": "随机分钟巡检：默认开启，避开整点"},
                         "random_minute": {"type": "integer", "minimum": -1, "maximum": 59, "description": "固定的巡检分钟 0-59；-1 表示自动随机抽取"},
+                        "same_name_sync": {"type": "boolean", "description": "是否同步追同名剧：默认 false，只追所选豆瓣条目；true 时片名相同就一起追，容易追错"},
                     },
                     "additionalProperties": False,
                 },

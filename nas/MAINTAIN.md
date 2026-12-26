@@ -251,6 +251,10 @@ queued ──> transferring ──> (transfer 动作) ──> completed
 
 - **配置优先级**：`KUAIYING_DOWNLOAD_ROOT` / `KUAIYING_SUBSCRIPTION_SAVE_MODE` 只是出厂默认，`config.json` 里存了用户改过的值就以配置为准（值等于内置默认时仍跟随环境变量，老库升级不受影响）。
 - **下载根与文件接口白名单（1.0.65 按飞牛平台授权规范收紧）**：`core.allowed_download_bases()` **仅允许应用自有目录**（`HOME_DIR`、`DATA_DIR`、`TRIM_PKGVAR`、`TRIM_DATA_SHARE_PATHS`）与**用户明确授权目录**（`TRIM_DATA_ACCESSIBLE_PATHS`、显式授权清单 `data/allowed-download-bases.txt`），**彻底移除 `/tmp`、`tempfile.gettempdir()`、用户主目录及工作目录**。统一通过 `core.assert_path_allowed()` 与 `core.resolve_download_root_dir()` 拦截 `..` 路径穿越、URL 二次编码（`%2e`/`%2f`/`%5c`）、`~` 展开、目录前缀伪装（`is_relative_to` 完整段边界）、`/volume-fake` 伪卷名（飞牛下只认真实存在的 `/vol<数字>/...`）及任意层级的符号链接绕过，覆盖 `/api/storage`、`/api/fs`、`/api/fs/mkdir`、`/api/settings` 及全部下载入口。`manifest` 的 `disable_authorization_path` 为 `false`，`config/resource` 声明 `api-scope: trim.file.userAccess, trim.file.userAcl`。
+- **追剧默认不同步同名剧（1.0.66）**：`same_name_sync` 默认 `false`（严格模式）。追剧条目带豆瓣编号时：快搜目录兜底只认同一个 `douban_id`，不再按片名把同名但不同作品的短剧/旧版/动画条目倒出来；Pansou 等没有豆瓣编号的候选，如果豆瓣里存在同名不同作品（`douban_same_title_conflict()`，缓存 6 小时，接口失败按无冲突放行），无法确认身份就一律不采用；候选自带的 `douban_id` 与追剧条目不一致则直接拒绝。用户主动开启设置页「同步追同名剧」后恢复旧行为（不做身份过滤）。
+- **夸克本地下载 Cookie（1.0.66）**：`QuarkClient._download_cookies(url)` 把 `httpx.Cookies` 转成按下载主机去重后的普通 dict（同名 Cookie 如 `web-grey-id` 同时存在于 `pan.quark.cn` 与 `.quark.cn` 时只留最匹配的一份：完全相同主机 > 更具体子域 > 通用域），`_probe_download` / `_parallel_download` / `_single_download` 三处 `requests.get` 统一改传该 dict，修复 `CookieConflict: Multiple cookies exist with name=web-grey-id`。
+- **光鸭凭证识别（1.0.66）**：`gy_share._credentials_record_ok()` 兼容官方客户端 1.0.3 的 `credentials.json`：`backend=file` 读嵌套 `credentials.{accessToken,refreshToken}`，`backend=secret-service` 认合法 `entry` UUID，`backend=revoked` / `pending:true` / `.logged-out` 标记均判未授权；旧版扁平 `{accessToken}` 与 Windows `credentials.dpapi.json` 继续兼容。
+- **文件名双点（1.0.66）**：`core.safe_filename()` 先取 `Path(value).suffix` 再只对 stem 做 `..`→`·` 替换，`01.4K.SDR.60fps..mkv` 落盘后仍是 `.mkv`，不会再被 `MEDIA_EXTS` 漏认或播放器不认。
 - **数据库**：`sqlite3.connect(..., isolation_level=None)` 语句级自动提交，任何写失败/连接泄漏都不会把写锁挂到进程重启；`_upgrade_columns()` 逐列容错 `duplicate column name`，两个进程同时升级旧库不再首启失败；WAL 只按库文件切换一次。
 - **集数识别**：`coverage_of()` 的 `p/e` 号前面不能是字母（`Top074` 不再等于第 74 集）；`user_version=3` 时按新规则重算历史 `resources.coverage_json`。
 - **搜索兜底**：`all_results()` 返回 `(rows, error)`，总预算 20 秒，单请求最多 12 秒；源超时回「搜索服务无响应」，不再静默空结果。
@@ -529,6 +533,8 @@ Windows 本地无 `source` 时，设置 `PYTHONPATH` 指向 `nas/` 后运行同�
 | `test_v1063_quark_web_sim.py`（5） | 夸克 Web 会话客户端与接口协议回归测试 |
 | `test_v1064_baidu_web_sim.py`（6） | 百度 Web 会话客户端与接口协议回归测试 |
 | `test_v1065_fnos_audit.py`（8） | 1.0.65 飞牛商店审核整改回归：移除 `/tmp` 白名单、防 `../`/编码/前缀伪装/`/volume-fake`/符号链接绕过、浏览/新建/下载全入口统一校验、内部会话参数前端隐藏 |
+| `test_v1066_filename.py`（5） | 1.0.66 文件名回归：双点集名 `01.4K.SDR.60fps..mkv` 保留 `.mkv` 后缀、`_scan_local` 正确识别 |
+| `test_v1066_fixes.py`（13） | 1.0.66 issue #1/#2 回归：夸克下载 Cookie 同名多域去重（probe/单连接/分片）、光鸭 `backend=file/secret-service/revoked/pending/dpapi` 凭证判定、追剧默认不同步同名剧（快搜只认同 `douban_id`、Pansou 同名冲突剔除、`same_name_sync` 开关恢复旧行为） |
 
 测试用 `TempCore` 改写 `core.CONFIG_FILE/DB_FILE/AUTH_FILE/DATA_DIR` 和 `web.TOKEN_FILE` 指向临时目录。**不要并行跑这些用例**，它们修改模块级全局；新增测试沿用这个模式。
 

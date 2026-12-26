@@ -16,7 +16,7 @@ import mimetypes
 import base64
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 try:
     import httpx
@@ -579,11 +579,39 @@ class QuarkClient:
         
         return result["data"][0]["download_url"]
     
+    def _download_cookies(self, url: str) -> Dict[str, str]:
+        """把 httpx 的 Cookie jar 转成 requests 能直接用的普通字典（1.0.66）。
+
+        新版夸克设备指纹（web-grey-id 等）会同时挂在 pan.quark.cn 和 .quark.cn 两个域上，
+        同一名字出现两份；requests 收到 httpx.Cookies 时会在同名冲突处直接抛
+        CookieConflict（Multiple cookies exist with name=web-grey-id），本地下载就全挂了。
+        这里按下载 URL 的域名只保留最匹配的那一份：完全相同的主机 > 更具体的域 > 通用域。
+        """
+        host = (urlsplit(url).hostname or "").lower()
+        picked: Dict[str, tuple] = {}
+        for cookie in self.client.cookies.jar:
+            name = cookie.name
+            if not name or cookie.value is None:
+                continue
+            domain = (cookie.domain or "").lstrip(".").lower()
+            if domain and host == domain:
+                score = 3000
+            elif domain and host.endswith("." + domain):
+                score = 2000 + len(domain)
+            elif not domain:
+                score = 1000
+            else:
+                score = len(domain)  # 主机与域完全无关时也保留，只是优先级最低
+            previous = picked.get(name)
+            if previous is None or score >= previous[0]:
+                picked[name] = (score, cookie.value)
+        return {name: value for name, (_, value) in picked.items()}
+
     def _probe_download(self, url: str) -> int:
         """探测文件总大小；拿不到或服务端不支持 Range 时返回 0。"""
         import requests
         headers = dict(self.DOWNLOAD_HEADERS, Range="bytes=0-0")
-        with requests.get(url, headers=headers, cookies=self.client.cookies,
+        with requests.get(url, headers=headers, cookies=self._download_cookies(url),
                           stream=True, allow_redirects=True, timeout=(30, 60)) as response:
             if response.status_code != 206:
                 return 0
@@ -629,6 +657,7 @@ class QuarkClient:
         ranges = self.split_ranges(total, threads)
         if len(ranges) <= 1:
             return False
+        cookies = self._download_cookies(url)
         progress_lock = threading.Lock()
         abort = threading.Event()
         written = [0]
@@ -651,7 +680,7 @@ class QuarkClient:
                 headers = dict(self.DOWNLOAD_HEADERS, Range=f"bytes={pos}-{end}")
                 try:
                     # 每个分片使用独立文件句柄在各自区间顺序写入，避免多线程共用句柄跨 GB 来回 seek 抢锁。
-                    with requests.get(url, headers=headers, cookies=self.client.cookies,
+                    with requests.get(url, headers=headers, cookies=cookies,
                                       stream=True, allow_redirects=True, timeout=(30, 45)) as response:
                         if response.status_code != 206:
                             abort.set()
@@ -713,6 +742,7 @@ class QuarkClient:
         """单连接兜底：服务端不支持 Range 时用它；断流按已写字节续传，最多 4 次。"""
         import requests
 
+        cookies = self._download_cookies(url)
         written = 0
         last_error = None
         for attempt in range(1, 5):
@@ -720,7 +750,7 @@ class QuarkClient:
             if written:
                 headers["Range"] = f"bytes={written}-"
             try:
-                with requests.get(url, headers=headers, cookies=self.client.cookies,
+                with requests.get(url, headers=headers, cookies=cookies,
                                   stream=True, allow_redirects=True, timeout=(30, 45)) as response:
                     if written and response.status_code != 206:
                         written = 0  # 服务端不理 Range，直接复用本次全量响应从头写

@@ -108,6 +108,7 @@ function renderSettings(){
   renderDownloadRootState();
   $('settingThreads').value=String(c.download_threads||4);
   $('settingCleanup').checked=!!c.cleanup_after_download;$('settingInterval').value=c.interval_minutes||60;$('settingVerify').value=c.verify_sample||40;
+  $('settingSameNameSync').checked=!!c.same_name_sync;
   $('settingQuiet').checked=c.quiet_hours_enabled!==false;$('settingQuietStart').value=c.quiet_hours_start??0;$('settingQuietEnd').value=c.quiet_hours_end??7;
   $('settingRandomMinute').checked=c.random_minute_enabled!==false;
   $('settingMinute').value=(Number.isInteger(Number(c.random_minute))&&Number(c.random_minute)>=0&&Number(c.random_minute)<=59)?Number(c.random_minute):'';
@@ -899,7 +900,7 @@ $('cleanSubBtn').onclick=async()=>{
 };
 $('settingsForm').onsubmit=async e=>{
   e.preventDefault();$('saveSettingsBtn').disabled=true;
-  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,download_threads:$('settingThreads').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,quiet_hours_enabled:$('settingQuiet').checked,quiet_hours_start:$('settingQuietStart').value,quiet_hours_end:$('settingQuietEnd').value,random_minute_enabled:$('settingRandomMinute').checked,random_minute:$('settingMinute').value===''?'auto':$('settingMinute').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
+  const body={qualities:[...document.querySelectorAll('[name=quality]:checked')].map(x=>x.value),target_drive:$('settingTarget').value,save_root:$('settingSaveRoot').value,download_root:$('settingDownloadRoot').value,download_threads:$('settingThreads').value,subscription_save_mode:(document.querySelector('[name=submode]:checked')||{}).value||'cloud',cleanup_after_download:$('settingCleanup').checked,interval_minutes:$('settingInterval').value,verify_sample:$('settingVerify').value,same_name_sync:$('settingSameNameSync').checked,quiet_hours_enabled:$('settingQuiet').checked,quiet_hours_start:$('settingQuietStart').value,quiet_hours_end:$('settingQuietEnd').value,random_minute_enabled:$('settingRandomMinute').checked,random_minute:$('settingMinute').value===''?'auto':$('settingMinute').value,auto_clean_partials:$('settingAutoClean').checked,partial_min_age_hours:$('settingPartialAge').value,ai_base_url:$('settingAiBase').value,ai_model:$('settingAiModel').value,ai_clean_enabled:$('settingAiEnabled').checked,ai_api_key:$('settingAiKey').value};
   try{await api('/api/settings',{method:'POST',body});settingsDirty=false;$('settingsSaved').textContent='设置已保存';setTimeout(()=>$('settingsSaved').textContent='',3000);await loadState();toast('设置已保存')}catch(err){
     toast(err.message,true);
     if(/下载目录|授权命令|应用可访问/.test(err.message||'')){

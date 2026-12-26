@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -115,21 +116,60 @@ def ensure_node() -> str:
     return status["path"]
 
 
+_UUID_PATTERN = re.compile(r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
+
+
+def _credentials_record_ok(path: Path) -> bool:
+    """判断单个凭证文件是否代表「已授权」。
+
+    1.0.66：光鸭官方客户端（vendor/guangyapan 1.0.3）的 Linux 凭证文件带 backend 字段：
+      - {"version":1,"generation":N,"backend":"file","credentials":{"accessToken":...,"refreshToken":...,"accountId":...}}
+        无桌面 DBus 时（fnOS 默认）令牌直接写在这个嵌套结构里；
+      - {"version":1,"generation":N,"backend":"secret-service","entry":"<uuid>"}
+        有系统密钥环时令牌存在 secret-tool 里，文件里只有条目编号；
+      - {"version":1,"generation":N,"backend":"revoked"} 或带 "pending":true：已退出 / 写入未完成，不算授权。
+    旧版扁平 {"accessToken":...} 以及 Windows 的 credentials.dpapi.json（{"version":1,"protected":...}）继续兼容。
+    以前只认顶层 accessToken/refreshToken，对新格式永远返回 False → 扫码授权成功页面仍显示未授权。
+    """
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        if path.with_name(path.name + ".logged-out").exists():
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if path.name.endswith(".dpapi.json"):
+        if data.get("pending") is True:
+            return False
+        return bool(str(data.get("protected") or "").strip())
+    if data.get("pending") is True:
+        return False
+    backend = str(data.get("backend") or "").strip().lower()
+    if backend == "revoked":
+        return False
+    if backend == "file":
+        creds = data.get("credentials")
+        return isinstance(creds, dict) and bool(creds.get("accessToken") or creds.get("refreshToken"))
+    if backend == "secret-service":
+        return bool(_UUID_PATTERN.match(str(data.get("entry") or "").strip().lower()))
+    if backend in ("keychain", "legacy"):
+        # macOS 钥匙串记录：entry 是钥匙串条目 uuid；legacy 用固定 service/account，同样说明保存过登录。
+        return True if backend == "legacy" else bool(_UUID_PATTERN.match(str(data.get("entry") or "").strip().lower()))
+    nested = data.get("credentials")
+    if isinstance(nested, dict) and (nested.get("accessToken") or nested.get("refreshToken")):
+        return True
+    return bool(data.get("accessToken") or data.get("refreshToken"))
+
+
 def has_credentials() -> bool:
     """只看本机是否存有光鸭令牌，不启动 Node，供页面状态轮询使用。"""
     state_root = _state_root()
     paths = list(state_root.glob("agents/*/account/credentials.json"))
     paths += list(state_root.glob("agents/*/account/credentials.dpapi.json"))
-    for path in paths:
-        try:
-            if not path.is_file() or path.stat().st_size <= 0:
-                continue
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and (data.get("accessToken") or data.get("refreshToken")):
-                return True
-        except Exception:
-            continue
-    return False
+    return any(_credentials_record_ok(path) for path in paths)
 
 
 def clear_local_auth() -> None:

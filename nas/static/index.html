@@ -146,6 +146,7 @@
             <label>巡检分钟（0–59，留空 = 自动随机抽取）</label><input id="settingMinute" type="number" min="0" max="59" placeholder="自动抽取">
             <small class="field-help">同一个分钟会一直沿用（例如固定在每小时第 37 分）；改了分钟或清空后保存会重新排期，下一轮巡检起生效。</small>
             <label>每轮复核资源数量</label><input id="settingVerify" type="number" min="1" value="40">
+            <label class="switch-line"><span><b>同步追同名剧（默认关闭）</b><small>关闭时只追你选中的那部豆瓣条目，同名但不同作品的短剧/旧版/动画等不会下载；开启后只要片名相同就一起追，容易追错</small></span><input id="settingSameNameSync" type="checkbox" role="switch"></label>
             <div class="notice compact"><b>自动追剧按「搜索与下载 → 自动追剧默认保存位置」执行。</b><br>选云端：只转存到网盘；选本地：转存后再自动下载到「NAS 下载目录」。手动「下载到 NAS」不受影响。</div>
           </section>
         </div>
@@ -206,7 +207,7 @@
   </div>
 </section>
 </main>
-<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.65</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
+<footer>快影自动追剧 <span id="appVersion" class="ver-tag">v1.0.66</span> · 数据与下载均在你的 NAS 本机 · <button id="checkUpdateBtn" type="button" class="text-btn footer-btn">检查更新</button> · <a id="footerFeedback" class="footer-link" href="https://github.com/kaixin88/kuaiying/issues" target="_blank" rel="noopener noreferrer">GitHub 反馈提问</a></footer>
 </div>
 
 <dialog id="resetDialog" class="modal">
@@ -286,7 +287,7 @@
  <div class="delete-job-options"><button class="soft" type="button" data-delete-scope="cloud">仅删除云端</button><button class="soft" type="button" data-delete-scope="local">仅删除本地</button><button class="primary" type="button" data-delete-scope="all">全部删除</button></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
-<script src="static/app.js?v=1.0.65"></script>
+<script src="static/app.js?v=1.0.66"></script>
 </body></html>
 
 

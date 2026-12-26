@@ -27,7 +27,7 @@ import ai
 import maintenance
 from filelock import FileLock
 
-VERSION = "1.0.65"
+VERSION = "1.0.66"
 BASE_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("KUAIYING_HOME") or BASE_DIR).expanduser()
 CONFIG_FILE = Path(os.environ.get("KUAIYING_CONFIG_FILE") or HOME_DIR / "config.json").expanduser()
@@ -222,6 +222,9 @@ DEFAULT_CONFIG = {
     "ai_clean_enabled": False,
     "ai_min_candidates": 3,
     "ai_timeout": 30,
+    # 1.0.66：默认不同步同名剧——追剧只采用能确认属于所选豆瓣条目的片源，
+    # 同名但不同作品（短剧/旧版/动画等）不下载；开启后恢复按片名包容匹配。
+    "same_name_sync": False,
 }
 PAN_HOSTS = {
     "pan.quark.cn": "quark", "drive.quark.cn": "quark",
@@ -498,6 +501,7 @@ def load_config() -> dict:
     cfg["kuaisou_timeout"] = max(8, int(cfg.get("kuaisou_timeout") or 20))
     cfg["kuaisou_cache_seconds"] = max(30, int(cfg.get("kuaisou_cache_seconds") or 600))
     cfg["kuaisou_max_items"] = max(1, min(8, int(cfg.get("kuaisou_max_items") or 3)))
+    cfg["same_name_sync"] = bool(cfg.get("same_name_sync", False))
     if cfg.get("subscription_save_mode") not in ("cloud", "local"):
         cfg["subscription_save_mode"] = "cloud"
     return cfg
@@ -1013,11 +1017,14 @@ def safe_job_download_root(value: str | None, cfg: dict | None = None) -> Path:
 
 def safe_filename(value: str, fallback: str = "未命名") -> str:
     value = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", str(value or "")).strip(" .")
-    value = value.replace("..", "·")
-    value = value or fallback
-    suffix = Path(value).suffix
-    if len(suffix) > 16:
-        suffix = ""
+    # 1.0.66：先摘出扩展名，只在主文件名里把 ".." 换成 "·"。
+    # 否则 "01.4K.SDR.60fps..mkv" 会被换成 "01.4K.SDR.60fps·mkv"，Path.suffix 变成
+    # ".60fps·mkv"：落盘的视频不在 MEDIA_EXTS 里，本地扫描数不到、播放器也认不出扩展名。
+    raw_suffix = Path(value).suffix
+    suffix = raw_suffix if len(raw_suffix) <= 16 else ""
+    stem = value[:-len(raw_suffix)] if raw_suffix else value
+    stem = stem.replace("..", "·").strip(" .")
+    value = (stem or fallback) + suffix
     if len(value) > 120:
         value = value[:120 - len(suffix)].rstrip(" .") + suffix
     if len(value.encode("utf-8")) > 240:
@@ -3330,6 +3337,65 @@ def douban_search(title: str, limit: int = 20, ttl: int = 600) -> list[dict]:
     return out
 
 
+_DOUBAN_CONFLICT_CACHE: dict[str, tuple[float, bool]] = {}
+_DOUBAN_CONFLICT_LOCK = threading.Lock()
+
+
+def douban_same_title_conflict(title: str, douban_id: str, ttl: int = 6 * 3600) -> bool:
+    """豆瓣里是否还存在同名但不同作品的条目（1.0.66）。
+
+    例如《繁花》既有剧集，也有同名电影/短剧。strict（默认，same_name_sync=False）时，
+    没有豆瓣编号的片源（Pansou 等）在存在同名作品的情况下无法确认是不是本剧，一律不采用；
+    豆瓣接口不可用或条目没配豆瓣 ID 时返回 False，不阻断正常追剧。
+    """
+    douban_id = str(douban_id or "").strip()
+    wanted = title_fold(title)
+    if not wanted or not douban_id:
+        return False
+    key = f"{wanted}|{douban_id}"
+    now = time.time()
+    with _DOUBAN_CONFLICT_LOCK:
+        hit = _DOUBAN_CONFLICT_CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    conflict = False
+    try:
+        for row in douban_search(title):
+            if str(row.get("kind") or "") not in ("tv", "movie"):
+                continue
+            if title_fold(str(row.get("title") or "")) != wanted:
+                continue
+            rid = str(row.get("id") or "").strip()
+            if rid and rid != douban_id:
+                conflict = True
+                break
+    except Exception:
+        conflict = False
+    with _DOUBAN_CONFLICT_LOCK:
+        if len(_DOUBAN_CONFLICT_CACHE) > 500:
+            for old_key in [k for k, v in _DOUBAN_CONFLICT_CACHE.items() if now - v[0] > ttl]:
+                _DOUBAN_CONFLICT_CACHE.pop(old_key, None)
+        _DOUBAN_CONFLICT_CACHE[key] = (now, conflict)
+    return conflict
+
+
+def candidate_matches_douban(row: dict, douban_id: str, title: str = "", strict: bool = True) -> bool:
+    """片源候选是否属于指定的豆瓣条目（1.0.66：追剧默认不同步同名剧）。
+
+    strict=True（默认，same_name_sync 关闭）时：
+    - 候选自带豆瓣编号（快搜目录）：必须与追剧条目的豆瓣编号一致，不同一律拒绝；
+    - 候选没有豆瓣编号（Pansou 等）：只要豆瓣里存在同名不同作品，就无法确认身份，拒绝。
+    strict=False（用户主动开启 same_name_sync）或追剧条目没有豆瓣编号时：不做身份过滤。
+    """
+    douban_id = str(douban_id or "").strip()
+    if not douban_id or not strict:
+        return True
+    other_id = str((row or {}).get("douban_id") or "").strip()
+    if other_id:
+        return other_id == douban_id
+    return not douban_same_title_conflict(title, douban_id)
+
+
 _DOUBAN_TOTAL_CACHE: dict[str, tuple[float, int]] = {}
 _DOUBAN_KIND_CACHE: dict[str, str] = {}
 _DOUBAN_TOTAL_LOCK = threading.Lock()
@@ -3571,6 +3637,9 @@ def fast_search(title: str, cfg: dict, douban_id: str = "") -> list[dict]:
         rows.append(row)
     preferred_drive = str(cfg.get("target_drive") or "")
     rows = dedupe_candidates(rows, preferred_drive, wanted)
+    if douban_id:
+        strict = not bool(cfg.get("same_name_sync", False))
+        rows = [r for r in rows if candidate_matches_douban(r, douban_id, title, strict)]
     rows.sort(key=lambda r: candidate_sort_key(r, preferred_qualities=wanted, preferred_drive=preferred_drive))
     return rows
 
@@ -3655,9 +3724,18 @@ def aggregate_search(title: str, cfg: dict, with_meta: bool = False, douban_id: 
         row.setdefault("coverage_label", coverage_label(row.get("coverage"), row.get("raw_title") or ""))
     before = len(merged)
     merged = dedupe_candidates(merged, str(cfg.get("target_drive") or ""), wanted_qualities)
-    meta = {"dedupe_before": before, "dedupe_removed": before - len(merged),
+    deduped_count = len(merged)
+    same_name_dropped = 0
+    if douban_id:
+        # 1.0.66：追剧默认不同步同名剧——只留能确认属于所选豆瓣条目的片源。
+        strict = not bool(cfg.get("same_name_sync", False))
+        kept = [r for r in merged if candidate_matches_douban(r, douban_id, title, strict)]
+        same_name_dropped = len(merged) - len(kept)
+        merged = kept
+    meta = {"dedupe_before": before, "dedupe_removed": before - deduped_count,
             # 1.0.52：清晰度不再被过滤（只排序），保留字段兼容老前端。
             "filtered_quality": 0,
+            "same_name_dropped": same_name_dropped,
             "kuaisou": {"used": kuaisou_count, "error": kuaisou_error},
             "warning": warning,
             "errors": list(dict.fromkeys(
